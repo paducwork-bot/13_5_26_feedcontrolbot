@@ -1,0 +1,24 @@
+{
+  "name": "feedcontrol-cloud",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "d1:migrate:local": "wrangler d1 migrations apply feedcontrolbot --local",
+    "d1:migrate:remote": "wrangler d1 migrations apply feedcontrolbot --remote"
+  },
+  "dependencies": {
+    "hono": "^4.7.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260518.0",
+    "prettier": "^3.8.3",
+    "typescript": "^6.0.3",
+    "wrangler": "^4.92.0"
+  }
+}

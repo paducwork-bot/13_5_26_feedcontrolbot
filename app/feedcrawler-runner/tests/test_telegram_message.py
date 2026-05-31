@@ -1,0 +1,130 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+import prefect_flow
+
+
+class TelegramMessageTest(unittest.TestCase):
+    def test_strip_source_lines_keeps_content_clean(self):
+        content, source = prefect_flow.strip_source_lines(
+            "Caption line\n\nPost URL: https://example.com/post/1\nShared post: https://example.com/shared"
+        )
+
+        self.assertEqual(content, "Caption line")
+        self.assertEqual(source["post_url"], "https://example.com/post/1")
+        self.assertEqual(source["shared_post"], "https://example.com/shared")
+
+    def test_build_post_record_reads_youtube_metadata(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            (output_dir / "metadata.txt").write_text(
+                "\n".join(
+                    [
+                        "Title: Demo video",
+                        "Video URL: https://www.youtube.com/watch?v=abc12345678",
+                        "Channel: Demo Channel",
+                        "Channel URL: https://www.youtube.com/@demo",
+                        "",
+                        "Download candidates:",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            record = prefect_flow.build_post_record(
+                output_dir,
+                {"profile_url": "https://www.youtube.com/@demo/videos"},
+                "youtube",
+                "Creator description",
+            )
+
+        self.assertEqual(record["title"], "Demo video")
+        self.assertEqual(record["content"], "Creator description")
+        self.assertEqual(record["post_url"], "https://www.youtube.com/watch?v=abc12345678")
+        self.assertEqual(record["profile_name"], "Demo Channel")
+
+    def test_build_post_record_prefers_profile_name_metadata(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            (output_dir / "metadata.txt").write_text(
+                "\n".join(
+                    [
+                        "Profile Name: Không Phải Tuấn",
+                        "Profile URL: https://www.facebook.com/khongphaituan",
+                        "Post URL: https://www.facebook.com/khongphaituan/posts/demo",
+                        "",
+                        "Download candidates:",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            record = prefect_flow.build_post_record(
+                output_dir,
+                {"profile_url": "https://www.facebook.com/khongphaituan"},
+                "facebook",
+                "Post text",
+            )
+
+        self.assertEqual(record["profile_name"], "Không Phải Tuấn")
+
+    def test_build_telegram_message_uses_content_and_source_sections(self):
+        message = prefect_flow.build_telegram_message(
+            {
+                "title": "Demo <Title>",
+                "content": "Creator caption",
+                "post_url": "https://www.youtube.com/watch?v=abc12345678",
+                "profile_url": "https://www.youtube.com/@demo",
+                "profile_name": "Demo Channel",
+            }
+        )
+
+        self.assertIn("<b>Content</b>", message)
+        self.assertIn("Demo &lt;Title&gt;\n\nCreator caption", message)
+        self.assertIn("<b>Nguồn</b>", message)
+        self.assertIn("Bài post: https://www.youtube.com/watch?v=abc12345678", message)
+        self.assertIn('<a href="https://www.youtube.com/@demo">Demo Channel</a>', message)
+
+    def test_iter_post_media_deduplicates_same_file_content(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            (output_dir / "a.mp4").write_bytes(b"same-video")
+            (output_dir / "b.mp4").write_bytes(b"same-video")
+            (output_dir / "c.jpg").write_bytes(b"image")
+
+            media = prefect_flow.iter_post_media(output_dir)
+
+        self.assertEqual([path.name for path in media], ["a.mp4", "c.jpg"])
+
+    def test_telegram_message_ids_from_result_supports_bot_and_pyrogram_shapes(self):
+        bot_message = type("BotMessage", (), {"message_id": 123})()
+        pyrogram_message = type("PyrogramMessage", (), {"id": 456})()
+
+        self.assertEqual(prefect_flow.telegram_message_ids_from_result(bot_message), [123])
+        self.assertEqual(
+            prefect_flow.telegram_message_ids_from_result([bot_message, pyrogram_message]),
+            [123, 456],
+        )
+
+    def test_build_sync_record_includes_delivery_status(self):
+        record = prefect_flow.build_sync_record(
+            {
+                "video_id": "instagram:abc",
+                "profile_url": "https://www.instagram.com/example",
+                "topic_name": "topic-a",
+                "thread_id": 42,
+                "platform": "instagram",
+                "post_url": "https://www.instagram.com/p/abc",
+            },
+            "sent",
+            [1001, 1002],
+        )
+
+        self.assertEqual(record["status"], "sent")
+        self.assertEqual(record["telegram_message_ids"], [1001, 1002])
+        self.assertEqual(record["thread_id"], 42)
+
+
+if __name__ == "__main__":
+    unittest.main()

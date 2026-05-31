@@ -1,0 +1,8 @@
+name = "feedcontrolbot"
+main = "src/index.ts"
+compatibility_date = "2026-05-18"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "feedcontrolbot"
+database_id = "9cf0a106-9ccb-405e-8ac5-0787953690f8"

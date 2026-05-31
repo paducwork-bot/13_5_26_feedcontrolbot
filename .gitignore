@@ -1,0 +1,45 @@
+# OS and editor noise
+.DS_Store
+.idea/
+.vscode/
+
+# Local secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+app/**/.env
+app/**/.env.*
+!app/**/.env.example
+app/**/.dev.vars
+!app/**/.dev.vars.example
+
+# Cloudflare and Node
+app/**/node_modules/
+app/**/dist/
+app/**/.wrangler/
+app/**/.wrangler-config/
+
+# Python
+__pycache__/
+app/**/__pycache__/
+app/**/.pycache/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Feedcrawler local runtime artifacts
+app/feedcrawler-runner/data/
+app/feedcrawler-runner/logs/
+app/feedcrawler-runner/.pyrogram/
+app/feedcrawler-runner/archive/
+app/feedcrawler-runner/backups/
+app/feedcrawler-runner/*.session
+app/feedcrawler-runner/*.session-journal
+app/feedcrawler-runner/telegram_web_debug*.json
+app/feedcrawler-runner/telegram_web_debug*.png
+app/feedcrawler-runner/debug_post.html
+app/feedcrawler-runner/debug_post.txt

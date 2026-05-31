@@ -1,0 +1,1189 @@
+import { Hono } from "hono";
+
+type Bindings = {
+  DB: D1Database;
+  BOT_TOKEN: string;
+  ADMIN_USER_ID: string;
+  GROUP_CHAT_ID: string;
+  INTERNAL_API_SECRET: string;
+};
+
+type TelegramMessage = {
+  message_id?: number;
+  message_thread_id?: number;
+  text?: string;
+  chat?: { id?: number | string; type?: string };
+  from?: { id?: number | string };
+};
+
+type TelegramCallbackQuery = {
+  id: string;
+  data?: string;
+  from?: { id?: number | string };
+  message?: TelegramMessage;
+};
+
+type TelegramInlineButton = {
+  text: string;
+  callback_data: string;
+};
+
+type TelegramReplyMarkup = {
+  inline_keyboard: TelegramInlineButton[][];
+};
+
+type TelegramBotCommand = {
+  command: string;
+  description: string;
+};
+
+type SocialPlatform = "facebook" | "youtube" | "tiktok" | "instagram";
+
+type TopicRow = {
+  topic_name: string;
+  thread_id: number;
+};
+
+type LinkRow = {
+  profile_url: string;
+  topic_name: string;
+};
+
+type ParsedLink = {
+  profileUrl: string;
+  platform: SocialPlatform;
+};
+
+type AdminState = {
+  action: string;
+  payload: Record<string, unknown>;
+};
+
+type CallbackTokenRow = {
+  action: string;
+  payload: string;
+};
+
+type SyncItem = {
+  video_id?: string;
+  profile_url?: string;
+  topic_name?: string;
+  thread_id?: number;
+  platform?: string;
+  post_url?: string;
+  telegram_message_ids?: unknown;
+  error?: string;
+};
+
+const app = new Hono<{ Bindings: Bindings }>();
+const SUPPORTED_SOCIAL_LABEL = "Facebook, YouTube, TikTok, Instagram";
+const CALLBACK_PREFIX = "tok:";
+const FLOW_CANCEL_CALLBACK = "flow:cancel";
+const DELETE_LINK_PAGE_PREFIX = "page:del_link:";
+const DELETE_TOPIC_PAGE_PREFIX = "page:del_topic:";
+const DELETE_PAGE_SIZE = 5;
+const BOT_COMMANDS: TelegramBotCommand[] = [
+  { command: "add_topic", description: "Create one or more topics" },
+  { command: "del_topic", description: "Delete a topic" },
+  { command: "add_link", description: "Add links to a topic" },
+  { command: "del_link", description: "Delete a link" },
+  { command: "list_links", description: "List saved links" },
+  { command: "cancel", description: "Cancel the current flow" },
+];
+const TRACKING_QUERY_KEYS = new Set([
+  "_r",
+  "_t",
+  "__cft__",
+  "__tn__",
+  "fbclid",
+  "feature",
+  "gclid",
+  "igsh",
+  "igshid",
+  "is_from_webapp",
+  "locale",
+  "mibextid",
+  "refer",
+  "referer",
+  "s",
+  "sender_device",
+  "share_app_id",
+  "share_iid",
+  "share_link_id",
+  "si",
+  "source",
+  "timestamp",
+  "utm_campaign",
+  "utm_content",
+  "utm_medium",
+  "utm_source",
+  "utm_term",
+  "web_id",
+]);
+
+function jsonError(message: string, status = 400) {
+  return new Response(JSON.stringify({ ok: false, error: message }), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+function normalizeTopicName(value: string) {
+  return value.trim().replace(/\s+/g, " ");
+}
+
+function hostMatches(host: string, domains: string[]) {
+  const normalized = host.toLowerCase().replace(/^\.+/, "");
+  return domains.some((domain) => normalized === domain || normalized.endsWith(`.${domain}`));
+}
+
+function stripSocialUrlNoise(url: URL) {
+  for (const key of Array.from(url.searchParams.keys())) {
+    const lowerKey = key.toLowerCase();
+    if (lowerKey.startsWith("utm_") || TRACKING_QUERY_KEYS.has(lowerKey)) {
+      url.searchParams.delete(key);
+    }
+  }
+
+  const host = url.hostname;
+  if (
+    hostMatches(host, [
+      "instagram.com",
+      "tiktok.com",
+      "youtu.be",
+      "youtube.com",
+      "youtube-nocookie.com",
+    ])
+  ) {
+    url.search = "";
+    return;
+  }
+
+  if (hostMatches(host, ["facebook.com", "fb.com", "fb.watch"])) {
+    const path = url.pathname.toLowerCase();
+    const profileId = path === "/profile.php" ? url.searchParams.get("id") || "" : "";
+    url.search = "";
+    if (profileId) url.searchParams.set("id", profileId);
+  }
+}
+
+function normalizeUrl(value: string) {
+  const raw = value.trim();
+  if (!raw) return "";
+  const url = new URL(raw.match(/^https?:\/\//i) ? raw : `https://${raw}`);
+  url.hash = "";
+  url.pathname = url.pathname.replace(/\/+/g, "/").replace(/\/$/, "");
+  url.hostname = url.hostname.toLowerCase();
+  stripSocialUrlNoise(url);
+  return url.toString();
+}
+
+function detectSocialPlatform(value: string): SocialPlatform | "" {
+  try {
+    const url = new URL(normalizeUrl(value));
+    const host = url.hostname;
+    if (hostMatches(host, ["facebook.com", "fb.com", "fb.watch"])) return "facebook";
+    if (hostMatches(host, ["youtube.com", "youtu.be", "youtube-nocookie.com"])) return "youtube";
+    if (hostMatches(host, ["tiktok.com"])) return "tiktok";
+    if (hostMatches(host, ["instagram.com"])) return "instagram";
+    return "";
+  } catch (_error) {
+    return "";
+  }
+}
+
+function normalizeSupportedSocialUrl(value: string) {
+  let profileUrl = "";
+  try {
+    profileUrl = normalizeUrl(value);
+  } catch (_error) {
+    throw new Error("Invalid link.");
+  }
+  const platform = detectSocialPlatform(profileUrl);
+  if (!platform) {
+    throw new Error(`Unsupported link. Supported platforms: ${SUPPORTED_SOCIAL_LABEL}.`);
+  }
+  return { profileUrl, platform };
+}
+
+function uuid() {
+  return crypto.randomUUID();
+}
+
+function parseCommand(text = "") {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/")) return { command: "", args: "" };
+  const [head, ...rest] = trimmed.split(/\s+/);
+  return {
+    command: head.split("@", 1)[0].toLowerCase(),
+    args: rest.join(" ").trim(),
+  };
+}
+
+function splitNonEmptyLines(value = "") {
+  return value
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function parseTopicLines(value = "") {
+  const seen = new Set<string>();
+  const topics: string[] = [];
+  for (const line of splitNonEmptyLines(value)) {
+    const topic = normalizeTopicName(line);
+    if (!topic || seen.has(topic)) continue;
+    seen.add(topic);
+    topics.push(topic);
+  }
+  return topics;
+}
+
+function parseSupportedLinkLines(value = "") {
+  const links: ParsedLink[] = [];
+  const invalid: string[] = [];
+  const seen = new Set<string>();
+
+  for (const line of splitNonEmptyLines(value)) {
+    try {
+      const link = normalizeSupportedSocialUrl(line);
+      if (seen.has(link.profileUrl)) continue;
+      seen.add(link.profileUrl);
+      links.push(link);
+    } catch (error) {
+      invalid.push(`${line}: ${error instanceof Error ? error.message : "Invalid link."}`);
+    }
+  }
+
+  return { links, invalid };
+}
+
+function stringArrayFromPayload(payload: Record<string, unknown>, key: string) {
+  const value = payload[key];
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+function sameStringArray(left: string[], right: string[]) {
+  return left.length === right.length && left.every((item, index) => item === right[index]);
+}
+
+function truncateLines(lines: string[], limit = 3900) {
+  const output: string[] = [];
+  let length = 0;
+  for (const line of lines) {
+    const nextLength = length + line.length + 1;
+    if (nextLength > limit) {
+      output.push("...");
+      break;
+    }
+    output.push(line);
+    length = nextLength;
+  }
+  return output.join("\n");
+}
+
+function isAdminPrivate(message: TelegramMessage, env: Bindings) {
+  return (
+    message.chat?.type === "private" &&
+    String(message.from?.id || "") === String(env.ADMIN_USER_ID || "")
+  );
+}
+
+function isAdminPrivateCallback(query: TelegramCallbackQuery, env: Bindings) {
+  return (
+    query.message?.chat?.type === "private" &&
+    String(query.from?.id || "") === String(env.ADMIN_USER_ID || "")
+  );
+}
+
+function adminUserId(message: TelegramMessage | TelegramCallbackQuery, env: Bindings) {
+  return String(message.from?.id || env.ADMIN_USER_ID || "");
+}
+
+async function telegram(env: Bindings, method: string, payload: Record<string, unknown>) {
+  const response = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json<any>();
+  if (!data.ok) {
+    throw new Error(data.description || `Telegram ${method} failed`);
+  }
+  return data.result;
+}
+
+async function sendText(
+  env: Bindings,
+  chatId: number | string,
+  text: string,
+  replyMarkup?: TelegramReplyMarkup,
+) {
+  const payload: Record<string, unknown> = {
+    chat_id: chatId,
+    text: text.slice(0, 3900),
+    disable_web_page_preview: true,
+  };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  await telegram(env, "sendMessage", payload);
+}
+
+async function editText(
+  env: Bindings,
+  chatId: number | string,
+  messageId: number,
+  text: string,
+  replyMarkup?: TelegramReplyMarkup,
+) {
+  const payload: Record<string, unknown> = {
+    chat_id: chatId,
+    message_id: messageId,
+    text: text.slice(0, 3900),
+    disable_web_page_preview: true,
+  };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  await telegram(env, "editMessageText", payload);
+}
+
+async function answerCallback(env: Bindings, callbackQueryId: string, text?: string) {
+  const payload: Record<string, unknown> = { callback_query_id: callbackQueryId };
+  if (text) payload.text = text;
+  try {
+    await telegram(env, "answerCallbackQuery", payload);
+  } catch (_error) {
+    // Callback acknowledgements are best-effort; the actual action result is sent separately.
+  }
+}
+
+async function syncBotCommandMenu(env: Bindings) {
+  try {
+    await telegram(env, "setMyCommands", {
+      commands: BOT_COMMANDS,
+      scope: { type: "default" },
+    });
+  } catch (_error) {
+    // Command menu sync is best-effort; admin actions should still continue.
+  }
+}
+
+async function setAdminState(
+  env: Bindings,
+  userId: string,
+  action: string,
+  payload: Record<string, unknown> = {},
+) {
+  await env.DB.prepare(
+    "INSERT INTO Admin_State (user_id, action, payload, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(user_id) DO UPDATE SET action = excluded.action, payload = excluded.payload, updated_at = CURRENT_TIMESTAMP",
+  )
+    .bind(userId, action, JSON.stringify(payload))
+    .run();
+}
+
+async function getAdminState(env: Bindings, userId: string): Promise<AdminState | null> {
+  const row = await env.DB.prepare("SELECT action, payload FROM Admin_State WHERE user_id = ?")
+    .bind(userId)
+    .first<{ action: string; payload: string }>();
+  if (!row) return null;
+  return {
+    action: row.action,
+    payload: JSON.parse(row.payload || "{}") as Record<string, unknown>,
+  };
+}
+
+async function clearAdminState(env: Bindings, userId: string) {
+  await env.DB.prepare("DELETE FROM Admin_State WHERE user_id = ?").bind(userId).run();
+}
+
+async function createCallbackToken(
+  env: Bindings,
+  action: string,
+  payload: Record<string, unknown> = {},
+) {
+  const token = crypto.randomUUID().replace(/-/g, "");
+  await env.DB.prepare(
+    "INSERT INTO Callback_Tokens (token, action, payload, created_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+  )
+    .bind(token, action, JSON.stringify(payload))
+    .run();
+  return `${CALLBACK_PREFIX}${token}`;
+}
+
+async function consumeCallbackToken(env: Bindings, callbackData: string) {
+  const token = callbackData.slice(CALLBACK_PREFIX.length);
+  const row = await env.DB.prepare("SELECT action, payload FROM Callback_Tokens WHERE token = ?")
+    .bind(token)
+    .first<CallbackTokenRow>();
+  if (!row) throw new Error("This button has expired. Please run the command again.");
+  await env.DB.prepare("DELETE FROM Callback_Tokens WHERE token = ?").bind(token).run();
+  return {
+    action: row.action,
+    payload: JSON.parse(row.payload || "{}") as Record<string, unknown>,
+  };
+}
+
+async function listTopics(env: Bindings) {
+  const { results } = await env.DB.prepare(
+    "SELECT topic_name, thread_id FROM Topics ORDER BY topic_name",
+  ).all<TopicRow>();
+  return results;
+}
+
+async function listLinks(env: Bindings) {
+  const { results } = await env.DB.prepare(
+    "SELECT profile_url, topic_name FROM Links ORDER BY topic_name, profile_url",
+  ).all<LinkRow>();
+  return results;
+}
+
+function normalizedStoredUrlKey(value: string) {
+  try {
+    return normalizeUrl(value);
+  } catch (_error) {
+    return value.trim();
+  }
+}
+
+async function existingLinksByNormalizedUrl(env: Bindings) {
+  const rows = await listLinks(env);
+  const byUrl = new Map<string, LinkRow[]>();
+  for (const row of rows) {
+    const key = normalizedStoredUrlKey(row.profile_url);
+    const group = byUrl.get(key) || [];
+    group.push(row);
+    byUrl.set(key, group);
+  }
+  return byUrl;
+}
+
+async function buildTopicSelectionKeyboard(env: Bindings, topics: TopicRow[]) {
+  const rows: TelegramInlineButton[][] = [];
+  for (let index = 0; index < topics.length; index += 2) {
+    const row: TelegramInlineButton[] = [];
+    for (const topic of topics.slice(index, index + 2)) {
+      row.push({
+        text: topic.topic_name,
+        callback_data: await createCallbackToken(env, "add_link_select_topic", {
+          topicName: topic.topic_name,
+        }),
+      });
+    }
+    rows.push(row);
+  }
+  rows.push([{ text: "Cancel", callback_data: FLOW_CANCEL_CALLBACK }]);
+  return { inline_keyboard: rows };
+}
+
+async function buildConfirmKeyboard(
+  env: Bindings,
+  action: string,
+  payload: Record<string, unknown>,
+) {
+  return {
+    inline_keyboard: [
+      [{ text: "Confirm", callback_data: await createCallbackToken(env, action, payload) }],
+      [{ text: "Cancel", callback_data: FLOW_CANCEL_CALLBACK }],
+    ],
+  };
+}
+
+function paginate<T>(items: T[], page: number, pageSize: number) {
+  const pageCount = Math.max(1, Math.ceil(items.length / pageSize));
+  const currentPage = Math.min(Math.max(page, 0), pageCount - 1);
+  const start = currentPage * pageSize;
+  return {
+    currentPage,
+    pageCount,
+    items: items.slice(start, start + pageSize),
+  };
+}
+
+async function buildDeleteLinksKeyboard(env: Bindings, links: LinkRow[], page: number) {
+  const pageData = paginate(links, page, DELETE_PAGE_SIZE);
+  const rows: TelegramInlineButton[][] = [];
+
+  for (const link of pageData.items) {
+    rows.push([
+      {
+        text: link.profile_url,
+        callback_data: await createCallbackToken(env, "delete_link_item", {
+          profileUrl: link.profile_url,
+        }),
+      },
+    ]);
+  }
+
+  const previousPage = Math.max(0, pageData.currentPage - 1);
+  const nextPage = Math.min(pageData.pageCount - 1, pageData.currentPage + 1);
+  rows.push([
+    { text: "Previous", callback_data: `${DELETE_LINK_PAGE_PREFIX}${previousPage}` },
+    { text: "Cancel", callback_data: FLOW_CANCEL_CALLBACK },
+    { text: "Next", callback_data: `${DELETE_LINK_PAGE_PREFIX}${nextPage}` },
+  ]);
+
+  return {
+    pageData,
+    replyMarkup: { inline_keyboard: rows },
+  };
+}
+
+async function buildDeleteTopicsKeyboard(env: Bindings, topics: TopicRow[], page: number) {
+  const pageData = paginate(topics, page, DELETE_PAGE_SIZE);
+  const rows: TelegramInlineButton[][] = [];
+
+  for (const topic of pageData.items) {
+    rows.push([
+      {
+        text: topic.topic_name,
+        callback_data: await createCallbackToken(env, "delete_topic_item", {
+          topicName: topic.topic_name,
+        }),
+      },
+    ]);
+  }
+
+  const previousPage = Math.max(0, pageData.currentPage - 1);
+  const nextPage = Math.min(pageData.pageCount - 1, pageData.currentPage + 1);
+  rows.push([
+    { text: "Previous", callback_data: `${DELETE_TOPIC_PAGE_PREFIX}${previousPage}` },
+    { text: "Cancel", callback_data: FLOW_CANCEL_CALLBACK },
+    { text: "Next", callback_data: `${DELETE_TOPIC_PAGE_PREFIX}${nextPage}` },
+  ]);
+
+  return {
+    pageData,
+    replyMarkup: { inline_keyboard: rows },
+  };
+}
+
+async function sendOrEdit(
+  env: Bindings,
+  chatId: number | string,
+  text: string,
+  replyMarkup?: TelegramReplyMarkup,
+  messageId?: number,
+) {
+  if (messageId) {
+    await editText(env, chatId, messageId, text, replyMarkup);
+    return;
+  }
+  await sendText(env, chatId, text, replyMarkup);
+}
+
+async function promptAddLinkTopic(env: Bindings, chatId: number | string, userId: string) {
+  const topics = await listTopics(env);
+  if (!topics.length) {
+    await clearAdminState(env, userId);
+    return sendText(env, chatId, "No topics found. Use /add_topic first.");
+  }
+
+  await setAdminState(env, userId, "add_link_select_topic");
+  return sendText(
+    env,
+    chatId,
+    "Choose a topic for the links:",
+    await buildTopicSelectionKeyboard(env, topics),
+  );
+}
+
+async function promptAddTopicNames(env: Bindings, chatId: number | string, userId: string) {
+  await setAdminState(env, userId, "add_topic_wait_names");
+  return sendText(env, chatId, "Send the topic names to create, one topic per line.");
+}
+
+async function showAddTopicConfirmation(
+  env: Bindings,
+  chatId: number | string,
+  userId: string,
+  value: string,
+) {
+  const topicNames = parseTopicLines(value);
+  if (!topicNames.length) {
+    return sendText(env, chatId, "No valid topic names found. Send one topic name per line.");
+  }
+
+  const existing = new Set((await listTopics(env)).map((topic) => topic.topic_name));
+  const lines = [`Confirm creating ${topicNames.length} topic(s):`];
+  for (const topicName of topicNames) {
+    lines.push(`- ${topicName}${existing.has(topicName) ? " (already exists, will skip)" : ""}`);
+  }
+
+  const payload = { topicNames };
+  await setAdminState(env, userId, "add_topic_confirm", payload);
+  return sendText(
+    env,
+    chatId,
+    truncateLines(lines),
+    await buildConfirmKeyboard(env, "add_topic_confirm", payload),
+  );
+}
+
+async function createTopics(env: Bindings, topicNames: string[]) {
+  const existing = new Set((await listTopics(env)).map((topic) => topic.topic_name));
+  const created: string[] = [];
+  const skipped: string[] = [];
+
+  for (const topicName of topicNames) {
+    if (existing.has(topicName)) {
+      skipped.push(topicName);
+      continue;
+    }
+
+    const result = await telegram(env, "createForumTopic", {
+      chat_id: env.GROUP_CHAT_ID,
+      name: topicName,
+    });
+    const threadId = Number(result.message_thread_id);
+    await env.DB.prepare(
+      "INSERT INTO Topics (topic_name, thread_id) VALUES (?, ?) ON CONFLICT(topic_name) DO UPDATE SET thread_id = excluded.thread_id",
+    )
+      .bind(topicName, threadId)
+      .run();
+    existing.add(topicName);
+    created.push(`${topicName} (thread_id=${threadId})`);
+  }
+
+  return { created, skipped };
+}
+
+async function showAddLinkConfirmation(
+  env: Bindings,
+  chatId: number | string,
+  userId: string,
+  topicName: string,
+  value: string,
+) {
+  const { links, invalid } = parseSupportedLinkLines(value);
+  if (invalid.length) {
+    return sendText(env, chatId, truncateLines(["Some links are invalid:", ...invalid]));
+  }
+  if (!links.length) {
+    return sendText(env, chatId, "No valid links found. Send one link per line.");
+  }
+
+  const existingByUrl = await existingLinksByNormalizedUrl(env);
+  const moveWarnings: string[] = [];
+  const sameTopic: string[] = [];
+  for (const link of links) {
+    const existingRows = existingByUrl.get(link.profileUrl) || [];
+    if (!existingRows.length) continue;
+    const oldTopics = Array.from(new Set(existingRows.map((row) => row.topic_name)));
+    if (oldTopics.every((oldTopic) => oldTopic === topicName)) {
+      sameTopic.push(link.profileUrl);
+      continue;
+    }
+    moveWarnings.push(`${link.profileUrl}: ${oldTopics.join(", ")} -> ${topicName}`);
+  }
+
+  const lines = [`Confirm saving ${links.length} link(s) to topic '${topicName}':`];
+  for (const link of links) lines.push(`- ${link.profileUrl}`);
+  if (moveWarnings.length) {
+    lines.push("", "Warning: these links already belong to another topic and will be moved:");
+    for (const warning of moveWarnings) lines.push(`- ${warning}`);
+  }
+  if (sameTopic.length) {
+    lines.push("", "Already in this topic:");
+    for (const profileUrl of sameTopic) lines.push(`- ${profileUrl}`);
+  }
+
+  const payload = {
+    topicName,
+    profileUrls: links.map((link) => link.profileUrl),
+  };
+  await setAdminState(env, userId, "add_link_confirm", payload);
+  return sendText(
+    env,
+    chatId,
+    truncateLines(lines),
+    await buildConfirmKeyboard(env, "add_link_confirm", payload),
+  );
+}
+
+async function upsertLinksToTopic(env: Bindings, topicName: string, profileUrls: string[]) {
+  const existingByUrl = await existingLinksByNormalizedUrl(env);
+  const statements: D1PreparedStatement[] = [];
+
+  for (const profileUrl of profileUrls) {
+    const existingRows = existingByUrl.get(profileUrl) || [];
+    for (const existing of existingRows) {
+      if (existing.profile_url !== profileUrl) {
+        statements.push(
+          env.DB.prepare("DELETE FROM Links WHERE profile_url = ?").bind(existing.profile_url),
+        );
+      }
+    }
+    statements.push(
+      env.DB.prepare(
+        "INSERT INTO Links (id, profile_url, topic_name) VALUES (?, ?, ?) ON CONFLICT(profile_url) DO UPDATE SET topic_name = excluded.topic_name",
+      ).bind(uuid(), profileUrl, topicName),
+    );
+  }
+
+  if (statements.length) await env.DB.batch(statements);
+}
+
+async function deleteLinkByValue(env: Bindings, value: string) {
+  const profileUrl = normalizeUrl(value);
+  const result = await env.DB.prepare("DELETE FROM Links WHERE profile_url = ?")
+    .bind(profileUrl)
+    .run();
+  if (result.meta.changes) return { deleted: true, profileUrl };
+
+  const matches = (await listLinks(env)).filter(
+    (row) => normalizedStoredUrlKey(row.profile_url) === profileUrl,
+  );
+  if (!matches.length) return { deleted: false, profileUrl };
+
+  const statements = matches.map((row) =>
+    env.DB.prepare("DELETE FROM Links WHERE profile_url = ?").bind(row.profile_url),
+  );
+  await env.DB.batch(statements);
+  return { deleted: true, profileUrl };
+}
+
+async function deleteTopicByName(env: Bindings, topicName: string) {
+  const topic = normalizeTopicName(topicName);
+  const row = await env.DB.prepare("SELECT thread_id FROM Topics WHERE topic_name = ?")
+    .bind(topic)
+    .first<{ thread_id: number }>();
+  if (!row) return { deleted: false, topicName: topic };
+
+  try {
+    await telegram(env, "deleteForumTopic", {
+      chat_id: env.GROUP_CHAT_ID,
+      message_thread_id: row.thread_id,
+    });
+  } catch (_error) {
+    await telegram(env, "closeForumTopic", {
+      chat_id: env.GROUP_CHAT_ID,
+      message_thread_id: row.thread_id,
+    });
+  }
+
+  await env.DB.prepare("DELETE FROM Links WHERE topic_name = ?").bind(topic).run();
+  await env.DB.prepare("DELETE FROM Topics WHERE topic_name = ?").bind(topic).run();
+  return { deleted: true, topicName: topic };
+}
+
+async function showDeleteLinksPage(
+  env: Bindings,
+  chatId: number | string,
+  userId: string,
+  page: number,
+  messageId?: number,
+) {
+  const links = await listLinks(env);
+  if (!links.length) {
+    await clearAdminState(env, userId);
+    return sendOrEdit(env, chatId, "No links found.", undefined, messageId);
+  }
+
+  await setAdminState(env, userId, "del_link_wait_text");
+  const { pageData, replyMarkup } = await buildDeleteLinksKeyboard(env, links, page);
+  const text = `Choose a link to delete (page ${pageData.currentPage + 1}/${pageData.pageCount}) or send the link in chat.`;
+  return sendOrEdit(env, chatId, text, replyMarkup, messageId);
+}
+
+async function showDeleteTopicsPage(
+  env: Bindings,
+  chatId: number | string,
+  userId: string,
+  page: number,
+  messageId?: number,
+) {
+  const topics = await listTopics(env);
+  if (!topics.length) {
+    await clearAdminState(env, userId);
+    return sendOrEdit(env, chatId, "No topics found.", undefined, messageId);
+  }
+
+  await setAdminState(env, userId, "del_topic_wait_text");
+  const { pageData, replyMarkup } = await buildDeleteTopicsKeyboard(env, topics, page);
+  const text = `Choose a topic to delete (page ${pageData.currentPage + 1}/${pageData.pageCount}) or send the topic name in chat.`;
+  return sendOrEdit(env, chatId, text, replyMarkup, messageId);
+}
+
+async function deleteLinksFromText(
+  env: Bindings,
+  chatId: number | string,
+  userId: string,
+  text: string,
+) {
+  const values = splitNonEmptyLines(text);
+  if (!values.length) return sendText(env, chatId, "Send the link to delete.");
+
+  const deleted: string[] = [];
+  const missing: string[] = [];
+  for (const value of values) {
+    const result = await deleteLinkByValue(env, value);
+    if (result.deleted) deleted.push(result.profileUrl);
+    else missing.push(result.profileUrl);
+  }
+
+  await clearAdminState(env, userId);
+  const lines = [`Deleted ${deleted.length} link(s).`];
+  if (deleted.length) lines.push(...deleted.map((item) => `- ${item}`));
+  if (missing.length) lines.push("", "Not found:", ...missing.map((item) => `- ${item}`));
+  return sendText(env, chatId, truncateLines(lines));
+}
+
+async function deleteTopicsFromText(
+  env: Bindings,
+  chatId: number | string,
+  userId: string,
+  text: string,
+) {
+  const values = parseTopicLines(text);
+  if (!values.length) return sendText(env, chatId, "Send the topic name to delete.");
+
+  const deleted: string[] = [];
+  const missing: string[] = [];
+  for (const value of values) {
+    const result = await deleteTopicByName(env, value);
+    if (result.deleted) deleted.push(result.topicName);
+    else missing.push(result.topicName);
+  }
+
+  await clearAdminState(env, userId);
+  const lines = [`Deleted/closed ${deleted.length} topic(s).`];
+  if (deleted.length) lines.push(...deleted.map((item) => `- ${item}`));
+  if (missing.length) lines.push("", "Not found:", ...missing.map((item) => `- ${item}`));
+  return sendText(env, chatId, truncateLines(lines));
+}
+
+function assertInternalAuth(request: Request, env: Bindings) {
+  const expected = env.INTERNAL_API_SECRET;
+  const headerSecret = request.headers.get("x-api-secret") || "";
+  const auth = request.headers.get("authorization") || "";
+  const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+  return Boolean(expected && (headerSecret === expected || bearer === expected));
+}
+
+function syncValue(value: unknown) {
+  return typeof value === "string" ? value : "";
+}
+
+function syncThreadId(value: unknown) {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric : null;
+}
+
+function syncTelegramMessageIds(value: unknown) {
+  if (!Array.isArray(value)) return "[]";
+  return JSON.stringify(value.map((item) => Number(item)).filter((item) => Number.isFinite(item)));
+}
+
+function deliveryStatusStatement(env: Bindings, item: SyncItem, status: "sent" | "failed") {
+  return env.DB.prepare(
+    "INSERT INTO Delivery_Status (video_id, profile_url, topic_name, thread_id, platform, post_url, status, telegram_message_ids, error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(video_id) DO UPDATE SET profile_url = excluded.profile_url, topic_name = excluded.topic_name, thread_id = excluded.thread_id, platform = excluded.platform, post_url = excluded.post_url, status = excluded.status, telegram_message_ids = excluded.telegram_message_ids, error = excluded.error, updated_at = CURRENT_TIMESTAMP",
+  ).bind(
+    item.video_id || "",
+    syncValue(item.profile_url),
+    syncValue(item.topic_name),
+    syncThreadId(item.thread_id),
+    syncValue(item.platform),
+    syncValue(item.post_url),
+    status,
+    syncTelegramMessageIds(item.telegram_message_ids),
+    status === "failed" ? syncValue(item.error) : "",
+  );
+}
+
+async function handleAdminCommand(env: Bindings, message: TelegramMessage) {
+  const chatId = message.chat?.id;
+  if (!chatId) return;
+  const userId = adminUserId(message, env);
+
+  const { command, args } = parseCommand(message.text || "");
+  try {
+    if (!command) {
+      const state = await getAdminState(env, userId);
+      if (!state) return;
+
+      if (state.action === "add_link_wait_links") {
+        const topicName =
+          typeof state.payload.topicName === "string" ? state.payload.topicName : "";
+        if (!topicName) {
+          await clearAdminState(env, userId);
+          return sendText(env, chatId, "Invalid add-link session. Please run /add_link again.");
+        }
+        return showAddLinkConfirmation(env, chatId, userId, topicName, message.text || "");
+      }
+
+      if (state.action === "add_topic_wait_names") {
+        return showAddTopicConfirmation(env, chatId, userId, message.text || "");
+      }
+
+      if (state.action === "del_link_wait_text") {
+        return deleteLinksFromText(env, chatId, userId, message.text || "");
+      }
+
+      if (state.action === "del_topic_wait_text") {
+        return deleteTopicsFromText(env, chatId, userId, message.text || "");
+      }
+
+      return;
+    }
+
+    await clearAdminState(env, userId);
+
+    if (command === "/cancel") {
+      return sendText(env, chatId, "Canceled.");
+    }
+
+    if (command === "/scan_once") {
+      return sendText(
+        env,
+        chatId,
+        "/scan_once is a stale menu command and is not handled by this bot. The command menu has been updated; it may take Telegram a moment to refresh.",
+      );
+    }
+
+    if (command === "/add_topic") {
+      if (!args) return promptAddTopicNames(env, chatId, userId);
+      return showAddTopicConfirmation(env, chatId, userId, args);
+    }
+
+    if (command === "/del_topic") {
+      const topicName = normalizeTopicName(args);
+      if (!topicName) return showDeleteTopicsPage(env, chatId, userId, 0);
+      const result = await deleteTopicByName(env, topicName);
+      return sendText(
+        env,
+        chatId,
+        result.deleted
+          ? `Deleted/closed topic '${result.topicName}'.`
+          : `Topic not found: ${result.topicName}`,
+      );
+    }
+
+    if (command === "/add_link") {
+      return promptAddLinkTopic(env, chatId, userId);
+    }
+
+    if (command === "/del_link") {
+      if (!args) return showDeleteLinksPage(env, chatId, userId, 0);
+      const result = await deleteLinkByValue(env, args);
+      return sendText(env, chatId, result.deleted ? "Link deleted." : "Link not found.");
+    }
+
+    if (command === "/list_links") {
+      const results = await listLinks(env);
+      const text = results.length
+        ? truncateLines(results.map((row) => `- ${row.profile_url} -> ${row.topic_name}`))
+        : "No links found.";
+      return sendText(env, chatId, text);
+    }
+  } catch (error) {
+    return sendText(
+      env,
+      chatId,
+      `Error: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+async function handleAdminCallback(env: Bindings, query: TelegramCallbackQuery) {
+  const chatId = query.message?.chat?.id;
+  const messageId = query.message?.message_id;
+  const userId = adminUserId(query, env);
+  const data = query.data || "";
+  if (!chatId || !messageId || !data) return answerCallback(env, query.id);
+
+  try {
+    if (data === FLOW_CANCEL_CALLBACK) {
+      await clearAdminState(env, userId);
+      await answerCallback(env, query.id, "Canceled.");
+      return editText(env, chatId, messageId, "Canceled.");
+    }
+
+    if (data.startsWith(DELETE_LINK_PAGE_PREFIX)) {
+      const page = Number(data.slice(DELETE_LINK_PAGE_PREFIX.length)) || 0;
+      await answerCallback(env, query.id);
+      return showDeleteLinksPage(env, chatId, userId, page, messageId);
+    }
+
+    if (data.startsWith(DELETE_TOPIC_PAGE_PREFIX)) {
+      const page = Number(data.slice(DELETE_TOPIC_PAGE_PREFIX.length)) || 0;
+      await answerCallback(env, query.id);
+      return showDeleteTopicsPage(env, chatId, userId, page, messageId);
+    }
+
+    if (!data.startsWith(CALLBACK_PREFIX)) {
+      await answerCallback(env, query.id, "Invalid button.");
+      return;
+    }
+
+    const token = await consumeCallbackToken(env, data);
+
+    if (token.action === "add_link_select_topic") {
+      const state = await getAdminState(env, userId);
+      if (state?.action !== "add_link_select_topic") {
+        throw new Error("The add-link session has expired. Please run /add_link again.");
+      }
+      const topicName = typeof token.payload.topicName === "string" ? token.payload.topicName : "";
+      if (!topicName) throw new Error("Invalid topic.");
+      await setAdminState(env, userId, "add_link_wait_links", { topicName });
+      await answerCallback(env, query.id);
+      return editText(env, chatId, messageId, `Topic: ${topicName}\nSend links, one per line.`);
+    }
+
+    if (token.action === "add_link_confirm") {
+      const topicName = typeof token.payload.topicName === "string" ? token.payload.topicName : "";
+      const profileUrls = stringArrayFromPayload(token.payload, "profileUrls");
+      if (!topicName || !profileUrls.length) throw new Error("Invalid confirmation data.");
+      const state = await getAdminState(env, userId);
+      const stateTopicName =
+        typeof state?.payload.topicName === "string" ? state.payload.topicName : "";
+      const stateProfileUrls = state ? stringArrayFromPayload(state.payload, "profileUrls") : [];
+      if (
+        state?.action !== "add_link_confirm" ||
+        stateTopicName !== topicName ||
+        !sameStringArray(stateProfileUrls, profileUrls)
+      ) {
+        throw new Error("The confirmation session has expired. Please run /add_link again.");
+      }
+      await upsertLinksToTopic(env, topicName, profileUrls);
+      await clearAdminState(env, userId);
+      await answerCallback(env, query.id, "Saved.");
+      return editText(
+        env,
+        chatId,
+        messageId,
+        `Saved ${profileUrls.length} link(s) to '${topicName}'.`,
+      );
+    }
+
+    if (token.action === "add_topic_confirm") {
+      const topicNames = stringArrayFromPayload(token.payload, "topicNames");
+      if (!topicNames.length) throw new Error("Invalid confirmation data.");
+      const state = await getAdminState(env, userId);
+      const stateTopicNames = state ? stringArrayFromPayload(state.payload, "topicNames") : [];
+      if (state?.action !== "add_topic_confirm" || !sameStringArray(stateTopicNames, topicNames)) {
+        throw new Error("The confirmation session has expired. Please run /add_topic again.");
+      }
+      const result = await createTopics(env, topicNames);
+      await clearAdminState(env, userId);
+      await answerCallback(env, query.id, "Topics created.");
+      const lines = [`Created ${result.created.length} topic(s).`];
+      if (result.created.length) lines.push(...result.created.map((item) => `- ${item}`));
+      if (result.skipped.length) {
+        lines.push("", "Already existed, skipped:", ...result.skipped.map((item) => `- ${item}`));
+      }
+      return editText(env, chatId, messageId, truncateLines(lines));
+    }
+
+    if (token.action === "delete_link_item") {
+      const state = await getAdminState(env, userId);
+      if (state?.action !== "del_link_wait_text") {
+        throw new Error("The delete-link session has expired. Please run /del_link again.");
+      }
+      const profileUrl =
+        typeof token.payload.profileUrl === "string" ? token.payload.profileUrl : "";
+      if (!profileUrl) throw new Error("Invalid link.");
+      const result = await deleteLinkByValue(env, profileUrl);
+      await clearAdminState(env, userId);
+      await answerCallback(env, query.id, result.deleted ? "Deleted." : "Not found.");
+      return editText(
+        env,
+        chatId,
+        messageId,
+        result.deleted ? `Deleted link:\n${result.profileUrl}` : "Link not found.",
+      );
+    }
+
+    if (token.action === "delete_topic_item") {
+      const state = await getAdminState(env, userId);
+      if (state?.action !== "del_topic_wait_text") {
+        throw new Error("The delete-topic session has expired. Please run /del_topic again.");
+      }
+      const topicName = typeof token.payload.topicName === "string" ? token.payload.topicName : "";
+      if (!topicName) throw new Error("Invalid topic.");
+      const result = await deleteTopicByName(env, topicName);
+      await clearAdminState(env, userId);
+      await answerCallback(env, query.id, result.deleted ? "Deleted." : "Not found.");
+      return editText(
+        env,
+        chatId,
+        messageId,
+        result.deleted
+          ? `Deleted/closed topic '${result.topicName}'.`
+          : `Topic not found: ${result.topicName}`,
+      );
+    }
+
+    await answerCallback(env, query.id, "Invalid button.");
+  } catch (error) {
+    const message = `Error: ${error instanceof Error ? error.message : String(error)}`;
+    await answerCallback(env, query.id, message.slice(0, 180));
+    return sendText(env, chatId, message);
+  }
+}
+
+app.post("/webhook", async (c) => {
+  const update = await c.req.json<any>();
+  const message = update.message as TelegramMessage | undefined;
+  if (message && isAdminPrivate(message, c.env)) {
+    await syncBotCommandMenu(c.env);
+    await handleAdminCommand(c.env, message);
+  }
+  const callbackQuery = update.callback_query as TelegramCallbackQuery | undefined;
+  if (callbackQuery && isAdminPrivateCallback(callbackQuery, c.env)) {
+    await syncBotCommandMenu(c.env);
+    await handleAdminCallback(c.env, callbackQuery);
+  }
+  return c.json({ ok: true });
+});
+
+app.get("/api/targets", async (c) => {
+  if (!assertInternalAuth(c.req.raw, c.env)) return jsonError("unauthorized", 401);
+  const { results } = await c.env.DB.prepare(
+    "SELECT Links.profile_url, Links.topic_name, Topics.thread_id FROM Links JOIN Topics ON Topics.topic_name = Links.topic_name ORDER BY Links.profile_url",
+  ).all<{ profile_url: string; topic_name: string; thread_id: number }>();
+  return c.json(
+    results
+      .map((row) => ({ ...row, platform: detectSocialPlatform(row.profile_url) }))
+      .filter((row) => row.platform),
+  );
+});
+
+app.get("/api/history", async (c) => {
+  if (!assertInternalAuth(c.req.raw, c.env)) return jsonError("unauthorized", 401);
+  const { results } = await c.env.DB.prepare(
+    "SELECT video_id FROM Sent_History ORDER BY timestamp DESC",
+  ).all<{
+    video_id: string;
+  }>();
+  return c.json(results.map((row) => row.video_id));
+});
+
+app.post("/api/sync", async (c) => {
+  if (!assertInternalAuth(c.req.raw, c.env)) return jsonError("unauthorized", 401);
+  const payload = await c.req.json<{ sent?: SyncItem[]; failed?: SyncItem[] }>();
+  const sent = Array.isArray(payload.sent) ? payload.sent : [];
+  const failed = Array.isArray(payload.failed) ? payload.failed : [];
+  const statements: D1PreparedStatement[] = [];
+
+  for (const item of sent.filter((item) => item.video_id)) {
+    statements.push(
+      c.env.DB.prepare(
+        "INSERT INTO Sent_History (video_id, profile_url, timestamp) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(video_id) DO UPDATE SET timestamp = excluded.timestamp",
+      ).bind(item.video_id, item.profile_url || ""),
+    );
+    statements.push(deliveryStatusStatement(c.env, item, "sent"));
+  }
+
+  for (const item of failed.filter((item) => item.video_id)) {
+    statements.push(deliveryStatusStatement(c.env, item, "failed"));
+  }
+
+  if (statements.length) await c.env.DB.batch(statements);
+  return c.json({
+    ok: true,
+    sent_synced: sent.filter((item) => item.video_id).length,
+    failed_synced: failed.filter((item) => item.video_id).length,
+  });
+});
+
+export default app;

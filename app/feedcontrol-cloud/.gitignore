@@ -1,0 +1,17 @@
+# Environment and local secrets
+.dev.vars
+.env
+.env.*
+!.env.example
+
+# Cloudflare / Node
+node_modules/
+.wrangler/
+.wrangler-config/
+dist/
+
+# Build and editor noise
+.DS_Store
+.idea/
+.vscode/
+*.log

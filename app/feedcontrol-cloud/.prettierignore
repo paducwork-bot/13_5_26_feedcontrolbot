@@ -1,0 +1,13 @@
+node_modules/
+.wrangler/
+data/
+__pycache__/
+*.pyc
+*.sqlite3
+*.db
+*.png
+*.jpg
+*.jpeg
+*.gif
+telegram_web_debug*.json
+package-lock.json

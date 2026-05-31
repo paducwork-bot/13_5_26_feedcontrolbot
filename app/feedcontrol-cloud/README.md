@@ -1,0 +1,98 @@
+# FeedControl Cloud
+
+Cloudflare Worker + D1 control plane for FeedControl.
+
+This project does not store crawled video files, debug HTML, screenshots, or media artifacts. It stores only control data:
+
+- Telegram topics
+- monitored profile/channel URLs
+- topic routing
+- sent post IDs for deduplication
+- runner delivery status, including Telegram message IDs and send errors
+
+## Runtime Responsibilities
+
+- Receive Telegram admin commands through `POST /webhook`.
+- Create/delete Telegram forum topics.
+- Store topic and URL mappings in Cloudflare D1.
+- Expose authenticated internal APIs for the local runner.
+- Store delivery status synced by the runner after the runner sends directly to Telegram.
+
+The cloud project does not relay crawled media files. The runner uploads media directly to Telegram and then syncs delivery metadata back to the cloud API.
+
+## Internal API
+
+Every internal endpoint requires `x-api-secret: <INTERNAL_API_SECRET>` or `Authorization: Bearer <INTERNAL_API_SECRET>`.
+
+- `GET /api/targets`: returns crawl targets with `profile_url`, `topic_name`, `thread_id`, and `platform`.
+- `GET /api/history`: returns sent post IDs.
+- `POST /api/sync`: accepts sent and failed delivery records from the runner. Successful records are written to `Sent_History`; all delivery records are written to `Delivery_Status`.
+
+## Telegram Admin Commands
+
+Commands are accepted only from `ADMIN_USER_ID` in private chat with the bot.
+
+```text
+/add_topic
+/del_topic [topic_name]
+/add_link
+/del_link [profile_link]
+/list_links
+```
+
+`/add_topic` and `/add_link` use inline confirmation buttons. `/del_topic` and `/del_link`
+show a paginated inline keyboard when no argument is supplied; after opening that flow, the
+admin can also send the topic name or link as plain text to delete it immediately.
+
+## Development Setup
+
+```bash
+npm install
+npm run typecheck
+```
+
+This project does not use `.env`. For local `wrangler dev`, use `.dev.vars`.
+
+```bash
+cp .dev.vars.example .dev.vars
+```
+
+For the development server only, set the same values as Cloudflare secrets:
+
+```bash
+npx wrangler secret put BOT_TOKEN
+npx wrangler secret put ADMIN_USER_ID
+npx wrangler secret put GROUP_CHAT_ID
+npx wrangler secret put INTERNAL_API_SECRET
+```
+
+Create the D1 database if needed, put the `database_id` in `wrangler.toml`, then run:
+
+```bash
+npm run d1:migrate:remote
+```
+
+Deploy to the development server only:
+
+```bash
+npm run deploy
+```
+
+Set the Telegram webhook:
+
+```bash
+curl "https://api.telegram.org/bot$BOT_TOKEN/setWebhook?url=https://<worker-domain>/webhook"
+```
+
+## File Layout
+
+```text
+.
+├── src/index.ts
+├── migrations/0001_schema.sql
+├── migrations/0002_admin_interactions.sql
+├── migrations/0003_delivery_status.sql
+├── wrangler.toml
+├── package.json
+└── tsconfig.json
+```

@@ -1,0 +1,32 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Runtime media and logs
+data/
+logs/
+.pyrogram/
+*.session
+*.session-journal
+
+# Python
+__pycache__/
+.pycache/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local debug captures
+telegram_web_debug*.json
+telegram_web_debug*.png
+debug_post.html
+debug_post.txt
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

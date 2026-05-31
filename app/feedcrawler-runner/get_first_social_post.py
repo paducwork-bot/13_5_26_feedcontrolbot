@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+
+from feedcrawler.ingestion import history_ids_from_env
+from feedcrawler.platforms import douyin as crawl_douyin
+from feedcrawler.platforms import facebook as crawl_facebook
+from feedcrawler.platforms import instagram as crawl_instagram
+from feedcrawler.platforms import threads as crawl_threads
+from feedcrawler.platforms import tiktok as crawl_tiktok
+from feedcrawler.platforms import youtube as crawl_youtube
+from feedcrawler.urls import validate_supported_social_url
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+PROFILE_DIR = "/Volumes/WD_BLACK/System/Chrome_Profiles/Profile_01"
+FACEBOOK_URL = "https://www.facebook.com/phuong.luuthanh.9"
+DEBUG_PORT = 9222
+CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+DATA_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "data"))
+CHROME_RUNTIME_TEMP_DIR = "/Volumes/WD_BLACK/System/Temp"
+_CRAWLER_HISTORY_IDS = None
+
+
+def load_env_file(path):
+    if not os.path.exists(path):
+        return
+    with open(path, "r", encoding="utf-8") as file:
+        for raw_line in file:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                value = value[1:-1]
+            if key:
+                os.environ.setdefault(key, value)
+
+
+def env_int(name, default):
+    raw_value = os.environ.get(name, "").strip()
+    if not raw_value:
+        return default
+    try:
+        return int(raw_value)
+    except ValueError:
+        return default
+
+
+def refresh_config_from_env():
+    global PROFILE_DIR, FACEBOOK_URL, DEBUG_PORT, CHROME_BIN, DATA_DIR, CHROME_RUNTIME_TEMP_DIR
+    PROFILE_DIR = os.environ.get("CHROME_PROFILE_DIR", PROFILE_DIR)
+    FACEBOOK_URL = os.environ.get("FACEBOOK_URL", FACEBOOK_URL)
+    DEBUG_PORT = env_int("CHROME_DEBUG_PORT", DEBUG_PORT)
+    CHROME_BIN = os.environ.get("CHROME_BIN", CHROME_BIN)
+    DATA_DIR = os.path.abspath(os.environ.get("DATA_DIR", DATA_DIR))
+    CHROME_RUNTIME_TEMP_DIR = os.environ.get("CHROME_RUNTIME_TEMP_DIR", CHROME_RUNTIME_TEMP_DIR)
+
+
+load_env_file(os.path.join(SCRIPT_DIR, ".env"))
+refresh_config_from_env()
+
+
+def configure_platform_modules(args):
+    modules = (
+        crawl_facebook,
+        crawl_youtube,
+        crawl_tiktok,
+        crawl_instagram,
+        crawl_threads,
+        crawl_douyin,
+    )
+    for module in modules:
+        if hasattr(module, "PROFILE_DIR"):
+            module.PROFILE_DIR = args.profile_dir or PROFILE_DIR
+        if hasattr(module, "DATA_DIR"):
+            module.DATA_DIR = args.output_dir or DATA_DIR
+        if hasattr(module, "CHROME_BIN"):
+            module.CHROME_BIN = CHROME_BIN
+        if hasattr(module, "CHROME_RUNTIME_TEMP_DIR"):
+            module.CHROME_RUNTIME_TEMP_DIR = CHROME_RUNTIME_TEMP_DIR
+
+    if hasattr(crawl_facebook, "TELEGRAM_BOT_TOKEN"):
+        crawl_facebook.TELEGRAM_BOT_TOKEN = os.environ.get(
+            "BOT_TOKEN",
+            os.environ.get("TELEGRAM_BOT_TOKEN", ""),
+        ).strip()
+        crawl_facebook.TELEGRAM_CHAT_ID = os.environ.get(
+            "GROUP_CHAT_ID",
+            os.environ.get("TELEGRAM_CHAT_ID", crawl_facebook.TELEGRAM_CHAT_ID),
+        ).strip()
+        crawl_facebook.TELEGRAM_MESSAGE_THREAD_ID = os.environ.get(
+            "TELEGRAM_MESSAGE_THREAD_ID",
+            os.environ.get("MESSAGE_THREAD_ID", ""),
+        ).strip()
+        crawl_facebook.TELEGRAM_SEND_ENABLED = os.environ.get(
+            "TELEGRAM_SEND_ENABLED",
+            "true",
+        ).strip().lower() in {"1", "true", "yes", "y", "on"}
+        crawl_facebook.TELEGRAM_SEND_MEDIA = os.environ.get(
+            "TELEGRAM_SEND_MEDIA",
+            "true",
+        ).strip().lower() in {"1", "true", "yes", "y", "on"}
+        crawl_facebook.TELEGRAM_MAX_MEDIA_FILES = env_int("TELEGRAM_MAX_MEDIA_FILES", 10)
+
+
+def crawler_history_ids():
+    global _CRAWLER_HISTORY_IDS
+    if _CRAWLER_HISTORY_IDS is None:
+        _CRAWLER_HISTORY_IDS = history_ids_from_env()
+    return _CRAWLER_HISTORY_IDS
+
+
+def history_has_post(platform, post_id):
+    if not post_id:
+        return False
+    history = crawler_history_ids()
+    return f"{platform}:{post_id}" in history or str(post_id) in history
+
+
+def platform_debug_port(platform, default):
+    return env_int(f"{platform.upper()}_CHROME_DEBUG_PORT", default)
+
+
+def build_parser():
+    default_url = (
+        os.environ.get("SOCIAL_PROFILE_URL", "").strip()
+        or os.environ.get("PROFILE_URL", "").strip()
+        or os.environ.get("FACEBOOK_URL", "").strip()
+        or FACEBOOK_URL
+    )
+    parser = argparse.ArgumentParser(description="Crawl latest social posts with scan/dedupe pipeline")
+    parser.add_argument("url_arg", nargs="?", help="Profile/channel/story/post URL to crawl.")
+    parser.add_argument("--url", default=default_url, help="Profile/channel/story/post URL to crawl.")
+    parser.add_argument("--no-telegram", action="store_true", help="Only save files to DATA_DIR; do not send Telegram from crawler.")
+    parser.add_argument("--debug", action="store_true", help="Save crawler debug artifacts when supported.")
+    parser.add_argument("--dry-run", action="store_true", help="Resolve metadata without downloader step where supported.")
+    parser.add_argument("--scan-limit", default=5, type=int, help="Number of latest URLs to scan before history filtering.")
+    parser.add_argument(
+        "--seekin-url",
+        default=os.environ.get("DOUYIN_SEEKIN_URL", "https://www.seekin.ai/douyin-downloader/"),
+        help="Seekin Douyin downloader URL.",
+    )
+    parser.add_argument(
+        "--wait-seekin",
+        default=env_int("DOUYIN_WAIT_SEEKIN", 30),
+        type=int,
+        help="Seconds to wait for Seekin Douyin download results.",
+    )
+    parser.add_argument(
+        "--douyin-verify-timeout",
+        default=env_int("DOUYIN_VERIFY_TIMEOUT", 120),
+        type=int,
+        help="Seconds to wait while user solves Douyin verification in Chrome.",
+    )
+    parser.add_argument(
+        "--click-download",
+        action="store_true",
+        help="Click the final browser download button when a downloader page exposes one.",
+    )
+    parser.add_argument(
+        "--timeout-seconds",
+        default=env_int("CRAWLER_TIMEOUT_SECONDS", 180),
+        type=int,
+        help="Maximum seconds for one social link. Use 0 to disable.",
+    )
+    parser.add_argument(
+        "--youtube-tab",
+        default=os.environ.get("YOUTUBE_TAB", "videos"),
+        choices=("videos", "shorts", "streams"),
+        help="YouTube channel tab to inspect.",
+    )
+    parser.add_argument(
+        "--instagram-mode",
+        default=os.environ.get("INSTAGRAM_MODE", "auto"),
+        choices=("auto", "post", "reel", "story"),
+        help="Use post/reel crawler, reel-only crawler, story crawler, or auto priority.",
+    )
+    parser.add_argument("--debug-port", default=None, type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--profile-dir", default=PROFILE_DIR, help=argparse.SUPPRESS)
+    parser.add_argument("--output-dir", default=DATA_DIR, help=argparse.SUPPRESS)
+    return parser
+
+
+def timeout_handler(_signum, _frame):
+    raise TimeoutError("crawler exceeded configured per-link timeout")
+
+
+def _exit_code(results):
+    if results is None:
+        return 0
+    if isinstance(results, int):
+        return int(results)
+    if not results:
+        return 0
+    codes = [int((item or {}).get("exit_code", 0) or 0) for item in results]
+    return 0 if any(code == 0 for code in codes) else max(codes)
+
+
+def main():
+    args = build_parser().parse_args()
+    args.output_dir = os.path.abspath(args.output_dir or DATA_DIR)
+    configure_platform_modules(args)
+    target_url = args.url_arg or args.url
+    try:
+        platform, normalized_url = validate_supported_social_url(target_url)
+    except ValueError as error:
+        print(str(error))
+        return 2
+
+    print("===== SOCIAL PLATFORM =====")
+    print(platform)
+    print(normalized_url)
+
+    if args.timeout_seconds > 0:
+        signal.signal(signal.SIGALRM, timeout_handler)
+        signal.alarm(args.timeout_seconds)
+
+    history_ids = crawler_history_ids()
+    limit = max(1, int(args.scan_limit or 5))
+    try:
+        if platform == "facebook":
+            args.debug_port = args.debug_port or platform_debug_port("facebook", DEBUG_PORT)
+            results = crawl_facebook.crawl_fb_targets(normalized_url, history_ids=history_ids, limit=limit, args=args, no_telegram=args.no_telegram)
+            return _exit_code(results)
+        if platform == "youtube":
+            args.debug_port = args.debug_port or platform_debug_port("youtube", 9226)
+            results = crawl_youtube.crawl_yt_targets(normalized_url, history_ids=history_ids, limit=limit, args=args, no_telegram=args.no_telegram)
+            return _exit_code(results)
+        if platform == "tiktok":
+            args.debug_port = args.debug_port or platform_debug_port("tiktok", 9227)
+            results = crawl_tiktok.crawl_tiktok_targets(normalized_url, history_ids=history_ids, limit=limit, args=args, no_telegram=args.no_telegram)
+            return _exit_code(results)
+        if platform == "instagram":
+            results = crawl_instagram.crawl_ig_targets(normalized_url, history_ids=history_ids, limit=limit, args=args, no_telegram=args.no_telegram)
+            return _exit_code(results)
+        if platform == "threads":
+            args.debug_port = args.debug_port or platform_debug_port("threads", 9225)
+            results = crawl_threads.crawl_threads_targets(
+                normalized_url,
+                history_ids=history_ids,
+                limit=limit,
+                args=args,
+            )
+            return _exit_code(results)
+        if platform == "douyin":
+            args.debug_port = args.debug_port or platform_debug_port("douyin", 9228)
+            results = crawl_douyin.crawl_douyin_targets(normalized_url, history_ids=history_ids, limit=limit, args=args)
+            return _exit_code(results)
+    except TimeoutError as error:
+        print(f"Crawler timeout sau {args.timeout_seconds} giay: {error}")
+        return 124
+    finally:
+        if args.timeout_seconds > 0:
+            signal.alarm(0)
+
+    print(f"Platform khong duoc ho tro: {platform or '(unknown)'}")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
