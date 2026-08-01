@@ -1,7 +1,7 @@
 import os
 import unittest
 
-import get_first_social_post as crawler
+import crawl_target as crawler
 
 
 class HistorySkipTest(unittest.TestCase):

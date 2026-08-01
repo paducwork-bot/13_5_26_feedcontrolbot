@@ -6,6 +6,12 @@ import argparse
 import os
 import signal
 
+from feedcrawler.config import (
+    RUNNER_ROOT,
+    ensure_chrome_profile_dir,
+    runner_chrome_profile_dir,
+    runner_data_dir,
+)
 from feedcrawler.ingestion import history_ids_from_env
 from feedcrawler.platforms import douyin as crawl_douyin
 from feedcrawler.platforms import facebook as crawl_facebook
@@ -15,13 +21,13 @@ from feedcrawler.platforms import tiktok as crawl_tiktok
 from feedcrawler.platforms import youtube as crawl_youtube
 from feedcrawler.urls import validate_supported_social_url
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SCRIPT_DIR = str(RUNNER_ROOT)
 
-PROFILE_DIR = "/Volumes/WD_BLACK/System/Chrome_Profiles/Profile_01"
+PROFILE_DIR = str(runner_chrome_profile_dir())
 FACEBOOK_URL = "https://www.facebook.com/phuong.luuthanh.9"
 DEBUG_PORT = 9222
 CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-DATA_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "data"))
+DATA_DIR = str(runner_data_dir())
 CHROME_RUNTIME_TEMP_DIR = "/Volumes/WD_BLACK/System/Temp"
 _CRAWLER_HISTORY_IDS = None
 
@@ -55,11 +61,11 @@ def env_int(name, default):
 
 def refresh_config_from_env():
     global PROFILE_DIR, FACEBOOK_URL, DEBUG_PORT, CHROME_BIN, DATA_DIR, CHROME_RUNTIME_TEMP_DIR
-    PROFILE_DIR = os.environ.get("CHROME_PROFILE_DIR", PROFILE_DIR)
+    PROFILE_DIR = str(runner_chrome_profile_dir(os.environ.get("CHROME_PROFILE_DIR", PROFILE_DIR)))
     FACEBOOK_URL = os.environ.get("FACEBOOK_URL", FACEBOOK_URL)
     DEBUG_PORT = env_int("CHROME_DEBUG_PORT", DEBUG_PORT)
     CHROME_BIN = os.environ.get("CHROME_BIN", CHROME_BIN)
-    DATA_DIR = os.path.abspath(os.environ.get("DATA_DIR", DATA_DIR))
+    DATA_DIR = str(runner_data_dir(os.environ.get("DATA_DIR", DATA_DIR)))
     CHROME_RUNTIME_TEMP_DIR = os.environ.get("CHROME_RUNTIME_TEMP_DIR", CHROME_RUNTIME_TEMP_DIR)
 
 
@@ -177,6 +183,17 @@ def build_parser():
         help="YouTube channel tab to inspect.",
     )
     parser.add_argument(
+        "--youtube-downloader-url",
+        default=os.environ.get("YOUTUBE_DOWNLOADER_URL", "https://app.ytdown.to/en32/"),
+        help="YouTube downloader URL.",
+    )
+    parser.add_argument(
+        "--wait-youtube-downloader",
+        default=env_int("YOUTUBE_WAIT_DOWNLOADER", 35),
+        type=int,
+        help="Seconds to wait for the YouTube downloader to expose download options.",
+    )
+    parser.add_argument(
         "--instagram-mode",
         default=os.environ.get("INSTAGRAM_MODE", "auto"),
         choices=("auto", "post", "reel", "story"),
@@ -205,7 +222,8 @@ def _exit_code(results):
 
 def main():
     args = build_parser().parse_args()
-    args.output_dir = os.path.abspath(args.output_dir or DATA_DIR)
+    args.output_dir = str(runner_data_dir(args.output_dir or DATA_DIR))
+    args.profile_dir = str(ensure_chrome_profile_dir(args.profile_dir or PROFILE_DIR))
     configure_platform_modules(args)
     target_url = args.url_arg or args.url
     try:

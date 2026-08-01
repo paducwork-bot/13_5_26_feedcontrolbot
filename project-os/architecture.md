@@ -93,6 +93,9 @@ root
 │   └── feedcrawler-runner
 │       ├── feedcrawler
 │       │   ├── ingestion.py
+│       │   ├── sync_cloud.py
+│       │   ├── manage_crawl.py
+│       │   ├── delivery.py
 │       │   ├── paths.py
 │       │   ├── urls.py
 │       │   └── platforms
@@ -100,7 +103,7 @@ root
 │       ├── tools
 │       ├── docs
 │       ├── prefect_flow.py
-│       ├── get_first_social_post.py
+│       ├── crawl_target.py
 │       ├── requirements.txt
 │       ├── pyproject.toml
 │       └── README.md
@@ -147,15 +150,12 @@ Should not own:
 
 Responsibilities:
 
-- Batch orchestration.
-- Worker API calls.
-- Subprocess execution of the single URL crawler.
-- Output parsing.
-- Direct Telegram message/media sending.
-- Sent/failed delivery status sync.
-- Runtime media cleanup.
+- Batch orchestration over the explicit runner pipeline stages.
+- Per-run manifest creation under `DATA_DIR/_runs/<run_id>/`.
+- Calls delivery stage for direct Telegram message/media sending, cloud delivery sync, and
+  runtime media cleanup.
 
-### `app/feedcrawler-runner/get_first_social_post.py`
+### `app/feedcrawler-runner/crawl_target.py`
 
 Responsibilities:
 
@@ -168,6 +168,11 @@ Responsibilities:
 
 Responsibilities:
 
+- Cloud target/history sync helpers in `sync_cloud.py`.
+- Crawl plan creation, platform dispatch, output parsing, and crawl result manifests in
+  `manage_crawl.py`.
+- Telegram upload, delivery records, delivery result manifests, delivery sync, and cleanup
+  helpers in `delivery.py`.
 - URL helpers.
 - Path/output helpers.
 - Candidate ingestion and dedupe helpers.

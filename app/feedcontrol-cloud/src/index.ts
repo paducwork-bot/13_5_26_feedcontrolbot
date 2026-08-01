@@ -37,7 +37,7 @@ type TelegramBotCommand = {
   description: string;
 };
 
-type SocialPlatform = "facebook" | "youtube" | "tiktok" | "instagram";
+type SocialPlatform = "facebook" | "youtube" | "tiktok" | "instagram" | "threads" | "douyin";
 
 type TopicRow = {
   topic_name: string;
@@ -76,7 +76,7 @@ type SyncItem = {
 };
 
 const app = new Hono<{ Bindings: Bindings }>();
-const SUPPORTED_SOCIAL_LABEL = "Facebook, YouTube, TikTok, Instagram";
+const SUPPORTED_SOCIAL_LABEL = "Facebook, YouTube, TikTok, Instagram, Threads, Douyin";
 const CALLBACK_PREFIX = "tok:";
 const FLOW_CANCEL_CALLBACK = "flow:cancel";
 const DELETE_LINK_PAGE_PREFIX = "page:del_link:";
@@ -149,6 +149,10 @@ function stripSocialUrlNoise(url: URL) {
   if (
     hostMatches(host, [
       "instagram.com",
+      "threads.com",
+      "threads.net",
+      "douyin.com",
+      "iesdouyin.com",
       "tiktok.com",
       "youtu.be",
       "youtube.com",
@@ -186,6 +190,8 @@ function detectSocialPlatform(value: string): SocialPlatform | "" {
     if (hostMatches(host, ["youtube.com", "youtu.be", "youtube-nocookie.com"])) return "youtube";
     if (hostMatches(host, ["tiktok.com"])) return "tiktok";
     if (hostMatches(host, ["instagram.com"])) return "instagram";
+    if (hostMatches(host, ["threads.com", "threads.net"])) return "threads";
+    if (hostMatches(host, ["douyin.com", "iesdouyin.com"])) return "douyin";
     return "";
   } catch (_error) {
     return "";

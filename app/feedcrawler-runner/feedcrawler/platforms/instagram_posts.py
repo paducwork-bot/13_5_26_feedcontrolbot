@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import socket
-import struct
 import subprocess
 import tempfile
 import time
@@ -17,13 +16,33 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from feedcrawler.cdp import CDPClient
+from feedcrawler.config import (
+    RUNNER_ROOT,
+    ensure_chrome_profile_dir,
+    runner_chrome_profile_dir,
+    runner_chrome_profile_mode,
+    runner_data_dir,
+)
 
-PROFILE_DIR = "/Volumes/WD_BLACK/System/Chrome_Profiles/Profile_01"
+
+PROFILE_DIR = str(runner_chrome_profile_dir())
 INSTAGRAM_URL = "https://www.instagram.com/linhllle/"
 DEBUG_PORT = 9223
 CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 CHROME_RUNTIME_TEMP_DIR = "/Volumes/WD_BLACK/System/Temp"
+CHROME_PROFILE_MODE = runner_chrome_profile_mode(
+    os.environ.get("INSTAGRAM_CHROME_PROFILE_MODE", os.environ.get("CHROME_PROFILE_MODE", ""))
+)
+CHROME_LAUNCHER = os.environ.get("INSTAGRAM_CHROME_LAUNCHER", os.environ.get("CHROME_LAUNCHER", "open")).strip().lower()
+CHROME_NEW_WINDOW = os.environ.get("INSTAGRAM_CHROME_NEW_WINDOW", "1").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "y",
+    "on",
+}
 
 
 def terminate_browser_process(browser_process):
@@ -54,8 +73,8 @@ def cleanup_runtime_profile(runtime_profile):
         pass
     except Exception as error:
         print(f"Khong xoa duoc Chrome runtime profile tam {abs_profile}: {error}")
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(SCRIPT_DIR, "data_ins")
+SCRIPT_DIR = str(RUNNER_ROOT)
+DATA_DIR = str(runner_data_dir())
 
 
 def parse_args():
@@ -94,130 +113,44 @@ def write_debug_file(output_dir, reason, payload):
     return debug_path
 
 
-class CDPClient:
-    def __init__(self, websocket_url):
-        self.host, self.port, self.path = self._parse_ws_url(websocket_url)
-        self.sock = socket.create_connection((self.host, self.port), timeout=10)
-        self.next_id = 1
-        self._handshake()
-        self.sock.settimeout(90)
-
-    @staticmethod
-    def _parse_ws_url(url):
-        if not url.startswith("ws://"):
-            raise ValueError(f"Unsupported websocket URL: {url}")
-        rest = url[len("ws://") :]
-        host_port, path = rest.split("/", 1)
-        if ":" in host_port:
-            host, port = host_port.rsplit(":", 1)
-            return host, int(port), "/" + path
-        return host_port, 80, "/" + path
-
-    def _handshake(self):
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        request = (
-            f"GET {self.path} HTTP/1.1\r\n"
-            f"Host: {self.host}:{self.port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.sock.sendall(request.encode("ascii"))
-        response = self.sock.recv(4096)
-        if b" 101 " not in response:
-            raise RuntimeError(f"WebSocket handshake failed: {response!r}")
-
-    def close(self):
-        self.sock.close()
-
-    def call(self, method, params=None):
-        message_id = self.next_id
-        self.next_id += 1
-        payload = {"id": message_id, "method": method}
-        if params is not None:
-            payload["params"] = params
-        self._send_text(json.dumps(payload))
-
-        while True:
-            message = json.loads(self._recv_text())
-            if message.get("id") == message_id:
-                if "error" in message:
-                    raise RuntimeError(message["error"])
-                return message.get("result")
-
-    def _send_text(self, text):
-        payload = text.encode("utf-8")
-        header = bytearray([0x81])
-        length = len(payload)
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header.extend(struct.pack("!H", length))
-        else:
-            header.append(0x80 | 127)
-            header.extend(struct.pack("!Q", length))
-        mask = os.urandom(4)
-        header.extend(mask)
-        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-        self.sock.sendall(header + masked)
-
-    def _recv_text(self):
-        while True:
-            first_two = self._recv_exact(2)
-            opcode = first_two[0] & 0x0F
-            masked = first_two[1] & 0x80
-            length = first_two[1] & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", self._recv_exact(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", self._recv_exact(8))[0]
-
-            mask = self._recv_exact(4) if masked else b""
-            payload = self._recv_exact(length)
-            if masked:
-                payload = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-
-            if opcode == 0x1:
-                return payload.decode("utf-8")
-            if opcode == 0x8:
-                raise RuntimeError("WebSocket closed")
-
-    def _recv_exact(self, size):
-        chunks = []
-        received = 0
-        while received < size:
-            chunk = self.sock.recv(size - received)
-            if not chunk:
-                raise RuntimeError("Socket closed")
-            chunks.append(chunk)
-            received += len(chunk)
-        return b"".join(chunks)
 
 
 def open_chrome():
-    if not os.path.isdir(PROFILE_DIR):
-        raise FileNotFoundError(f"Khong tim thay folder profile: {PROFILE_DIR}")
+    profile_dir = str(ensure_chrome_profile_dir(PROFILE_DIR))
 
-    runtime_profile = copy_profile_to_temp()
+    use_original_profile = runner_chrome_profile_mode(CHROME_PROFILE_MODE) == "original"
+    runtime_profile = None if use_original_profile else copy_profile_to_temp()
+    user_data_dir = profile_dir if use_original_profile else runtime_profile
     chrome_args = [
         f"--remote-debugging-port={DEBUG_PORT}",
         "--remote-debugging-address=127.0.0.1",
+        "--profile-directory=Default",
+        "--use-mock-keychain",
         "--no-first-run",
         "--no-default-browser-check",
-        f"--user-data-dir={runtime_profile}",
-        INSTAGRAM_URL,
+        f"--user-data-dir={user_data_dir}",
     ]
+    if CHROME_NEW_WINDOW:
+        chrome_args.append("--new-window")
+    chrome_args.append(INSTAGRAM_URL)
 
-    if os.path.exists(CHROME_BIN):
+    if CHROME_LAUNCHER == "open":
+        browser_process = subprocess.Popen(["open", "-na", "Google Chrome", "--args", *chrome_args])
+        if use_original_profile:
+            return None, None
+    elif os.path.exists(CHROME_BIN):
         browser_process = subprocess.Popen([CHROME_BIN, *chrome_args])
+        if use_original_profile:
+            return None, None
     else:
         browser_process = subprocess.Popen(["open", "-na", "Google Chrome", "--args", *chrome_args])
+        if use_original_profile:
+            return None, None
     return runtime_profile, browser_process
 
 
 def copy_profile_to_temp():
+    source_profile = ensure_chrome_profile_dir(PROFILE_DIR)
     runtime_profile = tempfile.mkdtemp(prefix="chrome_profile_01_instagram_runtime_", dir=CHROME_RUNTIME_TEMP_DIR)
 
     def ignore(_directory, names):
@@ -240,7 +173,7 @@ def copy_profile_to_temp():
 
     os.makedirs(CHROME_RUNTIME_TEMP_DIR, exist_ok=True)
     print("Dang copy profile sang folder tam de tranh bi khoa profile...")
-    shutil.copytree(PROFILE_DIR, runtime_profile, dirs_exist_ok=True, ignore=ignore)
+    shutil.copytree(source_profile, runtime_profile, dirs_exist_ok=True, ignore=ignore)
     return runtime_profile
 
 
@@ -542,11 +475,16 @@ async includeDebug => {
         return value || '';
       }
     };
-    const resourceVideoUrls = () => {
+    const resourceVideoItems = () => {
       try {
         return performance.getEntriesByType('resource')
-          .map(entry => normalizeMediaUrl(entry.name || ''))
-          .filter(url => {
+          .map(entry => ({
+            url: normalizeMediaUrl(entry.name || ''),
+            size: Math.round(entry.transferSize || entry.encodedBodySize || 0),
+            initiatorType: entry.initiatorType || ''
+          }))
+          .filter(item => {
+            const url = item.url || '';
             const lower = url.toLowerCase();
             if (!lower || lower.startsWith('blob:') || lower.startsWith('data:')) return false;
             if (!(lower.includes('fbcdn') || lower.includes('cdninstagram'))) return false;
@@ -597,8 +535,12 @@ async includeDebug => {
       }
     }
 
-    for (const url of resourceVideoUrls()) {
-      uniquePush(media, {type: 'video', url, extHint: 'mp4', alt: ''}, url);
+    for (const item of resourceVideoItems()) {
+      uniquePush(
+        media,
+        {type: 'video', url: item.url, extHint: 'mp4', alt: '', resource: true, size: item.size, initiatorType: item.initiatorType},
+        item.url
+      );
     }
 
     return media;
@@ -647,10 +589,92 @@ async includeDebug => {
 
     value["text"] = value.get("text", "").strip()
     value["postUrl"] = value.get("postUrl", "").strip()
-    value["media"] = value.get("media", [])
+    value["media"] = prune_post_media_items(value.get("media", []), value.get("postUrl", ""))
     value["debugText"] = value.get("debugText", "")
     value["debugHtml"] = value.get("debugHtml", "")
     return value
+
+
+def parse_instagram_efg(url):
+    try:
+        parsed = urllib.parse.urlparse(url)
+        query = urllib.parse.parse_qs(parsed.query)
+        value = (query.get("efg") or [""])[0]
+        if not value:
+            return {}
+        padding = "=" * (-len(value) % 4)
+        decoded = base64.urlsafe_b64decode((value + padding).encode("ascii"))
+        return json.loads(decoded.decode("utf-8"))
+    except Exception:
+        return {}
+
+
+def media_rank(media):
+    return int(media.get("size") or 0)
+
+
+def prune_resource_video_items(media_items):
+    resource_items = [
+        item for item in media_items
+        if item.get("url") and item.get("resource") and item.get("type") == "video"
+    ]
+    if not resource_items:
+        return []
+
+    video_tracks = []
+    audio_tracks = []
+    unknown_tracks = []
+    for item in resource_items:
+        metadata = parse_instagram_efg(item.get("url", ""))
+        item["metadata"] = metadata
+        tag = str(metadata.get("vencode_tag", "")).lower()
+        item["_rank"] = int(metadata.get("bitrate") or media_rank(item) or 0)
+        if "audio" in tag:
+            item["type"] = "audio"
+            item["extHint"] = item.get("extHint") or "m4a"
+            audio_tracks.append(item)
+        elif tag:
+            video_tracks.append(item)
+        else:
+            unknown_tracks.append(item)
+
+    selected = []
+    if video_tracks:
+        selected.append(max(video_tracks, key=lambda item: item.get("_rank", 0)))
+    if audio_tracks:
+        selected.append(max(audio_tracks, key=lambda item: item.get("_rank", 0)))
+    if not selected and unknown_tracks:
+        selected.append(max(unknown_tracks, key=media_rank))
+
+    for item in selected:
+        item.pop("_rank", None)
+    return selected
+
+
+def prune_post_media_items(media_items, post_url):
+    media = [item for item in media_items if item.get("url")]
+    is_reel = "/reel/" in urllib.parse.urlparse(post_url or "").path
+    resource_selected = prune_resource_video_items(media)
+
+    if is_reel:
+        direct_videos = [
+            item for item in media
+            if item.get("type") == "video" and not item.get("resource")
+        ]
+        selected = resource_selected or direct_videos[:1]
+    else:
+        dom_items = [item for item in media if not item.get("resource")]
+        selected = dom_items or resource_selected
+
+    seen = set()
+    result = []
+    for item in selected:
+        key = item.get("url")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        result.append(item)
+    return result[:12]
 
 
 def fetch_media_as_data_url(cdp, url):
@@ -991,16 +1015,21 @@ def get_page_debug_text(cdp):
     return value if isinstance(value, dict) else {}
 
 
-def main():
-    args = parse_args()
+def crawl_post_url(
+    post_url="",
+    include_debug=False,
+    output_dir_factory=None,
+    error_output_dir_factory=None,
+):
     os.makedirs(DATA_DIR, exist_ok=True)
     print("Dang mo Chrome profile va trang Instagram...")
     runtime_profile, browser_process = open_chrome()
 
-    websocket_url = wait_for_instagram_tab()
+    target_url = (post_url or "").strip()
+    websocket_url = wait_for_instagram_tab(target_url=target_url or INSTAGRAM_URL)
     cdp = CDPClient(websocket_url)
     try:
-        first_post_url = find_first_post_url(cdp)
+        first_post_url = target_url or find_first_post_url(cdp)
         if not first_post_url:
             print("Khong tim thay link post/reel dau tien tren profile Instagram.")
             print("Hay kiem tra Chrome profile da dang nhap Instagram va trang da tai xong.")
@@ -1015,22 +1044,25 @@ def main():
                 print(link.get("href", ""))
                 print(link.get("text", ""))
                 print("---")
-            debug_dir = make_error_output_dir("instagram_post")
+            if callable(error_output_dir_factory):
+                debug_dir = error_output_dir_factory("instagram_post")
+            else:
+                debug_dir = make_error_output_dir("instagram_post")
             debug_path = write_debug_file(debug_dir, "instagram_first_post_link_not_found", {"page": debug})
             print("\nDebug da luu:", debug_path)
-            return 1
+            return {"exit_code": 1, "output_dir": debug_dir, "post_url": "", "saved_files": []}
 
         print("\n===== LINK POST/REEL DAU TIEN =====\n")
         print(first_post_url)
         navigate_to_post(cdp, first_post_url)
-        post = extract_post(cdp, include_debug=args.debug)
+        post = extract_post(cdp, include_debug=include_debug)
         if not post.get("postUrl"):
             post["postUrl"] = first_post_url
 
         text = post.get("text", "")
         media_items = post.get("media", [])
 
-        if not text and not args.debug:
+        if not text and not include_debug:
             post = extract_post(cdp, include_debug=True)
             if not post.get("postUrl"):
                 post["postUrl"] = first_post_url
@@ -1043,11 +1075,14 @@ def main():
 
         print("\n===== CAPTION POST/REEL DAU TIEN =====\n")
         print(text or "(khong co caption)")
-        output_dir, post_id = get_post_output_dir(post)
+        if callable(output_dir_factory):
+            output_dir, post_id = output_dir_factory(post)
+        else:
+            output_dir, post_id = get_post_output_dir(post)
         content_path = write_content_file(output_dir, post)
         debug_path = ""
-        if args.debug or not text:
-            reason = "instagram_post_debug_requested" if args.debug else "instagram_post_caption_not_found"
+        if include_debug or not text:
+            reason = "instagram_post_debug_requested" if include_debug else "instagram_post_caption_not_found"
             debug_path = write_debug_file(output_dir, reason, {"post": post})
         print("\n===== OUTPUT FOLDER =====\n")
         print(output_dir)
@@ -1074,11 +1109,23 @@ def main():
                 print(path)
         else:
             print("\nKhong phat hien anh/video can luu trong post/reel dau tien.")
-        return 0
+        return {
+            "exit_code": 0,
+            "output_dir": output_dir,
+            "post_id": post_id,
+            "post_url": post.get("postUrl", first_post_url),
+            "saved_files": saved_files,
+        }
     finally:
         cdp.close()
         terminate_browser_process(browser_process)
         cleanup_runtime_profile(runtime_profile)
+
+
+def main():
+    args = parse_args()
+    result = crawl_post_url(include_debug=args.debug)
+    return int(result.get("exit_code", 0))
 
 
 if __name__ == "__main__":

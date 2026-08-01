@@ -39,12 +39,19 @@
 
 ### Python Runner
 
-- Keep `prefect_flow.py` responsible for orchestration, Telegram sending, sync, and cleanup.
+- Keep `prefect_flow.py` responsible for high-level orchestration over runner stages.
+- Keep cloud target/history fetch and delivery status API helpers in `feedcrawler/sync_cloud.py`.
+- Keep crawl planning, platform dispatch, output parsing, and crawl result manifests in
+  `feedcrawler/manage_crawl.py`.
+- Keep Telegram upload, delivery message/record helpers, delivery result manifests,
+  delivery sync, and cleanup helpers in `feedcrawler/delivery.py`.
 - Keep platform-specific crawling in `feedcrawler/platforms`.
 - Keep shared URL/path/dedupe helpers in `feedcrawler/urls.py`, `feedcrawler/paths.py`, and `feedcrawler/ingestion.py`.
 - Preserve machine-readable stdout markers used by `prefect_flow.py`, including `===== OUTPUT FOLDER =====` and `===== NO NEW TARGETS =====`.
 - Send media directly from the runner to Telegram; do not route media files through the Worker.
 - Sync both successful and failed Telegram delivery records back to cloud.
+- Delete local media only for successfully sent delivery records; keep failed delivery media
+  available for retry and debugging.
 - Do not require live external services for unit tests.
 - Do not include secrets or local credential values in tests or docs.
 

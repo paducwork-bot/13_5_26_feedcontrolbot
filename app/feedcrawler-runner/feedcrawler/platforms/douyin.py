@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from feedcrawler.config import runner_chrome_profile_dir, runner_data_dir
 from feedcrawler.ingestion import (
     extract_social_post_id,
     filter_new_candidates,
@@ -29,7 +30,7 @@ from feedcrawler.platforms.douyin_captcha import (
 )
 
 
-PROFILE_DIR = "/Volumes/WD_BLACK/System/Chrome_Profiles/Profile_01"
+PROFILE_DIR = str(runner_chrome_profile_dir())
 DOUYIN_URL = (
     "https://www.douyin.com/user/"
     "MS4wLjABAAAAYkvPhj2j6GDt4y9nOuV5w5mrOCxJcCVnO-kPbj3N0ktYn6TlhN7NSwAH9dbUIwHA"
@@ -40,9 +41,7 @@ CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 CHROME_RUNTIME_TEMP_DIR = "/Volumes/WD_BLACK/System/Temp"
 VERIFY_TIMEOUT_SECONDS = 120
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = SCRIPT_DIR.parents[1]
-DATA_DIR = os.path.abspath(os.environ.get("DATA_DIR", str(PROJECT_ROOT / "data")))
+DATA_DIR = str(runner_data_dir(os.environ.get("DATA_DIR")))
 
 MEDIA_EXTENSIONS = {
     ".aac",
@@ -67,7 +66,7 @@ def _configure_browser_core(profile_dir="", debug_port=None, output_dir=None):
     if debug_port is not None:
         DEBUG_PORT = int(debug_port)
     if output_dir:
-        DATA_DIR = os.path.abspath(output_dir)
+        DATA_DIR = str(runner_data_dir(output_dir))
 
     browser_core.PROFILE_DIR = PROFILE_DIR
     browser_core.DEBUG_PORT = DEBUG_PORT
@@ -1310,7 +1309,7 @@ def _douyin_output_dir(output_base, profile_url, post_id, status=None):
 
 
 def crawl_douyin_video_url(profile_url, candidate, output_dir=None, args=None):
-    output_base = os.path.abspath(output_dir or _arg(args, "output_dir", DATA_DIR) or DATA_DIR)
+    output_base = str(runner_data_dir(output_dir or _arg(args, "output_dir", DATA_DIR) or DATA_DIR))
     _configure_browser_core(
         profile_dir=_arg(args, "profile_dir", ""),
         debug_port=_arg(args, "debug_port", None),
@@ -1483,4 +1482,3 @@ def crawl_douyin_targets(profile_url=None, history_ids=None, limit=5, args=None,
             )
         )
     return results
-

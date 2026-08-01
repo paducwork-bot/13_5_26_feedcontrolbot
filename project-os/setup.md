@@ -23,6 +23,11 @@ python3 -m unittest discover -s tests
 ```
 
 Fill `.env` with development-only values for the Worker URL, internal API secret, Telegram credentials, and Chrome profile paths.
+The default runner Chrome profile is the repo-local `.chrome-profile-run` directory. The
+runner creates it automatically and launches Chrome from platform crawlers when browser/CDP
+access is needed. `CHROME_PROFILE_MODE=original` is the default and persists cookies/login
+sessions in `.chrome-profile-run`. `CHROME_PROFILE_MODE=copy` launches from a temporary copied
+profile and does not write new session changes back to the repo profile.
 
 ## Development Environment
 
@@ -44,7 +49,7 @@ Run one URL without Telegram sending from the crawler entry point:
 
 ```bash
 cd app/feedcrawler-runner
-python3 get_first_social_post.py --url <profile_or_channel_link> --no-telegram
+python3 crawl_target.py --url <profile_or_channel_link> --no-telegram
 ```
 
 Existing runner documentation mentions this Prefect schedule:
@@ -132,6 +137,7 @@ Use development-only values. Do not include secret values in this repository.
 - `BOT_TOKEN`
 - `GROUP_CHAT_ID`
 - `CHROME_PROFILE_DIR`
+- `CHROME_PROFILE_MODE`
 - `CHROME_DEBUG_PORT`
 - `CHROME_BIN`
 - `DATA_DIR`
@@ -156,6 +162,9 @@ Platform-specific optional names observed in docs/code:
 - `TIKTOK_CHROME_DEBUG_PORT`
 - `INSTAGRAM_CHROME_DEBUG_PORT`
 - `INSTAGRAM_STORIES_CHROME_DEBUG_PORT`
+- `INSTAGRAM_CHROME_PROFILE_MODE`
+- `INSTAGRAM_CHROME_LAUNCHER`
+- `INSTAGRAM_CHROME_NEW_WINDOW`
 - `THREADS_CHROME_DEBUG_PORT`
 - `DOUYIN_CHROME_DEBUG_PORT`
 - `YOUTUBE_TAB`
@@ -171,4 +180,5 @@ Platform-specific optional names observed in docs/code:
 
 - Do not commit `.dev.vars`, `.env`, Pyrogram session files, local data, or logs.
 - Full runner execution can require Chrome profile access, Telegram development credentials, Worker development endpoint access, and network access to social platforms.
-- Existing runner docs note that some `prefect_flow.py` constants are read before `.env` is loaded. For those values, exporting environment variables before running may be required.
+- `.chrome-profile-run/` is local runtime state. Do not commit it, copy browser sessions from other projects into it, or print cookies/login data from it.
+- `prefect_flow.py` loads the runner `.env` before resolving runner paths and pipeline settings.

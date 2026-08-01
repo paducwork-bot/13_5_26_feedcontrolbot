@@ -47,7 +47,7 @@ The cloud side stores control data and delivery metadata only. The local runner 
 ### Local Runner
 
 - Batch entry point: `cd app/feedcrawler-runner && python3 prefect_flow.py`.
-- Single URL/debug entry point: `python3 get_first_social_post.py --url <url> --no-telegram`.
+- Single URL/debug entry point: `python3 crawl_target.py --url <url> --no-telegram`.
 - Platform modules for Facebook, YouTube, TikTok, Instagram, Threads, and Douyin.
 - Scan, dedupe, crawl, Telegram send, sync, and cleanup flow.
 - Unit tests for URL helpers, path helpers, ingestion/history logic, Telegram message building, delivery sync helpers, and Threads local-data dedupe.

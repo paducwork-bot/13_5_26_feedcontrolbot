@@ -10,7 +10,6 @@ import os
 import re
 import shutil
 import socket
-import struct
 import subprocess
 import tempfile
 import time
@@ -18,8 +17,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from feedcrawler.cdp import CDPClient
+from feedcrawler.config import (
+    RUNNER_ROOT,
+    ensure_chrome_profile_dir,
+    runner_chrome_profile_dir,
+    runner_chrome_profile_mode,
+    runner_data_dir,
+)
 
-PROFILE_DIR = "/Volumes/WD_BLACK/System/Chrome_Profiles/Profile_01"
+
+PROFILE_DIR = str(runner_chrome_profile_dir())
 INSTAGRAM_USERNAME = "linhllle"
 INSTAGRAM_PROFILE_URL = f"https://www.instagram.com/{INSTAGRAM_USERNAME}/"
 INSTAGRAM_STORIES_URL = f"https://www.instagram.com/stories/{INSTAGRAM_USERNAME}/"
@@ -27,6 +35,17 @@ DEBUG_PORT = 9224
 CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 CHROME_RUNTIME_TEMP_DIR = "/Volumes/WD_BLACK/System/Temp"
+CHROME_PROFILE_MODE = runner_chrome_profile_mode(
+    os.environ.get("INSTAGRAM_CHROME_PROFILE_MODE", os.environ.get("CHROME_PROFILE_MODE", ""))
+)
+CHROME_LAUNCHER = os.environ.get("INSTAGRAM_CHROME_LAUNCHER", os.environ.get("CHROME_LAUNCHER", "open")).strip().lower()
+CHROME_NEW_WINDOW = os.environ.get("INSTAGRAM_CHROME_NEW_WINDOW", "1").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "y",
+    "on",
+}
 
 
 def terminate_browser_process(browser_process):
@@ -57,8 +76,8 @@ def cleanup_runtime_profile(runtime_profile):
         pass
     except Exception as error:
         print(f"Khong xoa duoc Chrome runtime profile tam {abs_profile}: {error}")
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(SCRIPT_DIR, "data_ins_stories")
+SCRIPT_DIR = str(RUNNER_ROOT)
+DATA_DIR = str(runner_data_dir())
 MAX_STORIES = 80
 
 
@@ -103,130 +122,44 @@ def write_debug_file(output_dir, reason, payload):
     return debug_path
 
 
-class CDPClient:
-    def __init__(self, websocket_url):
-        self.host, self.port, self.path = self._parse_ws_url(websocket_url)
-        self.sock = socket.create_connection((self.host, self.port), timeout=10)
-        self.next_id = 1
-        self._handshake()
-        self.sock.settimeout(90)
-
-    @staticmethod
-    def _parse_ws_url(url):
-        if not url.startswith("ws://"):
-            raise ValueError(f"Unsupported websocket URL: {url}")
-        rest = url[len("ws://") :]
-        host_port, path = rest.split("/", 1)
-        if ":" in host_port:
-            host, port = host_port.rsplit(":", 1)
-            return host, int(port), "/" + path
-        return host_port, 80, "/" + path
-
-    def _handshake(self):
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        request = (
-            f"GET {self.path} HTTP/1.1\r\n"
-            f"Host: {self.host}:{self.port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.sock.sendall(request.encode("ascii"))
-        response = self.sock.recv(4096)
-        if b" 101 " not in response:
-            raise RuntimeError(f"WebSocket handshake failed: {response!r}")
-
-    def close(self):
-        self.sock.close()
-
-    def call(self, method, params=None):
-        message_id = self.next_id
-        self.next_id += 1
-        payload = {"id": message_id, "method": method}
-        if params is not None:
-            payload["params"] = params
-        self._send_text(json.dumps(payload))
-
-        while True:
-            message = json.loads(self._recv_text())
-            if message.get("id") == message_id:
-                if "error" in message:
-                    raise RuntimeError(message["error"])
-                return message.get("result")
-
-    def _send_text(self, text):
-        payload = text.encode("utf-8")
-        header = bytearray([0x81])
-        length = len(payload)
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header.extend(struct.pack("!H", length))
-        else:
-            header.append(0x80 | 127)
-            header.extend(struct.pack("!Q", length))
-        mask = os.urandom(4)
-        header.extend(mask)
-        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-        self.sock.sendall(header + masked)
-
-    def _recv_text(self):
-        while True:
-            first_two = self._recv_exact(2)
-            opcode = first_two[0] & 0x0F
-            masked = first_two[1] & 0x80
-            length = first_two[1] & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", self._recv_exact(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", self._recv_exact(8))[0]
-
-            mask = self._recv_exact(4) if masked else b""
-            payload = self._recv_exact(length)
-            if masked:
-                payload = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-
-            if opcode == 0x1:
-                return payload.decode("utf-8")
-            if opcode == 0x8:
-                raise RuntimeError("WebSocket closed")
-
-    def _recv_exact(self, size):
-        chunks = []
-        received = 0
-        while received < size:
-            chunk = self.sock.recv(size - received)
-            if not chunk:
-                raise RuntimeError("Socket closed")
-            chunks.append(chunk)
-            received += len(chunk)
-        return b"".join(chunks)
 
 
 def open_chrome():
-    if not os.path.isdir(PROFILE_DIR):
-        raise FileNotFoundError(f"Khong tim thay folder profile: {PROFILE_DIR}")
+    profile_dir = str(ensure_chrome_profile_dir(PROFILE_DIR))
 
-    runtime_profile = copy_profile_to_temp()
+    use_original_profile = runner_chrome_profile_mode(CHROME_PROFILE_MODE) == "original"
+    runtime_profile = None if use_original_profile else copy_profile_to_temp()
+    user_data_dir = profile_dir if use_original_profile else runtime_profile
     chrome_args = [
         f"--remote-debugging-port={DEBUG_PORT}",
         "--remote-debugging-address=127.0.0.1",
+        "--profile-directory=Default",
+        "--use-mock-keychain",
         "--no-first-run",
         "--no-default-browser-check",
-        f"--user-data-dir={runtime_profile}",
-        INSTAGRAM_STORIES_URL,
+        f"--user-data-dir={user_data_dir}",
     ]
+    if CHROME_NEW_WINDOW:
+        chrome_args.append("--new-window")
+    chrome_args.append(INSTAGRAM_STORIES_URL)
 
-    if os.path.exists(CHROME_BIN):
+    if CHROME_LAUNCHER == "open":
+        browser_process = subprocess.Popen(["open", "-na", "Google Chrome", "--args", *chrome_args])
+        if use_original_profile:
+            return None, None
+    elif os.path.exists(CHROME_BIN):
         browser_process = subprocess.Popen([CHROME_BIN, *chrome_args])
+        if use_original_profile:
+            return None, None
     else:
         browser_process = subprocess.Popen(["open", "-na", "Google Chrome", "--args", *chrome_args])
+        if use_original_profile:
+            return None, None
     return runtime_profile, browser_process
 
 
 def copy_profile_to_temp():
+    source_profile = ensure_chrome_profile_dir(PROFILE_DIR)
     runtime_profile = tempfile.mkdtemp(prefix="chrome_profile_01_instagram_stories_runtime_", dir=CHROME_RUNTIME_TEMP_DIR)
 
     def ignore(_directory, names):
@@ -249,7 +182,7 @@ def copy_profile_to_temp():
 
     os.makedirs(CHROME_RUNTIME_TEMP_DIR, exist_ok=True)
     print("Dang copy profile sang folder tam de tranh bi khoa profile...")
-    shutil.copytree(PROFILE_DIR, runtime_profile, dirs_exist_ok=True, ignore=ignore)
+    shutil.copytree(source_profile, runtime_profile, dirs_exist_ok=True, ignore=ignore)
     return runtime_profile
 
 
@@ -356,11 +289,10 @@ def navigate_to_stories(cdp):
     wait_for_dom(cdp)
     time.sleep(4)
     if not is_story_url(current_url(cdp)):
-        cdp.call("Page.navigate", {"url": INSTAGRAM_PROFILE_URL})
-        wait_for_dom(cdp)
-        time.sleep(4)
+        return False
     click_view_story_prompt(cdp)
     wait_for_story_ready(cdp)
+    return is_story_url(current_url(cdp))
 
 
 def click_view_story_prompt(cdp):
@@ -522,8 +454,10 @@ async () => {{
   const storyId = pathParts[0] === 'stories' ? (pathParts[2] || '') : '';
   const root = document.querySelector('main') || document.body;
   const bodyText = clean(document.body?.innerText || '');
-  const unavailable = /story is unavailable|this story is unavailable|story unavailable|tin nay khong kha dung|tin khong kha dung|khong xem duoc tin/i.test(
-    bodyText.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '')
+  const normalizedBody = bodyText.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '');
+  const unavailable = (
+    /story is unavailable|this story is unavailable|story unavailable|tin nay khong kha dung|tin khong kha dung|khong xem duoc tin/i.test(normalizedBody) ||
+    /dang ky|dang nhap|log in|sign up|sign in/i.test(normalizedBody)
   );
   const uiLines = new Set([
     'Instagram', 'Send message', 'Reply', 'Message', 'More', 'Mute', 'Unmute',
@@ -1199,7 +1133,7 @@ def get_page_debug_text(cdp):
     return value if isinstance(value, dict) else {}
 
 
-def collect_stories(cdp, run_dir, include_debug=False):
+def collect_stories(cdp, run_dir, include_debug=False, output_dir_factory=None):
     stories = []
     seen_keys = set()
 
@@ -1231,7 +1165,10 @@ def collect_stories(cdp, run_dir, include_debug=False):
 
         seen_keys.add(key)
         story["index"] = len(stories) + 1
-        output_dir = get_story_output_dir(run_dir, story)
+        if callable(output_dir_factory):
+            output_dir = output_dir_factory(story)
+        else:
+            output_dir = get_story_output_dir(run_dir, story)
         story["outputDir"] = output_dir
         content_path = write_story_files(output_dir, story)
         saved_files = download_media_files(cdp, story.get("media", []), output_dir)
@@ -1257,15 +1194,7 @@ def collect_stories(cdp, run_dir, include_debug=False):
     return stories
 
 
-def main():
-    args = parse_args()
-    configure_target(
-        username=args.username,
-        url=args.url,
-        debug_port=args.debug_port,
-        profile_dir=args.profile_dir,
-    )
-    run_dir = create_run_dir()
+def has_active_story(include_debug=False):
     print("Dang mo Chrome profile va trang Instagram Stories...")
     print(f"Chi lay story 24h tu URL: {INSTAGRAM_STORIES_URL}")
     runtime_profile, browser_process = open_chrome()
@@ -1273,11 +1202,48 @@ def main():
     websocket_url = wait_for_instagram_tab()
     cdp = CDPClient(websocket_url)
     try:
-        navigate_to_stories(cdp)
-        stories = collect_stories(cdp, run_dir, include_debug=args.debug)
+        if not navigate_to_stories(cdp):
+            print("Instagram da redirect khoi story URL; profile hien khong co story active.")
+            return False
+        story = extract_current_story(cdp, include_debug=include_debug)
+        if not story or story.get("unavailable") or not story.get("isTarget"):
+            print("Instagram story khong kha dung hoac khong phai profile can lay.")
+            return False
+        return True
+    finally:
+        cdp.close()
+        terminate_browser_process(browser_process)
+        cleanup_runtime_profile(runtime_profile)
+
+
+def crawl_profile_stories(run_dir=None, include_debug=False, output_dir_factory=None):
+    run_dir = run_dir or create_run_dir()
+    print("Dang mo Chrome profile va trang Instagram Stories...")
+    print(f"Chi lay story 24h tu URL: {INSTAGRAM_STORIES_URL}")
+    runtime_profile, browser_process = open_chrome()
+
+    websocket_url = wait_for_instagram_tab()
+    cdp = CDPClient(websocket_url)
+    try:
+        if not navigate_to_stories(cdp):
+            print("Instagram da redirect khoi story URL; profile hien khong co story active.")
+            metadata_path = write_metadata_file(run_dir, [])
+            debug = get_page_debug_text(cdp)
+            debug_path = write_debug_file(run_dir, "instagram_stories_not_active", {"page": debug})
+            print("\n===== METADATA =====\n")
+            print(metadata_path)
+            print("\nDebug da luu:", debug_path)
+            return {"exit_code": 0, "run_dir": run_dir, "stories": [], "metadata_path": metadata_path}
+
+        stories = collect_stories(
+            cdp,
+            run_dir,
+            include_debug=include_debug,
+            output_dir_factory=output_dir_factory,
+        )
         metadata_path = write_metadata_file(run_dir, stories)
         debug_path = ""
-        if args.debug and stories:
+        if include_debug and stories:
             debug_path = write_debug_file(run_dir, "instagram_stories_debug_requested", {"stories": stories})
 
         if not stories:
@@ -1290,7 +1256,13 @@ def main():
             print("TITLE:", debug.get("title", ""))
             print(debug.get("text", ""))
             print("\nDebug da luu:", debug_path)
-            return 1
+            return {
+                "exit_code": 1,
+                "run_dir": run_dir,
+                "stories": [],
+                "metadata_path": metadata_path,
+                "debug_path": debug_path,
+            }
 
         print("\n===== OUTPUT FOLDER =====\n")
         print(run_dir)
@@ -1306,11 +1278,29 @@ def main():
                 print(f"  screenshot: {story['screenshotPath']}")
             for path in story.get("savedFiles", []):
                 print(f"  media: {path}")
-        return 0
+        return {
+            "exit_code": 0,
+            "run_dir": run_dir,
+            "stories": stories,
+            "metadata_path": metadata_path,
+            "debug_path": debug_path,
+        }
     finally:
         cdp.close()
         terminate_browser_process(browser_process)
         cleanup_runtime_profile(runtime_profile)
+
+
+def main():
+    args = parse_args()
+    configure_target(
+        username=args.username,
+        url=args.url,
+        debug_port=args.debug_port,
+        profile_dir=args.profile_dir,
+    )
+    result = crawl_profile_stories(include_debug=args.debug)
+    return int(result.get("exit_code", 0))
 
 
 if __name__ == "__main__":

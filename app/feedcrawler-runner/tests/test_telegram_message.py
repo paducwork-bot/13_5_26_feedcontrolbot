@@ -2,12 +2,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import prefect_flow
+from feedcrawler import delivery, manage_crawl
 
 
 class TelegramMessageTest(unittest.TestCase):
     def test_strip_source_lines_keeps_content_clean(self):
-        content, source = prefect_flow.strip_source_lines(
+        content, source = manage_crawl.strip_source_lines(
             "Caption line\n\nPost URL: https://example.com/post/1\nShared post: https://example.com/shared"
         )
 
@@ -32,7 +32,7 @@ class TelegramMessageTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            record = prefect_flow.build_post_record(
+            record = manage_crawl.build_post_record(
                 output_dir,
                 {"profile_url": "https://www.youtube.com/@demo/videos"},
                 "youtube",
@@ -60,7 +60,7 @@ class TelegramMessageTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            record = prefect_flow.build_post_record(
+            record = manage_crawl.build_post_record(
                 output_dir,
                 {"profile_url": "https://www.facebook.com/khongphaituan"},
                 "facebook",
@@ -70,7 +70,7 @@ class TelegramMessageTest(unittest.TestCase):
         self.assertEqual(record["profile_name"], "Không Phải Tuấn")
 
     def test_build_telegram_message_uses_content_and_source_sections(self):
-        message = prefect_flow.build_telegram_message(
+        message = delivery.build_telegram_message(
             {
                 "title": "Demo <Title>",
                 "content": "Creator caption",
@@ -92,8 +92,9 @@ class TelegramMessageTest(unittest.TestCase):
             (output_dir / "a.mp4").write_bytes(b"same-video")
             (output_dir / "b.mp4").write_bytes(b"same-video")
             (output_dir / "c.jpg").write_bytes(b"image")
+            (output_dir / "empty.mp4").write_bytes(b"")
 
-            media = prefect_flow.iter_post_media(output_dir)
+            media = manage_crawl.iter_post_media(output_dir)
 
         self.assertEqual([path.name for path in media], ["a.mp4", "c.jpg"])
 
@@ -101,14 +102,14 @@ class TelegramMessageTest(unittest.TestCase):
         bot_message = type("BotMessage", (), {"message_id": 123})()
         pyrogram_message = type("PyrogramMessage", (), {"id": 456})()
 
-        self.assertEqual(prefect_flow.telegram_message_ids_from_result(bot_message), [123])
+        self.assertEqual(delivery.telegram_message_ids_from_result(bot_message), [123])
         self.assertEqual(
-            prefect_flow.telegram_message_ids_from_result([bot_message, pyrogram_message]),
+            delivery.telegram_message_ids_from_result([bot_message, pyrogram_message]),
             [123, 456],
         )
 
     def test_build_sync_record_includes_delivery_status(self):
-        record = prefect_flow.build_sync_record(
+        record = delivery.build_sync_record(
             {
                 "video_id": "instagram:abc",
                 "profile_url": "https://www.instagram.com/example",
@@ -124,6 +125,21 @@ class TelegramMessageTest(unittest.TestCase):
         self.assertEqual(record["status"], "sent")
         self.assertEqual(record["telegram_message_ids"], [1001, 1002])
         self.assertEqual(record["thread_id"], 42)
+
+    def test_cloud_sync_record_strips_local_delivery_fields(self):
+        record = delivery.cloud_sync_record(
+            {
+                "video_id": "instagram:abc",
+                "profile_url": "https://www.instagram.com/example",
+                "status": "sent",
+                "media_paths": ["/tmp/video.mp4"],
+                "output_dir": "/tmp/output",
+            }
+        )
+
+        self.assertEqual(record["video_id"], "instagram:abc")
+        self.assertNotIn("media_paths", record)
+        self.assertNotIn("output_dir", record)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 
-import base64
 import datetime
 import json
 import mimetypes
@@ -8,16 +7,26 @@ import os
 import re
 import shutil
 import socket
-import struct
-import subprocess
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
+from feedcrawler.cdp import CDPClient
+from feedcrawler.chrome import (
+    cleanup_runtime_profile as _cleanup_runtime_profile,
+    copy_profile_to_temp as _copy_profile_to_temp,
+    open_chrome as _open_chrome,
+    terminate_browser_process as _terminate_browser_process,
+)
+from feedcrawler.config import (
+    RUNNER_ROOT,
+    runner_chrome_profile_dir,
+    runner_data_dir,
+)
 
-PROFILE_DIR = "/Volumes/WD_BLACK/System/Chrome_Profiles/Profile_01"
+
+PROFILE_DIR = str(runner_chrome_profile_dir())
 TIKTOK_URL = "https://www.tiktok.com/@av_abcxyz"
 SAVETIK_URL = "https://savetik.app/"
 DEBUG_PORT = 9227
@@ -27,137 +36,15 @@ CHROME_RUNTIME_TEMP_DIR = "/Volumes/WD_BLACK/System/Temp"
 
 
 def terminate_browser_process(browser_process):
-    if browser_process is None:
-        return
-    try:
-        browser_process.terminate()
-        browser_process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        browser_process.kill()
-        browser_process.wait(timeout=5)
-    except Exception as error:
-        print(f"Khong dong duoc Chrome runtime process: {error}")
+    _terminate_browser_process(browser_process)
 
 
 def cleanup_runtime_profile(runtime_profile):
-    if not runtime_profile:
-        return
-    abs_profile = os.path.abspath(runtime_profile)
-    temp_root = os.path.abspath(CHROME_RUNTIME_TEMP_DIR)
-    if not abs_profile.startswith(temp_root + os.sep):
-        print(f"Bo qua cleanup profile ngoai temp: {abs_profile}")
-        return
-    try:
-        shutil.rmtree(abs_profile)
-        print(f"Da xoa Chrome runtime profile tam: {abs_profile}")
-    except FileNotFoundError:
-        pass
-    except Exception as error:
-        print(f"Khong xoa duoc Chrome runtime profile tam {abs_profile}: {error}")
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(SCRIPT_DIR, "data_tiktok")
+    _cleanup_runtime_profile(runtime_profile, CHROME_RUNTIME_TEMP_DIR)
+SCRIPT_DIR = str(RUNNER_ROOT)
+DATA_DIR = str(runner_data_dir())
 
 
-class CDPClient:
-    def __init__(self, websocket_url):
-        self.host, self.port, self.path = self._parse_ws_url(websocket_url)
-        self.sock = socket.create_connection((self.host, self.port), timeout=10)
-        self.next_id = 1
-        self._handshake()
-        self.sock.settimeout(90)
-
-    @staticmethod
-    def _parse_ws_url(url):
-        if not url.startswith("ws://"):
-            raise ValueError(f"Unsupported websocket URL: {url}")
-        rest = url[len("ws://") :]
-        host_port, path = rest.split("/", 1)
-        if ":" in host_port:
-            host, port = host_port.rsplit(":", 1)
-            return host, int(port), "/" + path
-        return host_port, 80, "/" + path
-
-    def _handshake(self):
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        request = (
-            f"GET {self.path} HTTP/1.1\r\n"
-            f"Host: {self.host}:{self.port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.sock.sendall(request.encode("ascii"))
-        response = self.sock.recv(4096)
-        if b" 101 " not in response:
-            raise RuntimeError(f"WebSocket handshake failed: {response!r}")
-
-    def close(self):
-        self.sock.close()
-
-    def call(self, method, params=None):
-        message_id = self.next_id
-        self.next_id += 1
-        payload = {"id": message_id, "method": method}
-        if params is not None:
-            payload["params"] = params
-        self._send_text(json.dumps(payload))
-
-        while True:
-            message = json.loads(self._recv_text())
-            if message.get("id") == message_id:
-                if "error" in message:
-                    raise RuntimeError(message["error"])
-                return message.get("result")
-
-    def _send_text(self, text):
-        payload = text.encode("utf-8")
-        header = bytearray([0x81])
-        length = len(payload)
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header.extend(struct.pack("!H", length))
-        else:
-            header.append(0x80 | 127)
-            header.extend(struct.pack("!Q", length))
-        mask = os.urandom(4)
-        header.extend(mask)
-        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-        self.sock.sendall(header + masked)
-
-    def _recv_text(self):
-        while True:
-            first_two = self._recv_exact(2)
-            opcode = first_two[0] & 0x0F
-            masked = first_two[1] & 0x80
-            length = first_two[1] & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", self._recv_exact(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", self._recv_exact(8))[0]
-
-            mask = self._recv_exact(4) if masked else b""
-            payload = self._recv_exact(length)
-            if masked:
-                payload = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-
-            if opcode == 0x1:
-                return payload.decode("utf-8")
-            if opcode == 0x8:
-                raise RuntimeError("WebSocket closed")
-
-    def _recv_exact(self, size):
-        chunks = []
-        received = 0
-        while received < size:
-            chunk = self.sock.recv(size - received)
-            if not chunk:
-                raise RuntimeError("Socket closed")
-            chunks.append(chunk)
-            received += len(chunk)
-        return b"".join(chunks)
 
 
 def sanitize_folder_name(value):
@@ -180,52 +67,45 @@ def normalize_url(url):
     return raw_url.rstrip("/")
 
 
+def profile_handle_from_url(url):
+    try:
+        parsed = urllib.parse.urlparse(normalize_url(url))
+    except ValueError:
+        return ""
+    parts = [part for part in parsed.path.split("/") if part]
+    if parts and parts[0].startswith("@"):
+        return parts[0].lower()
+    return ""
+
+
+def candidate_belongs_to_profile(candidate_url, profile_handle):
+    if not profile_handle:
+        return True
+    try:
+        parsed = urllib.parse.urlparse(normalize_url(candidate_url))
+    except ValueError:
+        return False
+    parts = [part.lower() for part in parsed.path.split("/") if part]
+    return len(parts) >= 3 and parts[0] == profile_handle and parts[1] == "video"
+
+
 def copy_profile_to_temp():
-    runtime_profile = tempfile.mkdtemp(prefix="chrome_profile_01_tiktok_runtime_", dir=CHROME_RUNTIME_TEMP_DIR)
-
-    def ignore(_directory, names):
-        ignored_names = {
-            "Cache",
-            "Code Cache",
-            "GPUCache",
-            "GrShaderCache",
-            "ShaderCache",
-            "Crashpad",
-            "BrowserMetrics",
-            "SingletonCookie",
-            "SingletonLock",
-            "SingletonSocket",
-            "RunningChromeVersion",
-            "DevToolsActivePort",
-            "lockfile",
-        }
-        return [name for name in names if name in ignored_names or name.startswith("Singleton")]
-
-    os.makedirs(CHROME_RUNTIME_TEMP_DIR, exist_ok=True)
-    print("Dang copy Chrome Profile_01 sang folder tam de tranh bi khoa profile...")
-    shutil.copytree(PROFILE_DIR, runtime_profile, dirs_exist_ok=True, ignore=ignore)
-    return runtime_profile
+    return _copy_profile_to_temp(
+        PROFILE_DIR,
+        CHROME_RUNTIME_TEMP_DIR,
+        prefix="chrome_profile_01_tiktok_runtime_",
+    )
 
 
 def open_chrome(target_url, debug_port):
-    if not os.path.isdir(PROFILE_DIR):
-        raise FileNotFoundError(f"Khong tim thay folder profile: {PROFILE_DIR}")
-
-    runtime_profile = copy_profile_to_temp()
-    chrome_args = [
-        f"--remote-debugging-port={debug_port}",
-        "--remote-debugging-address=127.0.0.1",
-        "--no-first-run",
-        "--no-default-browser-check",
-        f"--user-data-dir={runtime_profile}",
+    return _open_chrome(
         target_url,
-    ]
-
-    if os.path.exists(CHROME_BIN):
-        browser_process = subprocess.Popen([CHROME_BIN, *chrome_args])
-    else:
-        browser_process = subprocess.Popen(["open", "-na", "Google Chrome", "--args", *chrome_args])
-    return runtime_profile, browser_process
+        debug_port,
+        PROFILE_DIR,
+        CHROME_BIN,
+        CHROME_RUNTIME_TEMP_DIR,
+        runtime_profile_prefix="chrome_profile_01_tiktok_runtime_",
+    )
 
 
 def get_json(url, timeout=2):
@@ -240,7 +120,11 @@ def wait_for_tiktok_tab(target_url, debug_port):
 
     while time.time() < deadline:
         try:
-            pages = get_json(list_url)
+            pages = [
+                page
+                for page in get_json(list_url)
+                if page.get("type") == "page" and page.get("webSocketDebuggerUrl")
+            ]
             for page in pages:
                 page_url = page.get("url", "")
                 parsed = urllib.parse.urlparse(page_url)
@@ -250,7 +134,7 @@ def wait_for_tiktok_tab(target_url, debug_port):
                 page_url = page.get("url", "")
                 if "tiktok.com" in page_url:
                     return page["webSocketDebuggerUrl"]
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
+        except (urllib.error.URLError, TimeoutError, ConnectionError, socket.timeout):
             pass
         time.sleep(1)
 
@@ -647,7 +531,25 @@ def get_current_page_debug(cdp):
 
 
 def choose_savetik_media_option(options):
-    usable = [option for option in options if (option.get("href") or "").startswith(("http://", "https://"))]
+    blocked_terms = (
+        "apk",
+        "android",
+        "ios",
+        "app store",
+        "play.google",
+        "google play",
+        "facebook",
+        "twitter",
+    )
+    usable = [
+        option
+        for option in options
+        if (option.get("href") or "").startswith(("http://", "https://"))
+        and not any(
+            term in f"{option.get('label', '')} {option.get('href', '')}".lower()
+            for term in blocked_terms
+        )
+    ]
     if not usable:
         return {}
 
@@ -672,8 +574,6 @@ def choose_savetik_media_option(options):
             result -= 120
         if any(word in value for word in ("audio", "mp3", "m4a")):
             result -= 80
-        if any(word in value for word in ("apk", "android", "ios", "app store", "play.google", "facebook", "twitter")):
-            result -= 120
         return result
 
     return sorted(usable, key=score, reverse=True)[0]
@@ -753,7 +653,7 @@ def download_savetik_media(option, output_dir, title, video_id, referer, debug_e
                 stem = f"{stem} {label}"
             output_path = os.path.join(output_dir, stem + extension)
 
-        if os.path.exists(output_path):
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
             return output_path
         with open(output_path, "wb") as file:
             shutil.copyfileobj(response, file)
@@ -847,7 +747,7 @@ def list_output_files(output_dir):
             continue
         path = os.path.join(output_dir, name)
         extension = os.path.splitext(name)[1].lower()
-        if os.path.isfile(path) and extension in allowed_extensions:
+        if os.path.isfile(path) and extension in allowed_extensions and os.path.getsize(path) > 0:
             result.append(path)
     return result
 
@@ -930,215 +830,385 @@ def _is_tiktok_video_url(url):
 def _set_tiktok_runtime(output_dir=None, debug_port=None, profile_dir=""):
     global DATA_DIR, DEBUG_PORT, PROFILE_DIR
     if output_dir:
-        DATA_DIR = output_dir
+        DATA_DIR = str(runner_data_dir(output_dir))
     if debug_port is not None:
         DEBUG_PORT = int(debug_port)
     if profile_dir:
         PROFILE_DIR = profile_dir
 
 
+def normalize_tiktok_profile_candidates(raw_items, profile_url, limit=5):
+    profile_handle = profile_handle_from_url(profile_url)
+    candidates = []
+    seen = set()
+    for raw_item in raw_items or []:
+        item = raw_item if isinstance(raw_item, dict) else {"url": raw_item}
+        url = str(item.get("url") or "").strip()
+        if not candidate_belongs_to_profile(url, profile_handle):
+            continue
+
+        candidate = _normalize_candidate("tiktok", {**item, "url": url, "kind": "video"})
+        identity = candidate.get("post_id") or candidate.get("url")
+        if not identity or identity in seen or candidate.get("url") in seen:
+            continue
+        seen.add(identity)
+        seen.add(candidate.get("url"))
+        candidates.append(candidate)
+        if len(candidates) >= int(limit or 5):
+            break
+    return candidates
+
+
+def open_tiktok_session(start_url, debug_port):
+    runtime_profile = None
+    browser_process = None
+    cdp = None
+    try:
+        runtime_profile, browser_process = open_chrome(start_url, int(debug_port or DEBUG_PORT))
+        websocket_url = wait_for_tiktok_tab(start_url, int(debug_port or DEBUG_PORT))
+        cdp = CDPClient(websocket_url)
+        wait_for_dom(cdp)
+        return runtime_profile, browser_process, cdp
+    except Exception:
+        if cdp is not None:
+            cdp.close()
+        terminate_browser_process(browser_process)
+        cleanup_runtime_profile(runtime_profile)
+        raise
+
+
+def close_tiktok_session(runtime_profile, browser_process, cdp):
+    if cdp is not None:
+        cdp.close()
+    terminate_browser_process(browser_process)
+    cleanup_runtime_profile(runtime_profile)
+
+
+def scan_tiktok_profile_grid(cdp, profile_url, limit=5):
+    profile_handle = profile_handle_from_url(profile_url)
+    script = r"""
+async payload => {
+  const limit = payload.limit || 5;
+  const profileHandle = (payload.profileHandle || '').toLowerCase();
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const clean = value => (value || '').replace(/\u00a0/g, ' ').trim();
+  const listSelectors = [
+    '[data-e2e="user-post-item-list"]',
+    'div[data-e2e="user-post-item-list"]',
+    'main [class*="DivVideoFeed"]',
+    '[role="main"] [class*="DivVideoFeed"]'
+  ];
+  const itemSelectors = [
+    '[data-e2e="user-post-item"]',
+    'div[data-e2e="user-post-item"]',
+    '[data-e2e="user-post-item-list"] > div',
+    'div[class*="DivItemContainer"]'
+  ];
+  const profilePathPrefix = profileHandle ? `/${profileHandle}/video/` : '';
+
+  const parseAnchor = anchor => {
+    try {
+      const url = new URL(anchor.href, location.href);
+      if (url.hostname && !url.hostname.endsWith('tiktok.com')) return null;
+      const match = url.pathname.match(/^\/@[^/]+\/video\/([^/?#]+)/i);
+      if (!match) return null;
+      if (profilePathPrefix && url.pathname.toLowerCase().indexOf(profilePathPrefix) !== 0) {
+        return null;
+      }
+      url.search = '';
+      url.hash = '';
+      return {
+        url: url.href,
+        post_id: match[1],
+        kind: 'video',
+        title: clean(anchor.innerText || anchor.getAttribute('title') || anchor.getAttribute('aria-label') || '')
+      };
+    } catch (_) {
+      return null;
+    }
+  };
+
+  const collect = () => {
+    const seen = new Set();
+    const rows = [];
+    const pushAnchor = anchor => {
+      const row = parseAnchor(anchor);
+      if (!row || seen.has(row.url) || seen.has(row.post_id)) return;
+      seen.add(row.url);
+      seen.add(row.post_id);
+      rows.push(row);
+    };
+
+    const lists = listSelectors
+      .map(selector => document.querySelector(selector))
+      .filter(Boolean);
+    const list = lists[0] || document.querySelector('main') || document.querySelector('[role="main"]') || document.body;
+
+    const items = itemSelectors.flatMap(selector => Array.from(list.querySelectorAll(selector)));
+    for (const item of items) {
+      const anchor = item.matches?.('a[href*="/video/"]')
+        ? item
+        : item.querySelector?.('a[href*="/video/"]');
+      if (anchor) pushAnchor(anchor);
+      if (rows.length >= limit) return rows.slice(0, limit);
+    }
+
+    for (const anchor of Array.from(list.querySelectorAll('a[href*="/video/"]'))) {
+      pushAnchor(anchor);
+      if (rows.length >= limit) break;
+    }
+    if (rows.length < limit && list !== document.body) {
+      for (const anchor of Array.from(document.querySelectorAll('a[href*="/video/"]'))) {
+        pushAnchor(anchor);
+        if (rows.length >= limit) break;
+      }
+    }
+    return rows.slice(0, limit);
+  };
+
+  window.scrollTo(0, 0);
+  await delay(3000);
+  let rows = collect();
+  for (let pass = 0; pass < 6 && rows.length < limit; pass++) {
+    window.scrollBy(0, 700);
+    await delay(1000);
+    rows = collect();
+  }
+  return rows.slice(0, limit);
+}
+"""
+    payload = {"limit": int(limit or 5), "profileHandle": profile_handle}
+    value = evaluate(cdp, f"({script})({json.dumps(payload)})", await_promise=True, timeout=70)
+    if not isinstance(value, list):
+        return []
+    return normalize_tiktok_profile_candidates(value, profile_url, limit=limit)
+
+
 def fetch_tiktok_metadata(profile_url=None, limit=5, debug=False, debug_port=None, profile_dir=""):
     profile_url = normalize_url(profile_url or TIKTOK_URL)
     if _is_tiktok_video_url(profile_url):
-        return [_normalize_candidate("tiktok", {"url": profile_url, "kind": "video", "profile_url": profile_url})]
+        return [
+            _normalize_candidate(
+                "tiktok",
+                {"url": profile_url, "kind": "video", "profile_url": profile_url},
+            )
+        ]
 
     _set_tiktok_runtime(debug_port=debug_port, profile_dir=profile_dir)
     runtime_profile = None
     browser_process = None
     cdp = None
     try:
-        runtime_profile, browser_process = open_chrome(profile_url, int(debug_port or DEBUG_PORT))
-        websocket_url = wait_for_tiktok_tab(profile_url, int(debug_port or DEBUG_PORT))
-        cdp = CDPClient(websocket_url)
-        wait_for_dom(cdp)
-        script = r"""
-async limit => {
-  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-  const clean = value => (value || '').replace(/\u00a0/g, ' ').trim();
-  const collect = () => {
-    const seen = new Set();
-    const rows = [];
-    for (const anchor of Array.from(document.querySelectorAll('a[href*="/video/"]'))) {
-      try {
-        const url = new URL(anchor.href, location.href);
-        const match = url.pathname.match(/\/video\/([^/?#]+)/);
-        if (!match) continue;
-        url.search = '';
-        url.hash = '';
-        const href = url.href;
-        if (seen.has(href)) continue;
-        seen.add(href);
-        rows.push({
-          url: href,
-          post_id: match[1],
-          kind: 'video',
-          title: clean(anchor.innerText || anchor.getAttribute('title') || anchor.getAttribute('aria-label') || '')
-        });
-        if (rows.length >= limit) break;
-      } catch (_) {}
-    }
-    return rows;
-  };
-  window.scrollTo(0, 0);
-  await delay(2500);
-  let rows = collect();
-  for (let pass = 0; pass < 8 && rows.length < limit; pass++) {
-    window.scrollBy(0, 850);
-    await delay(1200);
-    rows = collect();
-  }
-  return rows.slice(0, limit);
-}
-"""
-        value = evaluate(cdp, f"({script})({int(limit)})", await_promise=True, timeout=70)
-        return [_normalize_candidate("tiktok", item) for item in value] if isinstance(value, list) else []
+        runtime_profile, browser_process, cdp = open_tiktok_session(profile_url, debug_port or DEBUG_PORT)
+        return scan_tiktok_profile_grid(cdp, profile_url, limit=limit)
     finally:
-        if cdp is not None:
-            cdp.close()
-        terminate_browser_process(browser_process)
-        cleanup_runtime_profile(runtime_profile)
+        close_tiktok_session(runtime_profile, browser_process, cdp)
 
 
-def _tiktok_output_dir(output_base, profile_url, post_id):
+def _tiktok_output_dir(output_base, profile_url, post_id, status="crawled"):
     output_dir = _post_output_dir(output_base, "tiktok", profile_url, post_id)
-    status = "skipped_history" if history_has_post("tiktok", post_id) else "crawled"
     _write_crawl_marker(output_dir, "tiktok", profile_url, post_id, status=status)
     return str(output_dir)
 
 
-def crawl_tiktok_video_url(profile_url, candidate, output_dir=None, args=None):
-    output_base = output_dir or _arg(args, "output_dir", DATA_DIR) or DATA_DIR
-    _set_tiktok_runtime(
-        output_dir=output_base,
-        debug_port=_arg(args, "debug_port", None),
-        profile_dir=_arg(args, "profile_dir", ""),
-    )
+def _crawl_tiktok_video_in_session(cdp, profile_url, candidate, output_base, args=None, skip_history=True):
     candidate = _normalize_candidate("tiktok", candidate)
     video_url = candidate["url"]
     post_id = candidate["post_id"]
-    output_path = _tiktok_output_dir(output_base, profile_url, post_id)
-    if history_has_post("tiktok", post_id):
+    already_seen = skip_history and history_has_post("tiktok", post_id)
+    output_path = _tiktok_output_dir(
+        output_base,
+        profile_url,
+        post_id,
+        status="skipped_history" if already_seen else "crawled",
+    )
+    if already_seen:
         print("\n===== OUTPUT FOLDER =====\n")
         print(output_path)
         print("\n===== SKIP HISTORY =====\n")
         print(f"tiktok:{post_id} da co trong Sent_History/Crawled_Links; bo qua crawl chi tiet.")
         return {"candidate": candidate, "output_dir": output_path, "exit_code": 0, "skipped": True}
 
-    runtime_profile = None
-    browser_process = None
-    cdp = None
-    try:
-        runtime_profile, browser_process = open_chrome(video_url, int(_arg(args, "debug_port", DEBUG_PORT) or DEBUG_PORT))
-        websocket_url = wait_for_tiktok_tab(video_url, int(_arg(args, "debug_port", DEBUG_PORT) or DEBUG_PORT))
-        cdp = CDPClient(websocket_url)
-        video_page = extract_video_details_with_chrome(cdp, video_url, include_debug=bool(_arg(args, "debug", False)))
-        video_info = {
-            "id": post_id,
-            "url": video_url,
-            "webpage_url": video_url,
-            "title": video_page.get("title") or candidate.get("title", ""),
-            "author": video_page.get("author", ""),
-            "description": video_page.get("description", ""),
-        }
-        metadata = build_metadata(profile_url, video_info, video_url)
-        metadata["files"] = list_output_files(output_path)
-        content_path = write_content_file(output_path, metadata.get("description", ""))
-        metadata_path = write_metadata_file(output_path, metadata)
+    video_page = extract_video_details_with_chrome(
+        cdp,
+        video_url,
+        include_debug=bool(_arg(args, "debug", False)),
+    )
+    video_info = {
+        "id": post_id,
+        "url": video_url,
+        "webpage_url": video_url,
+        "title": video_page.get("title") or candidate.get("title", ""),
+        "author": video_page.get("author", ""),
+        "description": video_page.get("description", ""),
+    }
+    metadata = build_metadata(profile_url, video_info, video_url)
+    metadata["files"] = list_output_files(output_path)
+    content_path = write_content_file(output_path, metadata.get("description", ""))
+    metadata_path = write_metadata_file(output_path, metadata)
 
-        print("\n===== TIKTOK TARGET =====\n")
-        print(metadata.get("title") or "(khong co title)")
-        print(video_url)
-        print("\n===== OUTPUT FOLDER =====\n")
-        print(output_path)
+    print("\n===== TIKTOK TARGET =====\n")
+    print(metadata.get("title") or "(khong co title)")
+    print(video_url)
+    print("\n===== OUTPUT FOLDER =====\n")
+    print(output_path)
 
-        if _arg(args, "dry_run", False):
-            print("\nDry-run: da luu content/metadata, chua mo savetik.")
-            print(content_path)
-            print(metadata_path)
-            return {"candidate": candidate, "output_dir": output_path, "exit_code": 0}
+    if _arg(args, "dry_run", False):
+        print("\nDry-run: da luu content/metadata, chua mo savetik.")
+        print(content_path)
+        print(metadata_path)
+        return {"candidate": candidate, "output_dir": output_path, "exit_code": 0}
 
-        if metadata["files"]:
-            print("\n===== FILES DA CO SAN, BO QUA TAI LAI =====\n")
-            for path in metadata["files"]:
-                print(path)
-            return {"candidate": candidate, "output_dir": output_path, "exit_code": 0}
+    if metadata["files"]:
+        print("\n===== FILES DA CO SAN, BO QUA TAI LAI =====\n")
+        for path in metadata["files"]:
+            print(path)
+        return {"candidate": candidate, "output_dir": output_path, "exit_code": 0}
 
-        set_download_behavior(cdp, output_path)
-        savetik_result = run_savetik_flow(
-            cdp,
-            _arg(args, "savetik_url", SAVETIK_URL) or SAVETIK_URL,
-            video_url,
-            click_download=bool(_arg(args, "click_download", False)),
-            wait_seconds=int(_arg(args, "wait_savetik", 25) or 25),
-            include_debug=bool(_arg(args, "debug", False)),
-        )
-        selected_media = choose_savetik_media_option(savetik_result.get("mediaOptions", []))
-        errors = []
-        events = []
-        if selected_media:
+    set_download_behavior(cdp, output_path)
+    savetik_result = run_savetik_flow(
+        cdp,
+        _arg(args, "savetik_url", SAVETIK_URL) or SAVETIK_URL,
+        video_url,
+        click_download=bool(_arg(args, "click_download", False)),
+        wait_seconds=int(_arg(args, "wait_savetik", 25) or 25),
+        include_debug=bool(_arg(args, "debug", False)),
+    )
+    selected_media = choose_savetik_media_option(savetik_result.get("mediaOptions", []))
+    errors = []
+    events = []
+    if selected_media:
+        for attempt in range(2):
             try:
                 download_savetik_media(
                     selected_media,
                     output_path,
                     metadata.get("title", "") or "tiktok_video",
                     post_id,
-                    savetik_result.get("savetikUrl") or _arg(args, "savetik_url", SAVETIK_URL) or SAVETIK_URL,
+                    savetik_result.get("savetikUrl")
+                    or _arg(args, "savetik_url", SAVETIK_URL)
+                    or SAVETIK_URL,
                     debug_events=events,
                 )
+                errors = []
+                break
             except Exception as error:
-                errors.append(str(error))
-        else:
-            errors.append("Khong tim thay media option do savetik tao ra.")
+                errors = [f"attempt {attempt + 1}: {error}"]
+                if attempt == 0:
+                    time.sleep(3)
+    else:
+        errors.append("Khong tim thay media option do savetik tao ra.")
 
-        cleanup_partial_downloads(output_path)
-        metadata["savetik_url"] = savetik_result.get("savetikUrl", "")
-        metadata["savetik_input_found"] = bool(savetik_result.get("inputFound"))
-        metadata["savetik_submit_clicked"] = bool(savetik_result.get("clickedSubmit"))
-        metadata["savetik_download_clicked"] = bool(savetik_result.get("clickedDownload"))
-        metadata["savetik_selected_media"] = selected_media.get("label", "") if selected_media else ""
-        metadata["download_candidates"] = savetik_result.get("downloadCandidates", [])
-        metadata["files"] = list_output_files(output_path)
-        write_content_file(output_path, metadata.get("description", ""))
-        write_metadata_file(output_path, metadata)
-        if errors or _arg(args, "debug", False) or not metadata["files"]:
-            write_debug_file(
-                output_path,
-                "tiktok_download_issue" if errors or not metadata["files"] else "tiktok_debug_requested",
-                {
-                    "candidate": candidate,
-                    "videoPage": video_page,
-                    "savetikResult": savetik_result,
-                    "selectedMedia": selected_media,
-                    "savetikMediaResponses": events,
-                    "errors": errors,
-                },
-            )
-        print("\n===== FILES DA LUU =====\n")
-        if metadata["files"]:
-            for path in metadata["files"]:
-                print(path)
-        else:
-            print("(chua thay file download trong output folder)")
-        return {"candidate": candidate, "output_dir": output_path, "exit_code": 0 if metadata["files"] or not errors else 1}
+    cleanup_partial_downloads(output_path)
+    metadata["savetik_url"] = savetik_result.get("savetikUrl", "")
+    metadata["savetik_input_found"] = bool(savetik_result.get("inputFound"))
+    metadata["savetik_submit_clicked"] = bool(savetik_result.get("clickedSubmit"))
+    metadata["savetik_download_clicked"] = bool(savetik_result.get("clickedDownload"))
+    metadata["savetik_selected_media"] = selected_media.get("label", "") if selected_media else ""
+    metadata["download_candidates"] = savetik_result.get("downloadCandidates", [])
+    metadata["files"] = list_output_files(output_path)
+    write_content_file(output_path, metadata.get("description", ""))
+    write_metadata_file(output_path, metadata)
+    if errors or _arg(args, "debug", False) or not metadata["files"]:
+        write_debug_file(
+            output_path,
+            "tiktok_download_issue" if errors or not metadata["files"] else "tiktok_debug_requested",
+            {
+                "candidate": candidate,
+                "videoPage": video_page,
+                "savetikResult": savetik_result,
+                "selectedMedia": selected_media,
+                "savetikMediaResponses": events,
+                "errors": errors,
+            },
+        )
+    print("\n===== FILES DA LUU =====\n")
+    if metadata["files"]:
+        for path in metadata["files"]:
+            print(path)
+    else:
+        print("(chua thay file download trong output folder)")
+    return {"candidate": candidate, "output_dir": output_path, "exit_code": 0 if metadata["files"] or not errors else 1}
+
+
+def crawl_tiktok_video_url(profile_url, candidate, output_dir=None, args=None):
+    output_base = str(runner_data_dir(output_dir or _arg(args, "output_dir", DATA_DIR) or DATA_DIR))
+    _set_tiktok_runtime(
+        output_dir=output_base,
+        debug_port=_arg(args, "debug_port", None),
+        profile_dir=_arg(args, "profile_dir", ""),
+    )
+    candidate = _normalize_candidate("tiktok", candidate)
+    runtime_profile = None
+    browser_process = None
+    cdp = None
+    try:
+        runtime_profile, browser_process, cdp = open_tiktok_session(
+            candidate["url"],
+            int(_arg(args, "debug_port", DEBUG_PORT) or DEBUG_PORT),
+        )
+        return _crawl_tiktok_video_in_session(
+            cdp,
+            profile_url,
+            candidate,
+            output_base,
+            args=args,
+            skip_history=True,
+        )
     finally:
-        if cdp is not None:
-            cdp.close()
-        terminate_browser_process(browser_process)
-        cleanup_runtime_profile(runtime_profile)
+        close_tiktok_session(runtime_profile, browser_process, cdp)
 
 
 def crawl_tiktok_targets(profile_url=None, history_ids=None, limit=5, args=None, no_telegram=True):
     profile_url = normalize_url(profile_url or TIKTOK_URL)
-    candidates = fetch_tiktok_metadata(
-        profile_url,
-        limit=limit,
-        debug=bool(_arg(args, "debug", False)),
-        debug_port=_arg(args, "debug_port", None),
+    output_base = str(runner_data_dir(_arg(args, "output_dir", DATA_DIR) or DATA_DIR))
+    debug_port = int(_arg(args, "debug_port", DEBUG_PORT) or DEBUG_PORT)
+    _set_tiktok_runtime(
+        output_dir=output_base,
+        debug_port=debug_port,
         profile_dir=_arg(args, "profile_dir", ""),
     )
-    fresh, skipped = _filter_new_candidates("tiktok", candidates, history_ids, limit=limit)
-    _print_ingestion_plan("tiktok", candidates, fresh, skipped)
+
+    runtime_profile = None
+    browser_process = None
+    cdp = None
     results = []
-    for candidate in fresh:
-        results.append(crawl_tiktok_video_url(profile_url, candidate, output_dir=_arg(args, "output_dir", DATA_DIR), args=args))
-    return results
+    try:
+        candidates = []
+        if _is_tiktok_video_url(profile_url):
+            candidates = [
+                _normalize_candidate(
+                    "tiktok",
+                    {"url": profile_url, "kind": "video", "profile_url": profile_url},
+                )
+            ]
+        else:
+            runtime_profile, browser_process, cdp = open_tiktok_session(profile_url, debug_port)
+            candidates = scan_tiktok_profile_grid(cdp, profile_url, limit=limit)
+
+        fresh, skipped = _filter_new_candidates("tiktok", candidates, history_ids, limit=limit)
+        _print_ingestion_plan("tiktok", candidates, fresh, skipped)
+        if not fresh:
+            return results
+
+        if cdp is None:
+            runtime_profile, browser_process, cdp = open_tiktok_session(fresh[0]["url"], debug_port)
+
+        for candidate in fresh:
+            try:
+                results.append(
+                    _crawl_tiktok_video_in_session(
+                        cdp,
+                        profile_url,
+                        candidate,
+                        output_base,
+                        args=args,
+                        skip_history=False,
+                    )
+                )
+            except Exception as error:
+                print(f"Khong crawl duoc TikTok target {candidate.get('url')}: {error}")
+                results.append({"candidate": candidate, "output_dir": "", "exit_code": 1})
+        return results
+    finally:
+        close_tiktok_session(runtime_profile, browser_process, cdp)

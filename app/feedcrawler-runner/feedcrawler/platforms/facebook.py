@@ -7,14 +7,23 @@ import os
 import re
 import shutil
 import socket
-import struct
-import subprocess
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
+from feedcrawler.cdp import CDPClient
+from feedcrawler.chrome import (
+    cleanup_runtime_profile as _cleanup_runtime_profile,
+    copy_profile_to_temp as _copy_profile_to_temp,
+    open_chrome as _open_chrome,
+    terminate_browser_process as _terminate_browser_process,
+)
+from feedcrawler.config import (
+    RUNNER_ROOT,
+    runner_chrome_profile_dir,
+    runner_data_dir,
+)
 from feedcrawler.paths import (
     failed_output_dir,
     post_hash_id,
@@ -23,7 +32,7 @@ from feedcrawler.paths import (
 )
 
 
-PROFILE_DIR = "/Volumes/WD_BLACK/System/Chrome_Profiles/Profile_01"
+PROFILE_DIR = str(runner_chrome_profile_dir())
 FACEBOOK_URL = "https://www.facebook.com/phuong.luuthanh.9"
 DEBUG_PORT = 9222
 CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
@@ -32,34 +41,12 @@ CHROME_RUNTIME_TEMP_DIR = "/Volumes/WD_BLACK/System/Temp"
 
 
 def terminate_browser_process(browser_process):
-    if browser_process is None:
-        return
-    try:
-        browser_process.terminate()
-        browser_process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        browser_process.kill()
-        browser_process.wait(timeout=5)
-    except Exception as error:
-        print(f"Khong dong duoc Chrome runtime process: {error}")
+    _terminate_browser_process(browser_process)
 
 
 def cleanup_runtime_profile(runtime_profile):
-    if not runtime_profile:
-        return
-    abs_profile = os.path.abspath(runtime_profile)
-    temp_root = os.path.abspath(CHROME_RUNTIME_TEMP_DIR)
-    if not abs_profile.startswith(temp_root + os.sep):
-        print(f"Bo qua cleanup profile ngoai temp: {abs_profile}")
-        return
-    try:
-        shutil.rmtree(abs_profile)
-        print(f"Da xoa Chrome runtime profile tam: {abs_profile}")
-    except FileNotFoundError:
-        pass
-    except Exception as error:
-        print(f"Khong xoa duoc Chrome runtime profile tam {abs_profile}: {error}")
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+    _cleanup_runtime_profile(runtime_profile, CHROME_RUNTIME_TEMP_DIR)
+SCRIPT_DIR = str(RUNNER_ROOT)
 
 
 def load_env_file(path):
@@ -104,158 +91,30 @@ PROFILE_DIR = os.environ.get("CHROME_PROFILE_DIR", PROFILE_DIR)
 FACEBOOK_URL = os.environ.get("FACEBOOK_URL", FACEBOOK_URL)
 DEBUG_PORT = env_int("CHROME_DEBUG_PORT", DEBUG_PORT)
 CHROME_BIN = os.environ.get("CHROME_BIN", CHROME_BIN)
-DATA_DIR = project_path(os.environ.get("DATA_DIR", "data"))
+DATA_DIR = str(runner_data_dir(os.environ.get("DATA_DIR")))
 MEDIA_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".m4v", ".webm"}
 
 
-class CDPClient:
-    def __init__(self, websocket_url):
-        self.host, self.port, self.path = self._parse_ws_url(websocket_url)
-        self.sock = socket.create_connection((self.host, self.port), timeout=10)
-        self.next_id = 1
-        self._handshake()
-        self.sock.settimeout(90)
-
-    @staticmethod
-    def _parse_ws_url(url):
-        if not url.startswith("ws://"):
-            raise ValueError(f"Unsupported websocket URL: {url}")
-        rest = url[len("ws://") :]
-        host_port, path = rest.split("/", 1)
-        if ":" in host_port:
-            host, port = host_port.rsplit(":", 1)
-            return host, int(port), "/" + path
-        return host_port, 80, "/" + path
-
-    def _handshake(self):
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        request = (
-            f"GET {self.path} HTTP/1.1\r\n"
-            f"Host: {self.host}:{self.port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.sock.sendall(request.encode("ascii"))
-        response = self.sock.recv(4096)
-        if b" 101 " not in response:
-            raise RuntimeError(f"WebSocket handshake failed: {response!r}")
-
-    def close(self):
-        self.sock.close()
-
-    def call(self, method, params=None):
-        message_id = self.next_id
-        self.next_id += 1
-        payload = {"id": message_id, "method": method}
-        if params is not None:
-            payload["params"] = params
-        self._send_text(json.dumps(payload))
-
-        while True:
-            message = json.loads(self._recv_text())
-            if message.get("id") == message_id:
-                if "error" in message:
-                    raise RuntimeError(message["error"])
-                return message.get("result")
-
-    def _send_text(self, text):
-        payload = text.encode("utf-8")
-        header = bytearray([0x81])
-        length = len(payload)
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header.extend(struct.pack("!H", length))
-        else:
-            header.append(0x80 | 127)
-            header.extend(struct.pack("!Q", length))
-        mask = os.urandom(4)
-        header.extend(mask)
-        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-        self.sock.sendall(header + masked)
-
-    def _recv_text(self):
-        while True:
-            first_two = self._recv_exact(2)
-            opcode = first_two[0] & 0x0F
-            masked = first_two[1] & 0x80
-            length = first_two[1] & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", self._recv_exact(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", self._recv_exact(8))[0]
-
-            mask = self._recv_exact(4) if masked else b""
-            payload = self._recv_exact(length)
-            if masked:
-                payload = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-
-            if opcode == 0x1:
-                return payload.decode("utf-8")
-            if opcode == 0x8:
-                raise RuntimeError("WebSocket closed")
-
-    def _recv_exact(self, size):
-        chunks = []
-        received = 0
-        while received < size:
-            chunk = self.sock.recv(size - received)
-            if not chunk:
-                raise RuntimeError("Socket closed")
-            chunks.append(chunk)
-            received += len(chunk)
-        return b"".join(chunks)
 
 
 def open_chrome():
-    if not os.path.isdir(PROFILE_DIR):
-        raise FileNotFoundError(f"Khong tim thay folder profile: {PROFILE_DIR}")
-
-    runtime_profile = copy_profile_to_temp()
-    chrome_args = [
-        f"--remote-debugging-port={DEBUG_PORT}",
-        "--remote-debugging-address=127.0.0.1",
-        "--no-first-run",
-        "--no-default-browser-check",
-        f"--user-data-dir={runtime_profile}",
+    return _open_chrome(
         FACEBOOK_URL,
-    ]
-
-    if os.path.exists(CHROME_BIN):
-        browser_process = subprocess.Popen([CHROME_BIN, *chrome_args])
-    else:
-        browser_process = subprocess.Popen(["open", "-na", "Google Chrome", "--args", *chrome_args])
-    return runtime_profile, browser_process
+        DEBUG_PORT,
+        PROFILE_DIR,
+        CHROME_BIN,
+        CHROME_RUNTIME_TEMP_DIR,
+        runtime_profile_prefix="chrome_profile_01_runtime_",
+    )
 
 
 def copy_profile_to_temp():
-    runtime_profile = tempfile.mkdtemp(prefix="chrome_profile_01_runtime_", dir=CHROME_RUNTIME_TEMP_DIR)
-
-    def ignore(_directory, names):
-        ignored_names = {
-            "Cache",
-            "Code Cache",
-            "GPUCache",
-            "GrShaderCache",
-            "ShaderCache",
-            "Crashpad",
-            "BrowserMetrics",
-            "SingletonCookie",
-            "SingletonLock",
-            "SingletonSocket",
-            "RunningChromeVersion",
-            "DevToolsActivePort",
-            "lockfile",
-        }
-        return [name for name in names if name in ignored_names or name.startswith("Singleton")]
-
-    os.makedirs(CHROME_RUNTIME_TEMP_DIR, exist_ok=True)
-    print("Dang copy profile sang folder tam de tranh bi khoa profile...")
-    shutil.copytree(PROFILE_DIR, runtime_profile, dirs_exist_ok=True, ignore=ignore)
-    return runtime_profile
+    return _copy_profile_to_temp(
+        PROFILE_DIR,
+        CHROME_RUNTIME_TEMP_DIR,
+        prefix="chrome_profile_01_runtime_",
+        message="Dang copy profile sang folder tam de tranh bi khoa profile...",
+    )
 
 
 def get_json(url, timeout=2):

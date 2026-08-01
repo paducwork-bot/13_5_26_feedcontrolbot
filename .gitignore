@@ -32,6 +32,7 @@ app/**/.pycache/
 htmlcov/
 
 # Feedcrawler local runtime artifacts
+.chrome-profile-run/
 app/feedcrawler-runner/data/
 app/feedcrawler-runner/logs/
 app/feedcrawler-runner/.pyrogram/
