@@ -199,5 +199,25 @@ class TelegramMessageTest(unittest.TestCase):
         self.assertEqual(result["failed"][0]["video_id"], "tiktok:123")
         self.assertIn("Missing or incomplete TikTok/Douyin media", result["failed"][0]["error"])
 
+    def test_deliver_crawl_results_marks_bilibili_missing_media_failed(self):
+        result = delivery.deliver_crawl_results(
+            {
+                "run_id": "manual",
+                "items": [
+                    {
+                        "video_id": "bilibili:BV123",
+                        "platform": "bilibili",
+                        "profile_url": "https://space.bilibili.com/123",
+                        "topic_name": "topic-a",
+                        "thread_id": 42,
+                        "post_url": "https://www.bilibili.com/video/BV123",
+                        "media_paths": [],
+                    }
+                ],
+            },
+            sender=lambda _items: {"sent": [], "failed": []},
+        )
+        self.assertIn("Missing or incomplete Bilibili media", result["failed"][0]["error"])
+
 if __name__ == "__main__":
     unittest.main()

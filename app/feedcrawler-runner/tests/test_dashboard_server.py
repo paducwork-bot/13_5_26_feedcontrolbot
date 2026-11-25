@@ -58,6 +58,41 @@ class DashboardServerTest(unittest.TestCase):
         self.assertEqual(result["totals"]["no_new_records"], 1)
         self.assertEqual(result["runs"][0]["targets"], 1)
 
+    def test_dashboard_post_security_helpers_and_csrf_token(self):
+        self.assertTrue(dashboard.is_loopback_host("127.0.0.1:8787"))
+        self.assertTrue(dashboard.is_loopback_host("localhost:8787"))
+        self.assertFalse(dashboard.is_loopback_host("evil.example:8787"))
+        self.assertTrue(dashboard.is_valid_origin(""))
+        self.assertTrue(dashboard.is_valid_origin("http://127.0.0.1:8787"))
+        self.assertFalse(dashboard.is_valid_origin("https://evil.example"))
+        self.assertTrue(
+            dashboard.verify_csrf_form_token(
+                f"csrf_token={dashboard.CSRF_TOKEN}".encode("utf-8"),
+                dashboard.CSRF_TOKEN,
+            )
+        )
+        self.assertFalse(dashboard.verify_csrf_form_token(b"csrf_token=wrong", dashboard.CSRF_TOKEN))
+        rendered = dashboard.render_dashboard(
+            {
+                "generated_at": "2026-11-25T00:00:00+07:00",
+                "data_dir": "/tmp/data",
+                "local": {
+                    "runs": [],
+                    "sent_items": [],
+                    "failed_items": [],
+                    "totals": {"sent_unique": 0, "failed_unique": 0},
+                },
+                "cloud": {"ok": True, "targets": 0, "history": 0, "by_platform": {}, "error": ""},
+                "profile": {
+                    "path": "/tmp/profile",
+                    "cookies": False,
+                    "login_data": False,
+                    "running": False,
+                },
+            }
+        )
+        self.assertIn(f'name="csrf_token" value="{dashboard.CSRF_TOKEN}"', rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

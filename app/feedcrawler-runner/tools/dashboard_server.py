@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hmac
 import html
 import json
 import os
+import secrets
 import signal
 import socket
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -25,6 +28,33 @@ from feedcrawler.config import runner_chrome_profile_dir, runner_data_dir
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 DEFAULT_CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+CSRF_TOKEN = secrets.token_urlsafe(24)
+
+
+def is_loopback_host(host_header: str) -> bool:
+    raw = (host_header or "").strip().lower()
+    if not raw:
+        return False
+    parsed = urllib.parse.urlsplit(f"http://{raw}")
+    return (parsed.hostname or "").lower() in LOOPBACK_HOSTS
+
+
+def is_valid_origin(origin_header: str) -> bool:
+    raw = (origin_header or "").strip()
+    if not raw:
+        return True
+    parsed = urllib.parse.urlsplit(raw)
+    return parsed.scheme in {"http", "https"} and (parsed.hostname or "").lower() in LOOPBACK_HOSTS
+
+
+def verify_csrf_form_token(body: bytes, expected_token: str) -> bool:
+    try:
+        parsed = urllib.parse.parse_qs(body.decode("utf-8"), keep_blank_values=True)
+    except UnicodeDecodeError:
+        return False
+    supplied = (parsed.get("csrf_token") or [""])[0]
+    return bool(expected_token) and hmac.compare_digest(supplied, expected_token)
 
 
 def load_env_file(path: Path) -> None:
@@ -133,7 +163,7 @@ def collect_local_runs(data_dir: Path) -> dict:
 
 def fetch_cloud_summary() -> dict:
     try:
-        snapshot = sync_cloud.fetch_cloud_snapshot(run_id="dashboard")
+        snapshot = sync_cloud.fetch_cloud_snapshot(run_id="dashboard", timeout=8)
         targets = list(snapshot.get("targets") or [])
         by_platform = {}
         for target in targets:
@@ -430,6 +460,7 @@ def render_dashboard(state: dict) -> str:
       <div><code>{esc(profile['path'])}</code></div>
       <div class="muted">Cookies DB: {esc(profile['cookies'])} · Login DB: {esc(profile['login_data'])}</div>
       <form class="row" method="post" action="/api/profile/open">
+        <input type="hidden" name="csrf_token" value="{esc(CSRF_TOKEN)}">
         <button class="primary" type="submit">Open Profile</button>
         <button type="submit" formaction="/api/profile/close">Close Profile</button>
       </form>
@@ -502,6 +533,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:
+        if self.path not in {"/api/profile/open", "/api/profile/close"}:
+            self.send_error(404)
+            return
+        if not is_loopback_host(self.headers.get("Host", "")) or not is_valid_origin(
+            self.headers.get("Origin", "")
+        ):
+            self.send_error(403, "Forbidden origin or host")
+            return
+        try:
+            length = min(max(int(self.headers.get("Content-Length", "0")), 0), 8192)
+        except ValueError:
+            length = 0
+        body = self.rfile.read(length) if length > 0 else b""
+        if not verify_csrf_form_token(body, CSRF_TOKEN):
+            self.send_error(403, "Invalid CSRF token")
+            return
         if self.path == "/api/profile/open":
             open_chrome_profile()
             self.redirect_home()
@@ -510,7 +557,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
             close_chrome_profile()
             self.redirect_home()
             return
-        self.send_error(404)
 
 
 def port_available(host: str, port: int) -> bool:

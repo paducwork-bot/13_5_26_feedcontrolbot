@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import signal
+import tempfile
 
 from feedcrawler.config import (
     RUNNER_ROOT,
@@ -25,11 +26,11 @@ from feedcrawler.urls import validate_supported_social_url
 SCRIPT_DIR = str(RUNNER_ROOT)
 
 PROFILE_DIR = str(runner_chrome_profile_dir())
-FACEBOOK_URL = "https://www.facebook.com/phuong.luuthanh.9"
+FACEBOOK_URL = ""
 DEBUG_PORT = 9222
 CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 DATA_DIR = str(runner_data_dir())
-CHROME_RUNTIME_TEMP_DIR = "/Volumes/WD_BLACK/System/Temp"
+CHROME_RUNTIME_TEMP_DIR = tempfile.gettempdir()
 _CRAWLER_HISTORY_IDS = None
 
 

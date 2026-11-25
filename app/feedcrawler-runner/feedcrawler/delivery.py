@@ -281,15 +281,18 @@ def split_sendable_items(items: list[dict]) -> tuple[list[dict], list[dict]]:
         if media_required_for_item(item) and (not media_paths or item.get("crawl_status") in {
             "failed_download", "downloading", "dry_run"
         }):
+            platform_key = str(item.get("platform") or item.get("video_id", "")).lower()
+            if platform_key.startswith("youtube"):
+                missing_media_error = "Missing or incomplete YouTube media; skipped Telegram send."
+            elif platform_key.startswith("bilibili"):
+                missing_media_error = "Missing or incomplete Bilibili media; skipped Telegram send."
+            else:
+                missing_media_error = "Missing or incomplete TikTok/Douyin media; skipped Telegram send."
             failed.append(
                 build_sync_record(
                     item,
                     "failed",
-                    error=(
-                        "Missing or incomplete YouTube media; skipped Telegram send."
-                        if str(item.get("platform") or item.get("video_id", "")).startswith("youtube")
-                        else "Missing or incomplete TikTok/Douyin media; skipped Telegram send."
-                    ),
+                    error=missing_media_error,
                 )
             )
             continue

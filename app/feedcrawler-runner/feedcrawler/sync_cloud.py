@@ -33,7 +33,7 @@ def required_env(name: str) -> str:
     return value
 
 
-def api_request(method: str, path: str, payload: dict | None = None):
+def api_request(method: str, path: str, payload: dict | None = None, timeout: int = 60):
     base_url = required_env("CLOUDFLARE_API_URL").rstrip("/")
     secret = required_env("INTERNAL_API_SECRET")
     data = None
@@ -46,7 +46,7 @@ def api_request(method: str, path: str, payload: dict | None = None):
         data = json.dumps(payload).encode("utf-8")
         headers["content-type"] = "application/json"
     request = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
-    with urllib.request.urlopen(request, timeout=60) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -61,9 +61,9 @@ def normalize_snapshot(snapshot: dict, run_id: str | None = None) -> dict:
     }
 
 
-def fetch_cloud_snapshot(run_id: str | None = None) -> dict:
-    targets = api_request("GET", "/api/targets")
-    history = api_request("GET", "/api/history")
+def fetch_cloud_snapshot(run_id: str | None = None, timeout: int = 60) -> dict:
+    targets = api_request("GET", "/api/targets", timeout=timeout)
+    history = api_request("GET", "/api/history", timeout=timeout)
     return normalize_snapshot(
         {
             "run_id": run_id or create_run_id(),

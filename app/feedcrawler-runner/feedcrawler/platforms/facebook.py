@@ -33,7 +33,7 @@ from feedcrawler.paths import (
 
 
 PROFILE_DIR = str(runner_chrome_profile_dir())
-FACEBOOK_URL = "https://www.facebook.com/phuong.luuthanh.9"
+FACEBOOK_URL = ""
 DEBUG_PORT = 9222
 CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
