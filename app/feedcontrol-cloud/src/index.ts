@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { poolApi, handlePoolMessage, handlePoolCallback } from "./account-pools";
 
 type Bindings = {
   DB: D1Database;
@@ -6,12 +7,14 @@ type Bindings = {
   ADMIN_USER_ID: string;
   GROUP_CHAT_ID: string;
   INTERNAL_API_SECRET: string;
+  WEBHOOK_SECRET?: string;
 };
 
 type TelegramMessage = {
   message_id?: number;
   message_thread_id?: number;
   text?: string;
+  caption?: string;
   chat?: { id?: number | string; type?: string };
   from?: { id?: number | string };
 };
@@ -25,7 +28,8 @@ type TelegramCallbackQuery = {
 
 type TelegramInlineButton = {
   text: string;
-  callback_data: string;
+  callback_data?: string;
+  url?: string;
 };
 
 type TelegramReplyMarkup = {
@@ -37,7 +41,14 @@ type TelegramBotCommand = {
   description: string;
 };
 
-type SocialPlatform = "facebook" | "youtube" | "tiktok" | "instagram" | "threads" | "douyin";
+type SocialPlatform =
+  | "facebook"
+  | "youtube"
+  | "tiktok"
+  | "instagram"
+  | "threads"
+  | "douyin"
+  | "bilibili";
 
 type TopicRow = {
   topic_name: string;
@@ -76,7 +87,13 @@ type SyncItem = {
 };
 
 const app = new Hono<{ Bindings: Bindings }>();
-const SUPPORTED_SOCIAL_LABEL = "Facebook, YouTube, TikTok, Instagram, Threads, Douyin";
+const SUPPORTED_SOCIAL_LABEL = "TikTok, Douyin, YouTube, Bilibili";
+const ACTIVE_SOCIAL_PLATFORMS = new Set<SocialPlatform>([
+  "tiktok",
+  "douyin",
+  "youtube",
+  "bilibili",
+]);
 const CALLBACK_PREFIX = "tok:";
 const FLOW_CANCEL_CALLBACK = "flow:cancel";
 const DELETE_LINK_PAGE_PREFIX = "page:del_link:";
@@ -88,6 +105,12 @@ const BOT_COMMANDS: TelegramBotCommand[] = [
   { command: "add_link", description: "Add links to a topic" },
   { command: "del_link", description: "Delete a link" },
   { command: "list_links", description: "List saved links" },
+  { command: "review_accounts", description: "Review pending accounts" },
+  { command: "pools", description: "Show account pools" },
+  { command: "intake", description: "Evaluate a shared link" },
+  { command: "discover", description: "Configure keyword discovery" },
+  { command: "label", description: "Correct review labels" },
+  { command: "pool_status", description: "Show intake queue status" },
   { command: "cancel", description: "Cancel the current flow" },
 ];
 const TRACKING_QUERY_KEYS = new Set([
@@ -146,6 +169,11 @@ function stripSocialUrlNoise(url: URL) {
   }
 
   const host = url.hostname;
+  if (hostMatches(host, ["youtube.com", "youtu.be"])) {
+    for (const key of Array.from(url.searchParams.keys()))
+      if (key !== "v") url.searchParams.delete(key);
+    return;
+  }
   if (
     hostMatches(host, [
       "instagram.com",
@@ -191,11 +219,16 @@ function detectSocialPlatform(value: string): SocialPlatform | "" {
     if (hostMatches(host, ["tiktok.com"])) return "tiktok";
     if (hostMatches(host, ["instagram.com"])) return "instagram";
     if (hostMatches(host, ["threads.com", "threads.net"])) return "threads";
+    if (hostMatches(host, ["bilibili.com", "b23.tv"])) return "bilibili";
     if (hostMatches(host, ["douyin.com", "iesdouyin.com"])) return "douyin";
     return "";
   } catch (_error) {
     return "";
   }
+}
+
+function isActiveSocialPlatform(platform: string): platform is SocialPlatform {
+  return ACTIVE_SOCIAL_PLATFORMS.has(platform as SocialPlatform);
 }
 
 function normalizeSupportedSocialUrl(value: string) {
@@ -208,6 +241,11 @@ function normalizeSupportedSocialUrl(value: string) {
   const platform = detectSocialPlatform(profileUrl);
   if (!platform) {
     throw new Error(`Unsupported link. Supported platforms: ${SUPPORTED_SOCIAL_LABEL}.`);
+  }
+  if (!isActiveSocialPlatform(platform)) {
+    throw new Error(
+      `This source is temporarily disabled. Active source: ${SUPPORTED_SOCIAL_LABEL}.`,
+    );
   }
   return { profileUrl, platform };
 }
@@ -297,10 +335,14 @@ function isAdminPrivate(message: TelegramMessage, env: Bindings) {
   );
 }
 
-function isAdminPrivateCallback(query: TelegramCallbackQuery, env: Bindings) {
+function isAdminAuthorizedCallback(query: TelegramCallbackQuery, env: Bindings) {
+  const chat = query.message?.chat;
+  const isPrivate = chat?.type === "private";
+  const isReviewGroup =
+    String(chat?.id || "") === String(env.GROUP_CHAT_ID || "") &&
+    ["group", "supergroup"].includes(chat?.type || "");
   return (
-    query.message?.chat?.type === "private" &&
-    String(query.from?.id || "") === String(env.ADMIN_USER_ID || "")
+    (isPrivate || isReviewGroup) && String(query.from?.id || "") === String(env.ADMIN_USER_ID || "")
   );
 }
 
@@ -710,7 +752,8 @@ async function upsertLinksToTopic(env: Bindings, topicName: string, profileUrls:
   const existingByUrl = await existingLinksByNormalizedUrl(env);
   const statements: D1PreparedStatement[] = [];
 
-  for (const profileUrl of profileUrls) {
+  for (const rawProfileUrl of profileUrls) {
+    const { profileUrl } = normalizeSupportedSocialUrl(rawProfileUrl);
     const existingRows = existingByUrl.get(profileUrl) || [];
     for (const existing of existingRows) {
       if (existing.profile_url !== profileUrl) {
@@ -858,12 +901,32 @@ async function deleteTopicsFromText(
   return sendText(env, chatId, truncateLines(lines));
 }
 
+function constantTimeEqual(left: string, right: string) {
+  const encoder = new TextEncoder();
+  const a = encoder.encode(left);
+  const b = encoder.encode(right);
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  }
+  return maxLen > 0 && diff === 0;
+}
+
 function assertInternalAuth(request: Request, env: Bindings) {
-  const expected = env.INTERNAL_API_SECRET;
+  const expected = env.INTERNAL_API_SECRET || "";
+  if (!expected) return false;
   const headerSecret = request.headers.get("x-api-secret") || "";
   const auth = request.headers.get("authorization") || "";
   const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
-  return Boolean(expected && (headerSecret === expected || bearer === expected));
+  return constantTimeEqual(headerSecret, expected) || constantTimeEqual(bearer, expected);
+}
+
+function assertWebhookAuth(request: Request, env: Bindings) {
+  const expected = (env.WEBHOOK_SECRET || "").trim();
+  if (!expected) return true;
+  const supplied = request.headers.get("x-telegram-bot-api-secret-token") || "";
+  return constantTimeEqual(supplied, expected);
 }
 
 function syncValue(value: unknown) {
@@ -901,11 +964,11 @@ async function handleAdminCommand(env: Bindings, message: TelegramMessage) {
   if (!chatId) return;
   const userId = adminUserId(message, env);
 
-  const { command, args } = parseCommand(message.text || "");
+  const { command, args } = parseCommand(message.text || message.caption || "");
   try {
     if (!command) {
       const state = await getAdminState(env, userId);
-      if (!state) return;
+      if (!state) return handlePoolMessage(env, message);
 
       if (state.action === "add_link_wait_links") {
         const topicName =
@@ -981,6 +1044,14 @@ async function handleAdminCommand(env: Bindings, message: TelegramMessage) {
         : "No links found.";
       return sendText(env, chatId, text);
     }
+
+    if (
+      ["/review_accounts", "/pools", "/discover", "/intake", "/label", "/pool_status"].includes(
+        command,
+      )
+    ) {
+      return handlePoolMessage(env, message);
+    }
   } catch (error) {
     return sendText(
       env,
@@ -998,6 +1069,7 @@ async function handleAdminCallback(env: Bindings, query: TelegramCallbackQuery) 
   if (!chatId || !messageId || !data) return answerCallback(env, query.id);
 
   try {
+    if (data.startsWith("review:")) return handlePoolCallback(env, query);
     if (data === FLOW_CANCEL_CALLBACK) {
       await clearAdminState(env, userId);
       await answerCallback(env, query.id, "Canceled.");
@@ -1128,6 +1200,7 @@ async function handleAdminCallback(env: Bindings, query: TelegramCallbackQuery) 
 }
 
 app.post("/webhook", async (c) => {
+  if (!assertWebhookAuth(c.req.raw, c.env)) return jsonError("unauthorized", 401);
   const update = await c.req.json<any>();
   const message = update.message as TelegramMessage | undefined;
   if (message && isAdminPrivate(message, c.env)) {
@@ -1135,12 +1208,14 @@ app.post("/webhook", async (c) => {
     await handleAdminCommand(c.env, message);
   }
   const callbackQuery = update.callback_query as TelegramCallbackQuery | undefined;
-  if (callbackQuery && isAdminPrivateCallback(callbackQuery, c.env)) {
+  if (callbackQuery && isAdminAuthorizedCallback(callbackQuery, c.env)) {
     await syncBotCommandMenu(c.env);
     await handleAdminCallback(c.env, callbackQuery);
   }
   return c.json({ ok: true });
 });
+
+app.route("/api/catalog", poolApi);
 
 app.get("/api/targets", async (c) => {
   if (!assertInternalAuth(c.req.raw, c.env)) return jsonError("unauthorized", 401);
@@ -1150,7 +1225,7 @@ app.get("/api/targets", async (c) => {
   return c.json(
     results
       .map((row) => ({ ...row, platform: detectSocialPlatform(row.profile_url) }))
-      .filter((row) => row.platform),
+      .filter((row) => row.platform && isActiveSocialPlatform(row.platform)),
   );
 });
 

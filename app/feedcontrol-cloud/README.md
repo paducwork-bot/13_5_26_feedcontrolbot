@@ -2,6 +2,10 @@
 
 Cloudflare Worker + D1 control plane for FeedControl.
 
+For project intent, current state, domain vocabulary, and operating rules, read
+the [Project OS map](../../project-os/README.md). This README is limited to cloud
+commands, endpoints, and cloud-specific behavior.
+
 This project does not store crawled video files, debug HTML, screenshots, or media artifacts. It stores only control data:
 
 - Telegram topics
@@ -9,6 +13,7 @@ This project does not store crawled video files, debug HTML, screenshots, or med
 - topic routing
 - sent post IDs for deduplication
 - runner delivery status, including Telegram message IDs and send errors
+- account identities, observations, evidence, review decisions and derived pools
 
 ## Runtime Responsibilities
 
@@ -27,6 +32,8 @@ Every internal endpoint requires `x-api-secret: <INTERNAL_API_SECRET>` or `Autho
 - `GET /api/targets`: returns crawl targets with `profile_url`, `topic_name`, `thread_id`, and `platform`.
 - `GET /api/history`: returns sent post IDs.
 - `POST /api/sync`: accepts sent and failed delivery records from the runner. Successful records are written to `Sent_History`; all delivery records are written to `Delivery_Status`.
+- `GET/POST /api/catalog/*`: authenticated account intake, assessment review,
+  pool status, discovery policies and lifecycle checks.
 
 ## Telegram Admin Commands
 
@@ -38,11 +45,21 @@ Commands are accepted only from `ADMIN_USER_ID` in private chat with the bot.
 /add_link
 /del_link [profile_link]
 /list_links
+/review_accounts
+/pools
+/intake <shared-link>
+/discover <platform> <language> <topic-id> <keywords> [--review]
+/label <review-id> <languages> <topic-ids>
+/pool_status
 ```
 
 `/add_topic` and `/add_link` use inline confirmation buttons. `/del_topic` and `/del_link`
 show a paginated inline keyboard when no argument is supplied; after opening that flow, the
 admin can also send the topic name or link as plain text to delete it immediately.
+
+Discovery candidates require human review by default. Content quality is not
+automatically judged; `--auto` remains reserved for a future policy after a
+validated quality rubric exists.
 
 ## Development Setup
 
@@ -54,7 +71,7 @@ npm run typecheck
 This project does not use `.env`. For local `wrangler dev`, use `.dev.vars`.
 
 ```bash
-cp .dev.vars.example .dev.vars
+test -f .dev.vars || cp .dev.vars.example .dev.vars
 ```
 
 For the development server only, set the same values as Cloudflare secrets:
@@ -84,6 +101,9 @@ Set the Telegram webhook:
 curl "https://api.telegram.org/bot$BOT_TOKEN/setWebhook?url=https://<worker-domain>/webhook"
 ```
 
+For topic permission failures, see the
+[permission troubleshooting note](docs/TELEGRAM_PERMISSION_DEBUG.md).
+
 ## File Layout
 
 ```text
@@ -92,6 +112,7 @@ curl "https://api.telegram.org/bot$BOT_TOKEN/setWebhook?url=https://<worker-doma
 ├── migrations/0001_schema.sql
 ├── migrations/0002_admin_interactions.sql
 ├── migrations/0003_delivery_status.sql
+├── migrations/0004_account_pool_reviews.sql
 ├── wrangler.toml
 ├── package.json
 └── tsconfig.json

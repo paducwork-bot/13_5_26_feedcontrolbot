@@ -1,5 +1,11 @@
 # Telegram Permission Debug
 
+Historical incident note; exact observation date was not recorded. The account,
+group and permissions below describe that investigation, not current status.
+Re-check the bot's own can_manage_topics permission before applying the remedy.
+Debug commands run from app/feedcrawler-runner, not the cloud directory.
+Current operating procedures: [operations](../../../project-os/operations.md).
+
 ## Ket luan
 
 Group `Control Feed` cho phep member tao/quan ly topic, nhung bot `@Controllfeed_bot` chua co quyen rieng `can_manage_topics`.
