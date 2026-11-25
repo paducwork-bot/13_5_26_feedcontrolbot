@@ -46,7 +46,7 @@ export function sourceUrl(value: unknown) {
   if (u.protocol !== "https:" || u.username || u.password || u.port)
     throw new Error("HTTPS social URL required");
   const domains: Record<string, string[]> = {
-    tiktok: ["www.tiktok.com", "tiktok.com", "vt.tiktok.com", "vm.tiktok.com"],
+    tiktok: ["www.tiktok.com", "tiktok.com", "m.tiktok.com", "vt.tiktok.com", "vm.tiktok.com"],
     youtube: ["www.youtube.com", "youtube.com", "m.youtube.com", "youtu.be"],
     douyin: ["www.douyin.com", "douyin.com", "v.douyin.com", "www.iesdouyin.com"],
     bilibili: ["www.bilibili.com", "bilibili.com", "space.bilibili.com", "b23.tv"],
@@ -495,18 +495,21 @@ export async function handlePoolMessage(env: PoolEnv, m: any) {
   }
   const urls = (command === "/intake" ? args.join(" ") : value).match(/https:\/\/[^\s<>]+/g) || [];
   if (!urls.length) return;
-  for (const url of urls.slice(0, 5))
-    await enqueue(
-      env,
-      url,
-      "shared",
-      null,
-      `telegram:${m.chat.id}:${m.message_id}:${urls.indexOf(url)}`,
-    );
+  let queued = 0;
+  let skipped = 0;
+  for (const [index, url] of urls.slice(0, 5).entries()) {
+    try {
+      await enqueue(env, url, "shared", null, `telegram:${m.chat.id}:${m.message_id}:${index}`);
+      queued += 1;
+    } catch {
+      skipped += 1;
+    }
+  }
+  if (!queued) return say(env, m.chat.id, "No supported social URLs found to queue.");
   return say(
     env,
     m.chat.id,
-    `Queued ${Math.min(urls.length, 5)} link(s). The runner will send account reviews after evaluation.`,
+    `Queued ${queued} link(s)${skipped ? ` (skipped ${skipped} unsupported)` : ""}. The runner will send account reviews after evaluation.`,
   );
 }
 async function poolCounts(env: PoolEnv) {
@@ -643,15 +646,20 @@ poolApi.post("/discovery/:id", async (c) => {
     .bind(policy.topic_id)
     .first<{ n: number }>();
   const currentCount = Number(pool?.n || 0);
+  let queued = 0;
   if (currentCount < 30)
     for (const url of p.urls) {
-      if (sourceUrl(url).platform !== policy.platform) throw new Error("Policy platform mismatch");
+      const normalized = sourceUrl(url);
+      if (normalized.platform !== policy.platform) throw new Error("Policy platform mismatch");
       if (
         !(await c.env.DB.prepare("SELECT 1 FROM Accounts WHERE profile_url=?")
-          .bind(sourceUrl(url).url)
+          .bind(normalized.url)
           .first())
-      )
-        await enqueue(c.env, url, "discovery", policy.policy_id);
+      ) {
+        const jobId = uid();
+        const row = await enqueue(c.env, normalized.url, "discovery", policy.policy_id, jobId);
+        if (row?.job_id === jobId) queued += 1;
+      }
     }
   await c.env.DB.prepare(
     "UPDATE Discovery_Policies SET last_run_at=?,last_error=? WHERE policy_id=?",
@@ -663,7 +671,7 @@ poolApi.post("/discovery/:id", async (c) => {
     topic_id: policy.topic_id,
     current_count: currentCount,
     target_min: 30,
-    queued: currentCount < 30 ? p.urls.length : 0,
+    queued,
   });
 });
 

@@ -369,3 +369,36 @@ test("webhook enforces X-Telegram-Bot-Api-Secret-Token when WEBHOOK_SECRET is co
   );
   assert.equal(valid.status, 200);
 });
+test("discovery endpoint reports exact newly queued count and accepts m.tiktok.com", async () => {
+  const { env, sql } = setup();
+  assert.equal(
+    sourceUrl("https://m.tiktok.com/@mobileuser?is_from_webapp=1").url,
+    "https://m.tiktok.com/@mobileuser",
+  );
+  sql
+    .prepare(
+      "INSERT INTO Discovery_Policies(policy_id,platform,language_code,topic_id,keywords) VALUES(?,?,?,?,?)",
+    )
+    .run(
+      "tiktok:vi:education-english-learning",
+      "tiktok",
+      "vi",
+      "education-english-learning",
+      "english",
+    );
+  sql
+    .prepare(
+      "INSERT INTO Accounts(account_key,platform,platform_account_id,profile_url) VALUES(?,?,?,?)",
+    )
+    .run("tiktok:existing", "tiktok", "existing", "https://www.tiktok.com/@existing");
+  const first = await request(env, "/discovery/tiktok:vi:education-english-learning", {
+    urls: [
+      "https://www.tiktok.com/@existing",
+      "https://www.tiktok.com/@fresh1",
+      "https://www.tiktok.com/@fresh1",
+      "https://m.tiktok.com/@fresh2",
+    ],
+  });
+  assert.equal(first.status, 200);
+  assert.equal(first.data.queued, 2);
+});

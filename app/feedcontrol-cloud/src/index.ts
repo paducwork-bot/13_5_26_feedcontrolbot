@@ -182,8 +182,6 @@ function stripSocialUrlNoise(url: URL) {
       "douyin.com",
       "iesdouyin.com",
       "tiktok.com",
-      "youtu.be",
-      "youtube.com",
       "youtube-nocookie.com",
     ])
   ) {
@@ -405,12 +403,16 @@ async function answerCallback(env: Bindings, callbackQueryId: string, text?: str
   }
 }
 
+let botCommandsSynced = false;
+
 async function syncBotCommandMenu(env: Bindings) {
+  if (botCommandsSynced) return;
   try {
     await telegram(env, "setMyCommands", {
       commands: BOT_COMMANDS,
       scope: { type: "default" },
     });
+    botCommandsSynced = true;
   } catch (_error) {
     // Command menu sync is best-effort; admin actions should still continue.
   }
@@ -450,11 +452,12 @@ async function createCallbackToken(
   payload: Record<string, unknown> = {},
 ) {
   const token = crypto.randomUUID().replace(/-/g, "");
-  await env.DB.prepare(
-    "INSERT INTO Callback_Tokens (token, action, payload, created_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
-  )
-    .bind(token, action, JSON.stringify(payload))
-    .run();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM Callback_Tokens WHERE created_at < datetime('now', '-7 days')"),
+    env.DB.prepare(
+      "INSERT INTO Callback_Tokens (token, action, payload, created_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+    ).bind(token, action, JSON.stringify(payload)),
+  ]);
   return `${CALLBACK_PREFIX}${token}`;
 }
 
