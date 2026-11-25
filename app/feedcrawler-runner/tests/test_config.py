@@ -26,7 +26,10 @@ class RunnerConfigTest(unittest.TestCase):
 
     def test_default_chrome_profile_is_repo_local(self):
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(runner_chrome_profile_dir(), (REPO_ROOT / ".chrome-profile-run").resolve())
+            self.assertEqual(
+                runner_chrome_profile_dir(),
+                (RUNNER_ROOT / ".chrome-feedcontrol-profile").resolve(),
+            )
 
     def test_relative_chrome_profile_is_resolved_from_repo_root(self):
         self.assertEqual(runner_chrome_profile_dir(".chrome-profile-run"), (REPO_ROOT / ".chrome-profile-run").resolve())

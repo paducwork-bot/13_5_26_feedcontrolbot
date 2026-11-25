@@ -86,6 +86,34 @@ class TelegramMessageTest(unittest.TestCase):
         self.assertIn("Bài post: https://www.youtube.com/watch?v=abc12345678", message)
         self.assertIn('<a href="https://www.youtube.com/@demo">Demo Channel</a>', message)
 
+    def test_build_telegram_message_compacts_blank_content_lines(self):
+        message = delivery.build_telegram_message(
+            {
+                "content": "#mandarin\n\n\n#chinatravel\n   \n#learnchinese",
+                "post_url": "https://www.tiktok.com/@demo/video/123",
+                "profile_url": "https://www.tiktok.com/@demo",
+                "profile_name": "Demo",
+            }
+        )
+
+        self.assertIn("<b>Content</b>\n#mandarin\n#chinatravel\n#learnchinese", message)
+        self.assertNotIn("#mandarin\n\n#chinatravel", message)
+
+    def test_build_telegram_message_includes_stats_when_present(self):
+        message = delivery.build_telegram_message(
+            {
+                "content": "Caption",
+                "views": "1.2M",
+                "likes": "30K",
+                "comments": "400",
+                "shares": "50",
+                "saves": "10",
+            }
+        )
+
+        self.assertIn("<b>Stats</b>", message)
+        self.assertIn("Views: 1.2M · Likes: 30K · Comments: 400 · Shares: 50 · Saves: 10", message)
+
     def test_iter_post_media_deduplicates_same_file_content(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir)
@@ -141,6 +169,35 @@ class TelegramMessageTest(unittest.TestCase):
         self.assertNotIn("media_paths", record)
         self.assertNotIn("output_dir", record)
 
+    def test_deliver_crawl_results_marks_tiktok_missing_media_failed(self):
+        seen_items = []
+
+        def fake_sender(items):
+            seen_items.extend(items)
+            return {"sent": [], "failed": []}
+
+        result = delivery.deliver_crawl_results(
+            {
+                "run_id": "manual",
+                "items": [
+                    {
+                        "video_id": "tiktok:123",
+                        "platform": "tiktok",
+                        "profile_url": "https://www.tiktok.com/@demo",
+                        "topic_name": "topic-a",
+                        "thread_id": 42,
+                        "post_url": "https://www.tiktok.com/@demo/video/123",
+                        "media_paths": [],
+                    }
+                ],
+            },
+            sender=fake_sender,
+        )
+
+        self.assertEqual(seen_items, [])
+        self.assertEqual(result["sent"], [])
+        self.assertEqual(result["failed"][0]["video_id"], "tiktok:123")
+        self.assertIn("Missing or incomplete TikTok/Douyin media", result["failed"][0]["error"])
 
 if __name__ == "__main__":
     unittest.main()

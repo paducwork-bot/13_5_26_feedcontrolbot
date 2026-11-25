@@ -7,7 +7,7 @@ from pathlib import Path
 RUNNER_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = RUNNER_ROOT.parents[1]
 DEFAULT_DATA_DIR = RUNNER_ROOT / "data"
-DEFAULT_CHROME_PROFILE_DIR = REPO_ROOT / ".chrome-profile-run"
+DEFAULT_CHROME_PROFILE_DIR = RUNNER_ROOT / ".chrome-feedcontrol-profile"
 CHROME_COPY_PROFILE_MODES = {"copy", "temp", "runtime"}
 
 

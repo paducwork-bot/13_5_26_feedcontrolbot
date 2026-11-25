@@ -16,7 +16,7 @@ from pathlib import Path
 RUNNER_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = RUNNER_ROOT.parents[1]
 DEFAULT_CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-DEFAULT_PROFILE_DIR = str((REPO_ROOT / ".chrome-profile-run").resolve())
+DEFAULT_PROFILE_DIR = str((RUNNER_ROOT / ".chrome-feedcontrol-profile").resolve())
 DEFAULT_RUNTIME_ROOT = "/Volumes/WD_BLACK/System/Temp"
 DEFAULT_URL = "https://www.instagram.com/"
 

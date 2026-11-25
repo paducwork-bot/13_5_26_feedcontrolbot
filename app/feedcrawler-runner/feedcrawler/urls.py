@@ -4,7 +4,8 @@ import re
 import urllib.parse
 
 
-SUPPORTED_SOCIAL_LABEL = "Facebook, YouTube, TikTok, Instagram, Threads, Douyin"
+SUPPORTED_SOCIAL_LABEL = "TikTok, Douyin, YouTube, Bilibili"
+ACTIVE_SOCIAL_PLATFORMS = {"tiktok", "douyin", "youtube", "bilibili"}
 SUPPORTED_SOCIAL_PLATFORMS = {
     "facebook",
     "youtube",
@@ -12,6 +13,7 @@ SUPPORTED_SOCIAL_PLATFORMS = {
     "instagram",
     "threads",
     "douyin",
+    "bilibili",
 }
 
 
@@ -55,9 +57,15 @@ def classify_social_url(value: str) -> str:
         return "instagram"
     if host_matches(host, {"threads.net", "threads.com"}):
         return "threads"
+    if host_matches(host, {"bilibili.com", "b23.tv"}):
+        return "bilibili"
     if host_matches(host, {"douyin.com", "iesdouyin.com"}):
         return "douyin"
     return ""
+
+
+def is_active_social_platform(platform: str) -> bool:
+    return platform in ACTIVE_SOCIAL_PLATFORMS
 
 
 def validate_supported_social_url(value: str) -> tuple[str, str]:
@@ -67,6 +75,8 @@ def validate_supported_social_url(value: str) -> tuple[str, str]:
         raise ValueError(
             f"Link chua duoc thiet lap. Hien chi ho tro cac loai social: {SUPPORTED_SOCIAL_LABEL}."
         )
+    if not is_active_social_platform(platform):
+        raise ValueError(f"Nguon nay dang tam dong. Hien chi chay nguon: {SUPPORTED_SOCIAL_LABEL}.")
     return platform, normalized
 
 

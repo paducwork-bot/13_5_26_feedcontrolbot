@@ -39,6 +39,17 @@ class UrlHelperTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_supported_social_url("https://example.com/not-supported")
 
+    def test_validate_accepts_four_active_sources(self):
+        self.assertEqual(
+            validate_supported_social_url("https://www.tiktok.com/@example")[0],
+            "tiktok",
+        )
+        self.assertEqual(validate_supported_social_url("https://v.douyin.com/demo")[0], "douyin")
+        self.assertEqual(validate_supported_social_url("https://www.youtube.com/@demo")[0], "youtube")
+        self.assertEqual(validate_supported_social_url("https://space.bilibili.com/123")[0], "bilibili")
+        with self.assertRaises(ValueError):
+            validate_supported_social_url("https://www.instagram.com/example")
+
     def test_instagram_story_detection(self):
         self.assertTrue(is_instagram_story_url("https://www.instagram.com/stories/example/123"))
         self.assertFalse(is_instagram_story_url("https://www.instagram.com/example/reel/123"))

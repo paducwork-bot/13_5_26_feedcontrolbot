@@ -17,7 +17,11 @@ from pathlib import Path
 from feedcrawler.config import RUNNER_ROOT, runner_data_dir
 from feedcrawler.paths import profile_key_from_url, sanitize_path_part
 from feedcrawler.sync_cloud import local_timestamp, write_json
-from feedcrawler.urls import SUPPORTED_SOCIAL_LABEL, classify_social_url
+from feedcrawler.urls import (
+    SUPPORTED_SOCIAL_LABEL,
+    classify_social_url,
+    is_active_social_platform,
+)
 
 
 PROJECT_DIR = RUNNER_ROOT
@@ -61,6 +65,14 @@ def build_crawl_plan(snapshot: dict) -> dict:
         }
         if not profile_url or not platform:
             unsupported_targets.append({**normalized, "error": "Unsupported or empty profile_url"})
+            continue
+        if not is_active_social_platform(platform):
+            unsupported_targets.append(
+                {
+                    **normalized,
+                    "error": f"Source temporarily disabled. Active source: {SUPPORTED_SOCIAL_LABEL}",
+                }
+            )
             continue
         platforms.setdefault(platform, []).append(normalized)
 
@@ -223,6 +235,11 @@ def build_post_record(output_dir: Path, target: dict, platform: str, text: str) 
         "profile_url": profile_url,
         "profile_name": profile_name,
         "shared_post_url": inline_source.get("shared_post", ""),
+        "views": metadata.get("views", ""),
+        "likes": metadata.get("likes", ""),
+        "comments": metadata.get("comments", ""),
+        "shares": metadata.get("shares", ""),
+        "saves": metadata.get("saves", ""),
     }
 
 
@@ -271,6 +288,7 @@ def iter_post_media(output_dir: Path) -> list[Path]:
         path
         for path in output_dir.rglob("*")
         if path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS
+        and not any(part.startswith(".") for part in path.relative_to(output_dir).parts)
     )
     seen = set()
     unique_paths = []
@@ -406,6 +424,7 @@ def crawler_command(
         "-n",
         "15",
         sys.executable,
+        "-u",
         str(PROJECT_DIR / "crawl_target.py"),
         "--url",
         profile_url,
@@ -479,7 +498,7 @@ def run_crawler_target(
             env=env,
             text=True,
             capture_output=True,
-            timeout=timeout_seconds + 30,
+            timeout=None if platform in {"tiktok", "douyin"} or timeout_seconds <= 0 else timeout_seconds + 30,
         )
         stdout = completed.stdout or ""
         stderr = completed.stderr or ""
@@ -501,16 +520,14 @@ def run_crawler_target(
     if record["returncode"] != 0:
         if not record["error"]:
             record["error"] = f"Crawler exit code {record['returncode']}"
-        record["finished_at"] = local_timestamp()
-        record["duration_seconds"] = round(time.monotonic() - start, 3)
-        return record
-
     output_dirs = expand_output_dirs(parse_output_dirs(stdout))
     if not output_dirs:
-        if "===== NO NEW TARGETS =====" in stdout:
-            record["error"] = "No new targets after scan/dedupe"
-        else:
-            record["error"] = "Crawler did not report an output folder"
+        if not record["error"]:
+            record["error"] = (
+                "No new targets after scan/dedupe"
+                if "===== NO NEW TARGETS =====" in stdout
+                else "Crawler did not report an output folder"
+            )
         record["finished_at"] = local_timestamp()
         record["duration_seconds"] = round(time.monotonic() - start, 3)
         return record
@@ -534,6 +551,13 @@ def run_crawler_target(
             text,
         )
         media_paths = [str(path) for path in iter_post_media(output_dir)]
+        if crawl_status.get("provider") in {"direct_api_cdn", "youtube_direct", "bilibili_direct"}:
+            expected = {str(output_dir / name) for name in crawl_status.get("media_files", [])}
+            media_paths = [path for path in media_paths if path in expected]
+        if item_platform in {"tiktok", "douyin", "youtube", "bilibili"} and crawl_status.get("status") in {
+            "failed_download", "downloading", "dry_run"
+        }:
+            media_paths = []
         record["items"].append(
             {
                 "video_id": history_key,
@@ -543,6 +567,7 @@ def run_crawler_target(
                 "file_path": media_paths[0] if media_paths else "",
                 "media_paths": media_paths,
                 "output_dir": str(output_dir),
+                "crawl_status": crawl_status.get("status", ""),
                 **post_record,
             }
         )

@@ -51,7 +51,9 @@ def env_int(name: str, default: int) -> int:
 load_env_file(PROJECT_DIR / ".env")
 
 CHROME_BIN = os.environ.get("CHROME_BIN", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-CHROME_PROFILE_DIR = Path(os.environ.get("CHROME_PROFILE_DIR", REPO_ROOT / ".chrome-profile-run")).expanduser()
+CHROME_PROFILE_DIR = Path(
+    os.environ.get("CHROME_PROFILE_DIR", PROJECT_DIR / ".chrome-feedcontrol-profile")
+).expanduser()
 if not CHROME_PROFILE_DIR.is_absolute():
     CHROME_PROFILE_DIR = REPO_ROOT / CHROME_PROFILE_DIR
 CHROME_DEBUG_PORT = env_int("CHROME_DEBUG_PORT", 9222)

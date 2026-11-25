@@ -25,7 +25,7 @@ class PipelineReplanTest(unittest.TestCase):
             self.assertEqual(path.parent, Path(temp_dir) / "_runs" / "manual")
             self.assertEqual(loaded["history_ids"], ["tiktok:one", "youtube:two"])
 
-    def test_build_crawl_plan_groups_supported_targets(self):
+    def test_build_crawl_plan_groups_active_four_platform_targets(self):
         plan = manage_crawl.build_crawl_plan(
             {
                 "run_id": "run-a",
@@ -43,6 +43,7 @@ class PipelineReplanTest(unittest.TestCase):
                         "platform": "youtube",
                     },
                     {"profile_url": "https://example.com/nope"},
+                    {"profile_url": "https://www.douyin.com/user/demo", "topic_name": "topic-c", "thread_id": 12},
                 ],
             }
         )
@@ -51,6 +52,7 @@ class PipelineReplanTest(unittest.TestCase):
         self.assertEqual(plan["history_count"], 1)
         self.assertEqual(plan["platforms"]["tiktok"][0]["thread_id"], 10)
         self.assertEqual(plan["platforms"]["youtube"][0]["topic_name"], "topic-b")
+        self.assertEqual(plan["platforms"]["douyin"][0]["thread_id"], 12)
         self.assertEqual(len(plan["unsupported_targets"]), 1)
 
     def test_delivery_manifest_and_cleanup_keep_run_files_and_failed_media(self):

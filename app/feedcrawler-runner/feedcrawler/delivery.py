@@ -7,6 +7,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -85,7 +86,24 @@ def normalize_message_content(content: str) -> str:
     text = (content or "").strip()
     if text.lower() in NO_CONTENT_MARKERS:
         return ""
-    return text
+    lines = [re.sub(r"[ \t]+", " ", line.strip()) for line in text.splitlines()]
+    return "\n".join(line for line in lines if line).strip()
+
+
+def build_stats_line(item: dict) -> str:
+    labels = [
+        ("views", "Views"),
+        ("likes", "Likes"),
+        ("comments", "Comments"),
+        ("shares", "Shares"),
+        ("saves", "Saves"),
+    ]
+    parts = []
+    for key, label in labels:
+        value = str(item.get(key) or "").strip()
+        if value:
+            parts.append(f"{label}: {html.escape(value)}")
+    return " · ".join(parts)
 
 
 def build_telegram_message(item: dict) -> str:
@@ -103,6 +121,10 @@ def build_telegram_message(item: dict) -> str:
     if not content_lines:
         content_lines.append("(không có nội dung kèm theo)")
     sections.append("<b>Content</b>\n" + "\n".join(content_lines).strip())
+
+    stats_line = build_stats_line(item)
+    if stats_line:
+        sections.append("<b>Stats</b>\n" + stats_line)
 
     source_lines = []
     post_url = (item.get("post_url") or "").strip()
@@ -246,6 +268,33 @@ def build_sync_record(
 def cloud_sync_record(record: dict) -> dict:
     return {key: record.get(key) for key in SYNC_RECORD_KEYS if key in record}
 
+
+def media_required_for_item(item: dict) -> bool:
+    platform = str(item.get("platform") or item.get("video_id", "").split(":", 1)[0]).lower()
+    return platform in {"tiktok", "douyin", "youtube", "bilibili"}
+
+def split_sendable_items(items: list[dict]) -> tuple[list[dict], list[dict]]:
+    sendable = []
+    failed = []
+    for item in items:
+        media_paths = [str(path).strip() for path in item.get("media_paths", []) if str(path).strip()]
+        if media_required_for_item(item) and (not media_paths or item.get("crawl_status") in {
+            "failed_download", "downloading", "dry_run"
+        }):
+            failed.append(
+                build_sync_record(
+                    item,
+                    "failed",
+                    error=(
+                        "Missing or incomplete YouTube media; skipped Telegram send."
+                        if str(item.get("platform") or item.get("video_id", "")).startswith("youtube")
+                        else "Missing or incomplete TikTok/Douyin media; skipped Telegram send."
+                    ),
+                )
+            )
+            continue
+        sendable.append(item)
+    return sendable, failed
 
 async def telegram_call_with_retry(operation):
     for attempt in range(4):
@@ -743,7 +792,12 @@ def deliver_crawl_results(
     logger: logging.Logger | None = None,
 ) -> dict:
     items = list(crawl_results.get("items") or [])
-    delivery_result = sender(items) if sender else deliver_items_to_telegram(items, logger=logger)
+    sendable_items, preflight_failed = split_sendable_items(items)
+    delivery_result = (
+        sender(sendable_items)
+        if sender
+        else deliver_items_to_telegram(sendable_items, logger=logger)
+    )
     if not isinstance(delivery_result, dict):
         delivery_result = {"sent": [], "failed": []}
     return {
@@ -751,7 +805,7 @@ def deliver_crawl_results(
         "run_id": str(crawl_results.get("run_id") or ""),
         "finished_at": local_timestamp(),
         "sent": list(delivery_result.get("sent") or []),
-        "failed": list(delivery_result.get("failed") or []),
+        "failed": preflight_failed + list(delivery_result.get("failed") or []),
     }
 
 
@@ -817,10 +871,14 @@ def cleanup_delivered_media(
 def sync_and_cleanup_delivery(delivery_result: dict, data_dir: str | Path | None = None) -> dict:
     sent_items = delivery_result.get("sent", []) if isinstance(delivery_result, dict) else []
     failed_items = delivery_result.get("failed", []) if isinstance(delivery_result, dict) else []
+    from feedcrawler.archive import retain_delivery
+
+    retained = retain_delivery(delivery_result, data_dir)
     sync_response = sync_delivery_result({"sent": sent_items, "failed": failed_items})
     cleanup = cleanup_delivered_media(delivery_result, data_dir)
     return {
         "sync_response": sync_response,
+        "retained_assets": len(retained),
         "deleted_media_files": cleanup.get("deleted_media_files", 0),
         "sent_count": len(sent_items),
         "failed_count": len(failed_items),

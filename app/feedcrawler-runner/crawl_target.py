@@ -13,6 +13,7 @@ from feedcrawler.config import (
     runner_data_dir,
 )
 from feedcrawler.ingestion import history_ids_from_env
+from feedcrawler.platforms import bilibili as crawl_bilibili
 from feedcrawler.platforms import douyin as crawl_douyin
 from feedcrawler.platforms import facebook as crawl_facebook
 from feedcrawler.platforms import instagram as crawl_instagram
@@ -149,49 +150,16 @@ def build_parser():
     parser.add_argument("--dry-run", action="store_true", help="Resolve metadata without downloader step where supported.")
     parser.add_argument("--scan-limit", default=5, type=int, help="Number of latest URLs to scan before history filtering.")
     parser.add_argument(
-        "--seekin-url",
-        default=os.environ.get("DOUYIN_SEEKIN_URL", "https://www.seekin.ai/douyin-downloader/"),
-        help="Seekin Douyin downloader URL.",
-    )
-    parser.add_argument(
-        "--wait-seekin",
-        default=env_int("DOUYIN_WAIT_SEEKIN", 30),
-        type=int,
-        help="Seconds to wait for Seekin Douyin download results.",
-    )
-    parser.add_argument(
-        "--douyin-verify-timeout",
-        default=env_int("DOUYIN_VERIFY_TIMEOUT", 120),
-        type=int,
-        help="Seconds to wait while user solves Douyin verification in Chrome.",
-    )
-    parser.add_argument(
-        "--click-download",
-        action="store_true",
-        help="Click the final browser download button when a downloader page exposes one.",
-    )
-    parser.add_argument(
         "--timeout-seconds",
         default=env_int("CRAWLER_TIMEOUT_SECONDS", 180),
         type=int,
-        help="Maximum seconds for one social link. Use 0 to disable.",
+        help="Maximum seconds per TikTok/Douyin post, including metadata and all media. Use 0 to disable.",
     )
     parser.add_argument(
         "--youtube-tab",
         default=os.environ.get("YOUTUBE_TAB", "videos"),
         choices=("videos", "shorts", "streams"),
         help="YouTube channel tab to inspect.",
-    )
-    parser.add_argument(
-        "--youtube-downloader-url",
-        default=os.environ.get("YOUTUBE_DOWNLOADER_URL", "https://app.ytdown.to/en32/"),
-        help="YouTube downloader URL.",
-    )
-    parser.add_argument(
-        "--wait-youtube-downloader",
-        default=env_int("YOUTUBE_WAIT_DOWNLOADER", 35),
-        type=int,
-        help="Seconds to wait for the YouTube downloader to expose download options.",
     )
     parser.add_argument(
         "--instagram-mode",
@@ -236,7 +204,7 @@ def main():
     print(platform)
     print(normalized_url)
 
-    if args.timeout_seconds > 0:
+    if args.timeout_seconds > 0 and platform not in {"tiktok", "douyin"}:
         signal.signal(signal.SIGALRM, timeout_handler)
         signal.alarm(args.timeout_seconds)
 
@@ -267,6 +235,8 @@ def main():
                 args=args,
             )
             return _exit_code(results)
+        if platform == "bilibili":
+            return _exit_code(crawl_bilibili.crawl_bilibili_targets(normalized_url, history_ids=history_ids, limit=limit, args=args))
         if platform == "douyin":
             args.debug_port = args.debug_port or platform_debug_port("douyin", 9228)
             results = crawl_douyin.crawl_douyin_targets(normalized_url, history_ids=history_ids, limit=limit, args=args)
