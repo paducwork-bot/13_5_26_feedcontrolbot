@@ -1,0 +1,474 @@
+FeedControl - Topic taxonomy v1
+================================
+
+Purpose
+-------
+This catalog defines the controlled topics used to classify accounts and videos.
+
+Core rules
+----------
+1. Each account may have at most 3 small-topic tags.
+2. Each small topic belongs to exactly 1 big topic.
+3. Big topics are derived from the selected small topics; do not assign them
+   manually to an account.
+4. `language` is separate from topics and may contain at most 2 values.
+5. Use a topic only when it describes a recurring content theme, not one
+   isolated post.
+6. Prefer the most specific available small topic.
+7. Do not create a synonym tag when an existing tag is close enough.
+8. Each Small Topic has one corresponding pool. Language and platform are
+   account attributes; they do not multiply the number of pools.
+
+Naming format
+-------------
+Each entry is:
+
+  small-topic-id | Vietnamese label | English label
+
+IDs are stable machine values. Labels may be edited later without changing
+stored account data.
+
+01. Education and languages
+--------------------------
+education-english-learning | Học tiếng Anh | English learning
+education-chinese-learning | Học tiếng Trung | Chinese learning
+education-japanese-learning | Học tiếng Nhật | Japanese learning
+education-korean-learning | Học tiếng Hàn | Korean learning
+education-vietnamese-learning | Học tiếng Việt | Vietnamese learning
+education-other-language-learning | Học ngôn ngữ khác | Other language learning
+education-pronunciation | Phát âm | Pronunciation
+education-vocabulary | Từ vựng | Vocabulary
+education-grammar | Ngữ pháp | Grammar
+education-translation | Dịch thuật | Translation
+education-study-methods | Phương pháp học | Study methods
+education-exam-preparation | Luyện thi | Exam preparation
+education-school-subjects | Môn học phổ thông | School subjects
+education-university | Đại học | University
+education-science-education | Giáo dục khoa học | Science education
+education-special-needs-education | Giáo dục đặc biệt | Special-needs education
+
+02. Technology and AI
+---------------------
+technology-ai-tools | Công cụ AI | AI tools
+technology-ai-news | Tin tức AI | AI news
+technology-ai-tutorials | Hướng dẫn AI | AI tutorials
+technology-generative-ai | AI tạo sinh | Generative AI
+technology-machine-learning | Machine learning | Machine learning
+technology-programming | Lập trình | Programming
+technology-web-development | Phát triển web | Web development
+technology-mobile-development | Phát triển ứng dụng | Mobile development
+technology-data | Dữ liệu và phân tích | Data and analytics
+technology-cybersecurity | An ninh mạng | Cybersecurity
+technology-cloud-devops | Cloud và DevOps | Cloud and DevOps
+technology-automation | Tự động hóa | Automation
+technology-no-code | No-code và low-code | No-code and low-code
+technology-gadgets | Thiết bị công nghệ | Gadgets
+technology-smart-home | Nhà thông minh | Smart home
+technology-software-reviews | Đánh giá phần mềm | Software reviews
+technology-hardware-reviews | Đánh giá phần cứng | Hardware reviews
+technology-crypto-web3 | Crypto và Web3 | Crypto and Web3
+
+03. Business and marketing
+--------------------------
+business-startups | Khởi nghiệp | Startups
+business-small-business | Kinh doanh nhỏ | Small business
+business-business-strategy | Chiến lược kinh doanh | Business strategy
+business-sales | Bán hàng | Sales
+business-marketing | Marketing | Marketing
+business-content-marketing | Content marketing | Content marketing
+business-social-media-marketing | Marketing mạng xã hội | Social media marketing
+business-branding | Xây dựng thương hiệu | Branding
+business-copywriting | Viết quảng cáo | Copywriting
+business-ecommerce | Thương mại điện tử | E-commerce
+business-affiliate | Affiliate marketing | Affiliate marketing
+business-creator-business | Kinh doanh nội dung | Creator business
+business-freelancing | Làm việc tự do | Freelancing
+business-operations | Vận hành doanh nghiệp | Business operations
+business-leadership | Lãnh đạo | Leadership
+business-human-resources | Nhân sự | Human resources
+business-logistics | Logistics | Logistics
+business-real-estate | Bất động sản | Real estate
+business-agriculture-business | Kinh doanh nông nghiệp | Agribusiness
+
+04. Finance and investment
+--------------------------
+finance-personal-finance | Tài chính cá nhân | Personal finance
+finance-budgeting | Lập ngân sách | Budgeting
+finance-saving | Tiết kiệm | Saving
+finance-debt | Quản lý nợ | Debt management
+finance-insurance | Bảo hiểm | Insurance
+finance-investing | Đầu tư | Investing
+finance-stocks | Chứng khoán | Stocks
+finance-funds-etf | Quỹ và ETF | Funds and ETFs
+finance-bonds | Trái phiếu | Bonds
+finance-crypto | Crypto | Cryptocurrency
+finance-trading | Giao dịch | Trading
+finance-macro-economy | Kinh tế vĩ mô | Macroeconomics
+finance-tax | Thuế | Tax
+finance-accounting | Kế toán | Accounting
+finance-financial-literacy | Kiến thức tài chính | Financial literacy
+
+05. Career and productivity
+--------------------------
+career-job-search | Tìm việc | Job search
+career-resume-interview | CV và phỏng vấn | Resume and interviews
+career-career-advice | Định hướng nghề nghiệp | Career advice
+career-workplace | Đời sống công sở | Workplace
+career-management | Quản lý sự nghiệp | Career management
+career-remote-work | Làm việc từ xa | Remote work
+career-productivity | Năng suất cá nhân | Productivity
+career-time-management | Quản lý thời gian | Time management
+career-habits | Thói quen | Habits
+career-goals | Mục tiêu cá nhân | Goals
+career-public-speaking | Thuyết trình | Public speaking
+career-communication | Kỹ năng giao tiếp | Communication skills
+career-negotiation | Đàm phán | Negotiation
+
+06. Relationships and psychology
+-------------------------------
+relationship-love | Tình yêu | Love
+relationship-dating | Hẹn hò | Dating
+relationship-breakup | Chia tay | Breakups
+relationship-marriage | Hôn nhân | Marriage
+relationship-friendship | Tình bạn | Friendship
+relationship-family-relations | Quan hệ gia đình | Family relationships
+relationship-communication | Giao tiếp trong quan hệ | Relationship communication
+psychology-general | Tâm lý | Psychology
+psychology-self-understanding | Hiểu bản thân | Self-understanding
+psychology-emotional-wellbeing | Cảm xúc và tinh thần | Emotional wellbeing
+psychology-trauma | Sang chấn tâm lý | Trauma
+psychology-personality | Tính cách | Personality
+psychology-social-behavior | Hành vi xã hội | Social behavior
+
+07. Family and parenting
+------------------------
+family-pregnancy | Thai kỳ | Pregnancy
+family-baby-care | Chăm sóc em bé | Baby care
+family-parenting | Nuôi dạy con | Parenting
+family-early-childhood | Giáo dục mầm non | Early childhood
+family-teenagers | Nuôi dạy tuổi teen | Teenagers
+family-parenting-special-needs | Con có nhu cầu đặc biệt | Special-needs parenting
+family-family-life | Đời sống gia đình | Family life
+
+08. Health and fitness
+----------------------
+health-general | Kiến thức sức khỏe | General health
+health-mental-health | Sức khỏe tinh thần | Mental health
+health-nutrition | Dinh dưỡng | Nutrition
+health-weight-management | Quản lý cân nặng | Weight management
+health-fitness | Tập luyện thể chất | Fitness
+health-strength-training | Tập sức mạnh | Strength training
+health-running | Chạy bộ | Running
+health-yoga | Yoga | Yoga
+health-mobility | Độ linh hoạt và vận động | Mobility
+health-sports-training | Huấn luyện thể thao | Sports training
+health-sleep | Giấc ngủ | Sleep
+health-womens-health | Sức khỏe phụ nữ | Women's health
+health-mens-health | Sức khỏe nam giới | Men's health
+health-skincare-health | Da liễu và chăm sóc da | Skin health
+health-medical-education | Kiến thức y khoa | Medical education
+health-rehabilitation | Phục hồi chức năng | Rehabilitation
+
+09. Beauty and fashion
+----------------------
+beauty-skincare | Chăm sóc da | Skincare
+beauty-makeup | Trang điểm | Makeup
+beauty-hair | Tóc | Hair
+beauty-nails | Móng | Nails
+beauty-fragrance | Nước hoa | Fragrance
+fashion-outfits | Phối đồ | Outfit styling
+fashion-streetwear | Streetwear | Streetwear
+fashion-luxury | Thời trang cao cấp | Luxury fashion
+fashion-modest | Thời trang kín đáo | Modest fashion
+fashion-menswear | Thời trang nam | Menswear
+fashion-womenswear | Thời trang nữ | Womenswear
+fashion-accessories | Phụ kiện | Accessories
+fashion-sustainable | Thời trang bền vững | Sustainable fashion
+
+10. Food and cooking
+--------------------
+food-home-cooking | Nấu ăn gia đình | Home cooking
+food-recipes | Công thức món ăn | Recipes
+food-baking | Làm bánh | Baking
+food-desserts | Món tráng miệng | Desserts
+food-vegetarian | Ăn chay | Vegetarian food
+food-healthy-food | Ăn uống lành mạnh | Healthy food
+food-street-food | Ẩm thực đường phố | Street food
+food-restaurant-reviews | Review nhà hàng | Restaurant reviews
+food-local-cuisine | Ẩm thực địa phương | Local cuisine
+food-international-cuisine | Ẩm thực quốc tế | International cuisine
+food-coffee | Cà phê | Coffee
+food-drinks | Đồ uống | Drinks
+
+11. Travel and culture
+----------------------
+travel-travel-guide | Hướng dẫn du lịch | Travel guides
+travel-budget-travel | Du lịch tiết kiệm | Budget travel
+travel-luxury-travel | Du lịch cao cấp | Luxury travel
+travel-backpacking | Du lịch bụi | Backpacking
+travel-family-travel | Du lịch gia đình | Family travel
+travel-food-travel | Du lịch ẩm thực | Food travel
+travel-hotels | Khách sạn và lưu trú | Hotels and accommodation
+travel-flights | Máy bay và chuyến bay | Flights
+travel-local-exploration | Khám phá địa phương | Local exploration
+culture-local-culture | Văn hóa địa phương | Local culture
+culture-history | Lịch sử | History
+culture-traditions | Phong tục và truyền thống | Traditions
+culture-language-culture | Ngôn ngữ và văn hóa | Language and culture
+
+12. Home and lifestyle
+----------------------
+lifestyle-daily-life | Đời sống thường ngày | Daily life
+lifestyle-minimalism | Tối giản | Minimalism
+lifestyle-luxury-life | Lối sống cao cấp | Luxury lifestyle
+lifestyle-self-care | Chăm sóc bản thân | Self-care
+lifestyle-motivation | Động lực sống | Motivation
+lifestyle-home-organization | Sắp xếp nhà cửa | Home organization
+home-interior | Nội thất | Interior design
+home-decoration | Trang trí nhà | Home decoration
+home-diy | Tự làm đồ | DIY
+home-gardening | Làm vườn | Gardening
+home-renting | Thuê nhà | Renting
+home-home-buying | Mua nhà | Home buying
+home-renovation | Cải tạo nhà | Renovation
+
+13. Personal content
+--------------------
+personal-daily-life | Đời sống cá nhân | Personal life
+personal-vlog | Vlog cá nhân | Personal vlog
+personal-mixed-content | Nội dung cá nhân đa dạng | Mixed personal content
+personal-fashion-life | Phong cách cá nhân | Personal style
+
+14. Automotive and mobility
+----------------------------
+auto-cars | Ô tô | Cars
+auto-motorcycles | Xe máy | Motorcycles
+auto-electric-vehicles | Xe điện | Electric vehicles
+auto-car-reviews | Review ô tô | Car reviews
+auto-motorcycle-reviews | Review xe máy | Motorcycle reviews
+auto-maintenance | Bảo dưỡng xe | Vehicle maintenance
+auto-driving-skills | Kỹ năng lái xe | Driving skills
+auto-motorsport | Đua xe | Motorsport
+mobility-public-transport | Giao thông công cộng | Public transport
+mobility-cycling | Xe đạp | Cycling
+
+15. Science and knowledge
+--------------------------
+science-general | Khoa học | Science
+science-physics | Vật lý | Physics
+science-chemistry | Hóa học | Chemistry
+science-biology | Sinh học | Biology
+science-space | Vũ trụ | Space
+science-environment | Môi trường | Environment
+science-climate | Khí hậu | Climate
+science-psychology | Khoa học tâm lý | Psychology science
+science-history-research | Nghiên cứu lịch sử | History research
+knowledge-facts | Kiến thức tổng hợp | General knowledge
+knowledge-explainers | Giải thích vấn đề | Explainers
+knowledge-books | Sách và đọc sách | Books and reading
+
+16. News and society
+---------------------
+news-local-news | Tin địa phương | Local news
+news-national-news | Tin trong nước | National news
+news-international-news | Tin quốc tế | International news
+news-politics | Chính trị | Politics
+news-economy | Kinh tế và xã hội | Economy and society
+news-technology-news | Tin công nghệ | Technology news
+news-entertainment-news | Tin giải trí | Entertainment news
+society-social-issues | Vấn đề xã hội | Social issues
+society-law | Pháp luật | Law
+society-public-services | Dịch vụ công | Public services
+society-consumer-rights | Quyền lợi người tiêu dùng | Consumer rights
+society-religion | Tôn giáo | Religion
+society-spirituality | Tâm linh | Spirituality
+
+17. Entertainment and pop culture
+----------------------------------
+entertainment-movies | Phim ảnh | Movies
+entertainment-tv-series | Phim truyền hình và series | TV series
+entertainment-anime | Anime | Anime
+entertainment-manga-comics | Manga và truyện tranh | Manga and comics
+entertainment-celebrities | Người nổi tiếng | Celebrities
+entertainment-pop-culture | Văn hóa đại chúng | Pop culture
+entertainment-reactions | Reaction | Reactions
+entertainment-comedy | Hài hước | Comedy
+entertainment-skits | Tiểu phẩm | Skits
+entertainment-music | Âm nhạc | Music
+entertainment-music-news | Tin âm nhạc | Music news
+entertainment-music-performance | Biểu diễn âm nhạc | Music performance
+entertainment-dance | Nhảy | Dance
+
+18. Gaming and esports
+-----------------------
+gaming-gameplay | Gameplay | Gameplay
+gaming-game-reviews | Review game | Game reviews
+gaming-game-guides | Hướng dẫn chơi game | Game guides
+gaming-mobile-games | Game mobile | Mobile games
+gaming-pc-games | Game PC | PC games
+gaming-console-games | Game console | Console games
+gaming-indie-games | Game indie | Indie games
+gaming-esports | Esports | Esports
+gaming-streamers | Streamer game | Gaming streamers
+gaming-game-news | Tin tức game | Game news
+gaming-game-development | Phát triển game | Game development
+
+19. Sports
+-----------
+sports-football | Bóng đá | Football
+sports-basketball | Bóng rổ | Basketball
+sports-volleyball | Bóng chuyền | Volleyball
+sports-tennis | Tennis | Tennis
+sports-badminton | Cầu lông | Badminton
+sports-table-tennis | Bóng bàn | Table tennis
+sports-boxing | Quyền anh | Boxing
+sports-martial-arts | Võ thuật | Martial arts
+sports-swimming | Bơi lội | Swimming
+sports-cycling | Đạp xe thể thao | Sports cycling
+sports-running | Chạy bộ thể thao | Running sports
+sports-golf | Golf | Golf
+sports-fitness-sports | Thể thao thể hình | Fitness sports
+sports-sports-news | Tin thể thao | Sports news
+sports-coaching | Huấn luyện thể thao | Sports coaching
+
+20. Arts and creative work
+--------------------------
+creative-photography | Nhiếp ảnh | Photography
+creative-videography | Quay video | Videography
+creative-video-editing | Dựng video | Video editing
+creative-film-making | Làm phim | Filmmaking
+creative-design | Thiết kế | Design
+creative-graphic-design | Thiết kế đồ họa | Graphic design
+creative-ux-ui | UX/UI | UX/UI
+creative-illustration | Minh họa | Illustration
+creative-drawing | Vẽ | Drawing
+creative-painting | Hội họa | Painting
+creative-writing | Viết sáng tạo | Creative writing
+creative-poetry | Thơ | Poetry
+creative-crafts | Đồ thủ công | Crafts
+creative-3d | 3D | 3D
+
+21. Pets and nature
+-------------------
+pets-dogs | Chó | Dogs
+pets-cats | Mèo | Cats
+pets-aquarium | Cá cảnh | Aquarium
+pets-birds | Chim cảnh | Birds
+pets-exotic-pets | Thú nuôi đặc biệt | Exotic pets
+pets-pet-care | Chăm sóc thú cưng | Pet care
+nature-wildlife | Động vật hoang dã | Wildlife
+nature-plants | Cây cối | Plants
+nature-outdoors | Hoạt động ngoài trời | Outdoors
+nature-fishing | Câu cá | Fishing
+nature-camping | Cắm trại | Camping
+
+22. Hobbies and collections
+---------------------------
+hobby-books | Sưu tầm sách | Book collecting
+hobby-coins | Sưu tầm tiền xu | Coin collecting
+hobby-toys | Đồ chơi và mô hình | Toys and models
+hobby-lego | LEGO | LEGO
+hobby-cooking | Sở thích nấu ăn | Cooking hobby
+hobby-gardening | Sở thích làm vườn | Gardening hobby
+hobby-handicraft | Đồ handmade | Handicraft
+hobby-music-instruments | Nhạc cụ | Musical instruments
+hobby-drawing | Sở thích vẽ | Drawing hobby
+hobby-puzzles | Puzzle và câu đố | Puzzles
+hobby-magic | Ảo thuật | Magic
+hobby-collectibles | Đồ sưu tầm | Collectibles
+
+23. Shopping and product reviews
+---------------------------------
+shopping-product-reviews | Review sản phẩm | Product reviews
+shopping-comparison | So sánh sản phẩm | Product comparisons
+shopping-deals | Săn sale | Deals and discounts
+shopping-beauty-products | Mỹ phẩm | Beauty products
+shopping-tech-products | Đồ công nghệ | Tech products
+shopping-home-products | Đồ gia dụng | Home products
+shopping-fashion-products | Thời trang mua sắm | Fashion shopping
+shopping-food-products | Thực phẩm đóng gói | Packaged food
+shopping-live-commerce | Bán hàng livestream | Live commerce
+
+24. Professional and industry topics
+------------------------------------
+industry-healthcare | Ngành y tế | Healthcare industry
+industry-education | Ngành giáo dục | Education industry
+industry-technology | Ngành công nghệ | Technology industry
+industry-finance | Ngành tài chính | Finance industry
+industry-retail | Ngành bán lẻ | Retail industry
+industry-hospitality | Ngành lưu trú và dịch vụ | Hospitality industry
+industry-construction | Xây dựng | Construction
+industry-manufacturing | Sản xuất | Manufacturing
+industry-energy | Năng lượng | Energy
+industry-transportation | Vận tải | Transportation
+industry-media | Truyền thông | Media industry
+industry-fashion | Ngành thời trang | Fashion industry
+
+25. Faith, values and personal growth
+-------------------------------------
+growth-personal-development | Phát triển bản thân | Personal development
+growth-mindfulness | Chánh niệm | Mindfulness
+growth-meditation | Thiền | Meditation
+growth-spirituality | Phát triển tinh thần | Spirituality
+values-ethics | Đạo đức và giá trị sống | Ethics and values
+faith-religion | Tôn giáo và đức tin | Faith and religion
+
+26. Mature and sensitive content
+-------------------------------
+mature-adult-relationships | Quan hệ người trưởng thành | Adult relationships
+mature-sex-education | Giáo dục giới tính | Sex education
+mature-consent | Đồng thuận và an toàn | Consent and safety
+mature-violence-awareness | Nhận thức về bạo lực | Violence awareness
+mature-recovery | Phục hồi sau nghiện hoặc bạo lực | Recovery
+
+Tags to avoid as primary topics
+--------------------------------
+These are too vague or too dependent on platform trends:
+
+viral, trending, fyp, for-you, follow-me, content-creator, influencer,
+entertainment, lifestyle, education, technology, news, video, shorts,
+beautiful, funny, interesting, random, motivation (unless the account is
+primarily motivation content), general, other.
+
+Use them as search keywords or automatic signals, not as the final controlled
+topic list. `entertainment`, `education`, and `technology` are big topics in
+this catalog, not small-topic tags.
+
+Non-topic account fields
+------------------------
+These fields should not consume one of the 3 topic slots:
+
+language: 1 or 2 content languages, for example `vi` or `vi,en`
+account_id: stable platform/account identifier
+account_name: current display name
+username: current handle, if available
+profile_url: canonical profile URL
+bio: current profile description
+status: candidate, active, watch, archived
+last_active_at: latest observed post date
+last_checked_at: latest successful check time
+follower_count: latest observed followers/subscribers
+note: operator note
+
+Suggested initial Big Topic list
+---------------------------------
+education, technology, business, finance, career, relationships, family,
+health, beauty-fashion, food, travel-culture, home-lifestyle, personal,
+automotive, science-knowledge, news-society, entertainment, gaming, sports,
+creative, pets-nature, hobbies, shopping, industries, growth-values,
+mature-sensitive
+
+Pool examples
+-------------
+relationship-love
+psychology-general
+education-english-learning
+technology-ai-tools
+food-local-cuisine
+finance-personal-finance
+
+Pool sizing rule
+----------------
+Target 30-50 active accounts per Small Topic pool. If a topic pool is below 30,
+discovery can search by a requested language and platform while adding approved
+accounts to the same topic pool. Do not create duplicate pools by language.
