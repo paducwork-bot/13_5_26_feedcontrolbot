@@ -52,7 +52,7 @@ Cloudflare Worker + D1
 
 - Structure: split application under `/app` plus Project OS under `/project-os`.
 - Root package manager: none currently defined.
-- Root CI: Unknown / Not currently defined.
+- Root CI: GitHub Actions workflow in `.github/workflows/ci.yml` (docs check, cloud typecheck/format/tests, runner compile/tests/shell syntax).
 
 ### `app/feedcontrol-cloud`
 

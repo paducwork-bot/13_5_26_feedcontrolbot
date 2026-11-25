@@ -18,7 +18,8 @@ from code. Keep this file at or below 80 lines.
   optional subtitle sidecars, and PID-tracked stale-lock recovery are
   implemented.
 - Local dashboard shows runs/delivery counts and controls the dedicated Chrome
-  profile. No separate frontend app exists.
+  profile (with loopback Host/Origin + CSRF token checks). No separate frontend
+  app exists.
 - launchd schedules 06:00 local Mac time (`~/Library/Application Support/FeedControlBot/`).
   Live scheduler health has not been rechecked in this audit.
 
@@ -56,8 +57,8 @@ from code. Keep this file at or below 80 lines.
 ## Validation evidence
 
 - 2026-11-25: `tools/check_docs.py`, `git diff --check`, cloud `typecheck`,
-  `format:check`, 12 cloud tests (`npm test`), 93 runner unit tests, and runner
-  `compileall` all pass.
+  `format:check`, 13 cloud tests (`npm test`), 95 runner unit tests, and runner
+  `compileall` all pass. GitHub Actions CI is defined in `.github/workflows/ci.yml`.
 - 2026-11-25 TikTok discovery pilot (`học tiếng Anh`): found 20 profiles,
   completed 19 assessments, sent 19 review cards (0 admitted pending human
   approval); 1 crawl failed outside the queue.
