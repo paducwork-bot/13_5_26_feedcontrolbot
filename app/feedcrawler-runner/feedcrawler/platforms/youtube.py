@@ -3,22 +3,30 @@
 import datetime
 import importlib.util
 import json
-import mimetypes
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 from feedcrawler.cdp import CDPClient
 from feedcrawler.chrome import (
     cleanup_runtime_profile as _cleanup_runtime_profile,
+)
+from feedcrawler.chrome import (
     copy_profile_to_temp as _copy_profile_to_temp,
+)
+from feedcrawler.chrome import (
     open_chrome as _open_chrome,
+)
+from feedcrawler.chrome import (
     terminate_browser_process as _terminate_browser_process,
 )
 from feedcrawler.config import (
@@ -28,19 +36,24 @@ from feedcrawler.config import (
 )
 from feedcrawler.ingestion import (
     extract_social_post_id as _extract_social_post_id,
+)
+from feedcrawler.ingestion import (
     filter_new_candidates as _filter_new_candidates,
+)
+from feedcrawler.ingestion import (
     history_ids_from_env as _history_ids_from_env,
+)
+from feedcrawler.ingestion import (
     normalize_candidate as _normalize_candidate,
+)
+from feedcrawler.ingestion import (
     print_ingestion_plan as _print_ingestion_plan,
 )
 from feedcrawler.paths import post_output_dir as _post_output_dir
-from feedcrawler.paths import sanitize_path_part
 from feedcrawler.paths import write_crawl_marker as _write_crawl_marker
-
 
 PROFILE_DIR = str(runner_chrome_profile_dir())
 CHANNEL_URL = "https://www.youtube.com/@HiHi_Review"
-YTDOWN_URL = "https://app.ytdown.to/en32/"
 DEBUG_PORT = 9226
 CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
@@ -66,9 +79,7 @@ class CommandError(RuntimeError):
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
-        super().__init__(f"Command failed with exit code {returncode}: {' '.join(command)}")
-
-
+        super().__init__(f"Downloader exited {returncode}: {redact_url(stderr)[-1200:]}")
 
 
 def copy_profile_to_temp():
@@ -180,17 +191,6 @@ def navigate_to_url(cdp, url):
     time.sleep(3)
 
 
-def set_download_behavior(cdp, output_dir):
-    os.makedirs(output_dir, exist_ok=True)
-    for method in ("Browser.setDownloadBehavior", "Page.setDownloadBehavior"):
-        try:
-            cdp.call(method, {"behavior": "allow", "downloadPath": output_dir})
-            return True
-        except RuntimeError:
-            continue
-    return False
-
-
 def _candidate_python_executables():
     candidates = [
         os.environ.get("YOUTUBE_YT_DLP_PYTHON", ""),
@@ -215,127 +215,6 @@ def _candidate_python_executables():
         yield resolved
 
 
-def _python_has_yt_dlp(python_executable):
-    process = subprocess.run(
-        [
-            python_executable,
-            "-c",
-            "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('yt_dlp') else 1)",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return process.returncode == 0
-
-
-def find_yt_dlp_command():
-    if importlib.util.find_spec("yt_dlp"):
-        return [sys.executable, "-m", "yt_dlp"]
-
-    executable = shutil.which("yt-dlp")
-    if executable:
-        return [executable]
-
-    for python_executable in _candidate_python_executables():
-        if _python_has_yt_dlp(python_executable):
-            return [python_executable, "-m", "yt_dlp"]
-
-    return []
-
-
-def run_command(command, capture=True):
-    if capture:
-        process = subprocess.run(
-            command,
-            cwd=SCRIPT_DIR,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-    else:
-        process = subprocess.run(command, cwd=SCRIPT_DIR)
-
-    if process.returncode != 0:
-        stdout = process.stdout if capture else ""
-        stderr = process.stderr if capture else ""
-        raise CommandError(command, process.returncode, stdout, stderr)
-
-    return process
-
-
-def normalize_channel_tab_url(channel_url, tab):
-    raw_url = channel_url.strip()
-    if not raw_url:
-        raise ValueError("Channel URL is empty")
-    if not raw_url.startswith(("http://", "https://")):
-        raw_url = "https://" + raw_url
-
-    parsed = urllib.parse.urlparse(raw_url)
-    path = parsed.path.rstrip("/")
-    parts = [part for part in path.split("/") if part]
-
-    if parts and parts[-1] in {"videos", "shorts", "streams"}:
-        parts[-1] = tab
-    else:
-        parts.append(tab)
-
-    new_path = "/" + "/".join(parts)
-    return urllib.parse.urlunparse(
-        (parsed.scheme or "https", parsed.netloc or "www.youtube.com", new_path, "", "", "")
-    )
-
-
-def parse_json_lines(output):
-    items = []
-    for line in output.splitlines():
-        line = line.strip()
-        if not line or not line.startswith("{"):
-            continue
-        try:
-            items.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return items
-
-
-def extract_video_id_from_url(url):
-    if not url:
-        return ""
-
-    parsed = urllib.parse.urlparse(url)
-    if parsed.path == "/watch":
-        query = urllib.parse.parse_qs(parsed.query)
-        values = query.get("v")
-        if values and values[0]:
-            return values[0]
-
-    match = re.search(r"/shorts/([^/?#]+)", parsed.path)
-    if match:
-        return match.group(1)
-
-    return ""
-
-
-def build_video_url(info):
-    candidates = [
-        info.get("webpage_url"),
-        info.get("original_url"),
-        info.get("url"),
-        info.get("id"),
-    ]
-    for candidate in candidates:
-        if not candidate:
-            continue
-        candidate = str(candidate)
-        if candidate.startswith(("http://", "https://")):
-            return candidate
-        if candidate.startswith("/"):
-            return urllib.parse.urljoin("https://www.youtube.com", candidate)
-        if re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate):
-            return f"https://www.youtube.com/watch?v={candidate}"
-    return ""
-
-
 def extract_first_video_with_chrome(cdp, include_debug=False):
     wait_for_dom(cdp)
 
@@ -352,8 +231,7 @@ async includeDebug => {
       isDuration(line) ||
       line === '•' ||
       /^\d+(?:\.\d+)?[kKmM]?\s+views?$/i.test(line) ||
-      /^\d+\s+(?:second|seconds|minute|minutes|hour|hours|day|days|week|weeks|month|months|year|years)\s+ago$/i.test(line) ||
-      /^streamed\s+\d+\s+(?:second|seconds|minute|minutes|hour|hours|day|days|week|weeks|month|months|year|years)\s+ago$/i.test(line)
+      /^(?:streamed\s+)?\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago$/i.test(line)
     );
   };
   const videoIdFromHref = href => {
@@ -377,7 +255,10 @@ async includeDebug => {
   };
   const getChannelName = () => {
     const selectorText = clean(
-      document.querySelector('yt-page-header-renderer h1, ytd-channel-name yt-formatted-string, #channel-name yt-formatted-string')?.innerText || ''
+      document.querySelector(
+        'yt-page-header-renderer h1, ytd-channel-name yt-formatted-string, ' +
+        '#channel-name yt-formatted-string'
+      )?.innerText || ''
     );
     if (selectorText && !selectorText.startsWith('@')) return selectorText;
 
@@ -418,9 +299,12 @@ async includeDebug => {
     if (!id) return null;
 
     const card = anchor.closest(
-      'ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, ytd-rich-grid-media, ytd-reel-item-renderer'
+      'ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, ' +
+      'ytd-rich-grid-media, ytd-reel-item-renderer'
     ) || anchor;
-    const titleNode = card.querySelector('#video-title, yt-formatted-string#video-title, a#video-title-link');
+    const titleNode = card.querySelector(
+      '#video-title, yt-formatted-string#video-title, a#video-title-link'
+    );
     const metadataLines = clean(card.innerText || '')
       .split('\n')
       .map(line => clean(line))
@@ -450,11 +334,15 @@ async includeDebug => {
       metadataLines: metadataLines.slice(0, 12),
       rect: rectInfo(card),
       anchorRect: rectInfo(anchor),
-      debugAnchorText: clean(anchor.innerText || anchor.getAttribute('aria-label') || '').slice(0, 500)
+      debugAnchorText: clean(
+        anchor.innerText || anchor.getAttribute('aria-label') || ''
+      ).slice(0, 500)
     };
   };
   const collectCandidates = () => {
-    const anchors = Array.from(document.querySelectorAll('a[href*="/watch?v="], a[href^="/shorts/"], a[href*="youtube.com/shorts/"]'))
+    const anchors = Array.from(document.querySelectorAll(
+      'a[href*="/watch?v="], a[href^="/shorts/"], a[href*="youtube.com/shorts/"]'
+    ))
       .filter(anchor => isVisible(anchor))
       .map(getCandidate)
       .filter(Boolean);
@@ -492,7 +380,8 @@ async includeDebug => {
     candidates: candidates.slice(0, 20),
     pageUrl: location.href,
     pageTitle: document.title,
-    debugText: includeDebug ? (document.body?.innerText || '').split('\n').slice(0, 320).join('\n') : '',
+    debugText: includeDebug
+      ? (document.body?.innerText || '').split('\n').slice(0, 320).join('\n') : '',
     debugHtml: includeDebug ? (document.documentElement?.outerHTML || '').slice(0, 2000000) : ''
   };
 }
@@ -520,7 +409,7 @@ def write_json(path, payload):
 
 def write_text(path, text):
     with open(path, "w", encoding="utf-8") as file:
-        file.write(text.rstrip() + "\n")
+        file.write((text or "").rstrip() + "\n")
 
 
 def write_content_file(output_dir, description):
@@ -528,6 +417,13 @@ def write_content_file(output_dir, description):
     content_path = os.path.join(output_dir, "content.txt")
     write_text(content_path, text)
     return content_path
+
+
+def redact_url(value, url=""):
+    text = str(value or "")
+    if url:
+        text = text.replace(url, "<youtube-url>")
+    return re.sub(r"https?://[^\s\"']+", "<redacted-url>", text)
 
 
 def write_metadata_file(output_dir, metadata):
@@ -539,34 +435,25 @@ def write_metadata_file(output_dir, metadata):
         f"Channel: {metadata.get('channel', '')}",
         f"Channel URL: {metadata.get('channel_url', '')}",
         f"Channel tab URL: {metadata.get('channel_tab_url', '')}",
-        f"Downloader URL: {metadata.get('downloader_url', '')}",
-        f"Downloader input found: {metadata.get('downloader_input_found', '')}",
-        f"Downloader submit clicked: {metadata.get('downloader_submit_clicked', '')}",
-        f"Downloader download clicked: {metadata.get('downloader_download_clicked', '')}",
-        f"Downloader selected media: {metadata.get('downloader_selected_media', '')}",
+        f"Download backend: {metadata.get('download_backend', '')}",
+        f"Subtitle backend: {metadata.get('subtitle_backend', '')}",
+        f"Subtitle status: {metadata.get('subtitle_status', '')}",
         f"Created at: {metadata.get('created_at', '')}",
     ]
-
-    lines.extend(["", "Download candidates:"])
-    candidates = metadata.get("download_candidates", [])
-    if candidates:
-        for candidate in candidates:
-            label = str(candidate.get("label", "")).replace("\n", " ")
-            href = candidate.get("href", "")
-            lines.append(f"- {label} {href}".strip())
-    else:
-        lines.append("- (chua thay link/nut download ro rang)")
-
-    lines.extend([
-        "",
-        "Files:",
-    ])
+    lines.extend(["", "Files:"])
     files = metadata.get("files", [])
-    if files:
+    (
         lines.extend(f"- {path}" for path in files)
-    else:
-        lines.append("- (chua thay file download trong output folder)")
-
+        if files
+        else lines.append("- (chua thay file download trong output folder)")
+    )
+    lines.extend(["", "Subtitle files:"])
+    subtitle_files = metadata.get("subtitle_files", [])
+    (
+        lines.extend(f"- {path}" for path in subtitle_files)
+        if subtitle_files
+        else lines.append("- (khong co subtitle sidecar)")
+    )
     metadata_path = os.path.join(output_dir, "metadata.txt")
     write_text(metadata_path, "\n".join(lines))
     return metadata_path
@@ -608,598 +495,362 @@ def list_output_files(output_dir):
     return result
 
 
-def remove_file(path):
-    if not path:
-        return
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
-
-
-def cleanup_partial_downloads(output_dir):
-    try:
-        names = os.listdir(output_dir)
-    except FileNotFoundError:
-        return
-
-    for name in names:
-        lower_name = name.lower()
-        suffix = ""
-        if lower_name.endswith(".crdownload"):
-            suffix = ".crdownload"
-        elif lower_name.endswith(".part"):
-            suffix = ".part"
-        if not suffix:
-            continue
-
-        completed_name = name[: -len(suffix)]
-        if completed_name and os.path.exists(os.path.join(output_dir, completed_name)):
-            remove_file(os.path.join(output_dir, name))
-
-
-def run_ytdown_flow(
-    cdp,
-    downloader_url,
-    video_url,
-    click_download=True,
-    wait_seconds=35,
-    include_debug=False,
-):
-    navigate_to_url(cdp, downloader_url)
-    submit_script = f"""
-async () => {{
-  const videoUrl = {json.dumps(video_url)};
-  const includeDebug = {json.dumps(bool(include_debug))};
-  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-  const clean = value => (value || '').replace(/\\u00a0/g, ' ').replace(/[ \\t]+\\n/g, '\\n').trim();
-  const visible = element => {{
-    const rect = element.getBoundingClientRect();
-    const style = window.getComputedStyle(element);
-    return (
-      rect.width > 20 &&
-      rect.height > 15 &&
-      rect.bottom > 0 &&
-      rect.right > 0 &&
-      rect.top < window.innerHeight * 2 &&
-      rect.left < window.innerWidth &&
-      style.display !== 'none' &&
-      style.visibility !== 'hidden' &&
-      Number(style.opacity || 1) > 0
-    );
-  }};
-  const labelOf = element => clean([
-    element.innerText,
-    element.value,
-    element.getAttribute('aria-label'),
-    element.getAttribute('placeholder'),
-    element.getAttribute('title'),
-    element.getAttribute('name'),
-    element.id,
-    element.className
-  ].filter(Boolean).join(' '));
-  const waitForInput = async () => {{
-    for (let pass = 0; pass < 24; pass++) {{
-      const inputs = Array.from(document.querySelectorAll('input, textarea, [contenteditable="true"]'))
-        .filter(visible);
-      if (inputs.length) return inputs;
-      await delay(500);
-    }}
-    return [];
-  }};
-  const inputScore = element => {{
-    const label = labelOf(element).toLowerCase();
-    let score = visible(element) ? 10 : -100;
-    if (['url', 'search', 'text'].includes((element.getAttribute('type') || '').toLowerCase())) score += 10;
-    if (/url|link|youtube|video|paste|download|search|nhap|nhập/.test(label)) score += 24;
-    if ((element.id || '').toLowerCase().includes('url')) score += 15;
-    if (element.tagName === 'TEXTAREA') score += 4;
-    const rect = element.getBoundingClientRect();
-    score += Math.min(10, Math.round(rect.width / 80));
-    return score;
-  }};
-  const inputs = (await waitForInput()).sort((left, right) => inputScore(right) - inputScore(left));
-  const input = inputs[0] || null;
-  let inputFound = false;
-  if (input) {{
-    inputFound = true;
-    input.scrollIntoView?.({{block: 'center', inline: 'center'}});
-    input.focus?.();
-    if (input.isContentEditable) {{
-      input.textContent = videoUrl;
-    }} else {{
-      const prototype = Object.getPrototypeOf(input);
-      const descriptor = Object.getOwnPropertyDescriptor(prototype, 'value');
-      if (descriptor && descriptor.set) descriptor.set.call(input, videoUrl);
-      else input.value = videoUrl;
-    }}
-    for (const eventType of ['input', 'change', 'keyup']) {{
-      input.dispatchEvent(new Event(eventType, {{bubbles: true, cancelable: true}}));
-    }}
-    await delay(500);
-  }}
-
-  const actionKeywords = [
-    'download', 'convert', 'start', 'get link', 'get video', 'submit',
-    'search', 'go', 'paste', 'save', 'tai', 'tai xuong', 'tải', 'tải xuống'
-  ];
-  const actionElements = Array.from(document.querySelectorAll('button, input[type="submit"], input[type="button"], a, [role="button"]'))
-    .filter(visible)
-    .map((element, index) => ({{element, index, label: labelOf(element)}}))
-    .filter(item => actionKeywords.some(keyword => item.label.toLowerCase().includes(keyword)))
-    .sort((left, right) => {{
-      const leftRect = left.element.getBoundingClientRect();
-      const rightRect = right.element.getBoundingClientRect();
-      return leftRect.top - rightRect.top || leftRect.left - rightRect.left;
-    }});
-
-  let clickedSubmit = false;
-  let submitLabel = '';
-  if (inputFound && actionElements.length) {{
-    const submit = actionElements[0];
-    submit.element.scrollIntoView?.({{block: 'center', inline: 'center'}});
-    await delay(300);
-    submit.element.click();
-    clickedSubmit = true;
-    submitLabel = submit.label;
-  }}
-
-  return {{
-    downloaderUrl: location.href,
-    title: document.title,
-    inputFound,
-    inputLabel: input ? labelOf(input) : '',
-    clickedSubmit,
-    submitLabel,
-    clickedDownload: false,
-    downloadLabel: '',
-    downloadCandidates: [],
-    mediaOptions: [],
-    capturedDownloads: [],
-    debugText: includeDebug ? (document.body?.innerText || '').split('\\n').slice(0, 420).join('\\n') : '',
-    debugHtml: includeDebug ? (document.documentElement?.outerHTML || '').slice(0, 2000000) : ''
-  }};
-}}
-"""
-    result = evaluate(cdp, f"({submit_script})()", await_promise=True, timeout=45)
-    if not isinstance(result, dict):
-        result = {}
-
-    time.sleep(max(3, int(wait_seconds or 0)))
-    try:
-        wait_for_dom(cdp)
-    except Exception as error:
-        if not isinstance(error, TimeoutError) and not is_transient_context_error(error):
-            raise
-
-    collect_script = f"""
-async () => {{
-  const clickDownload = {json.dumps(bool(click_download))};
-  const includeDebug = {json.dumps(bool(include_debug))};
-  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-  const clean = value => (value || '').replace(/\\u00a0/g, ' ').replace(/[ \\t]+\\n/g, '\\n').trim();
-  const absoluteUrl = href => {{
-    if (!href) return '';
-    try {{ return new URL(href, location.href).href; }} catch (_) {{ return ''; }}
-  }};
-  const visible = element => {{
-    const rect = element.getBoundingClientRect();
-    const style = window.getComputedStyle(element);
-    return (
-      rect.width > 20 &&
-      rect.height > 15 &&
-      rect.bottom > 0 &&
-      rect.right > 0 &&
-      rect.top < window.innerHeight * 2 &&
-      rect.left < window.innerWidth &&
-      style.display !== 'none' &&
-      style.visibility !== 'hidden' &&
-      Number(style.opacity || 1) > 0
-    );
-  }};
-  const rectInfo = element => {{
-    const rect = element.getBoundingClientRect();
-    return {{
-      x: Math.round(rect.x),
-      y: Math.round(rect.y),
-      width: Math.round(rect.width),
-      height: Math.round(rect.height)
-    }};
-  }};
-  const labelOf = element => clean([
-    element.innerText,
-    element.value,
-    element.getAttribute('aria-label'),
-    element.getAttribute('placeholder'),
-    element.getAttribute('title'),
-    element.getAttribute('name'),
-    element.id,
-    element.className
-  ].filter(Boolean).join(' '));
-  const actionKeywords = [
-    'download', 'convert', 'start', 'get link', 'get video', 'submit',
-    'search', 'go', 'paste', 'save', 'tai', 'tai xuong', 'tải', 'tải xuống'
-  ];
-  const downloadKeywords = [
-    'download', 'mp4', 'video', 'hd', 'quality', '720', '1080',
-    'save', 'tải xuống', 'tai xuong'
-  ];
-  const elements = Array.from(document.querySelectorAll('a[href], button, [role="button"]')).filter(visible);
-  const hrefCandidates = elements
-    .map((element, index) => {{
-      const href = absoluteUrl(element.href || element.getAttribute('href') || '');
-      const label = labelOf(element);
-      const parentText = clean(element.closest('.def-btn-box, .result-box, .info-box, .link-box, tr, li, div')?.innerText || '').slice(0, 500);
-      return {{
-        index,
-        buttonIndex: index,
-        tag: element.tagName,
-        label: clean(`${{parentText}} ${{label}}`),
-        href,
-        rect: rectInfo(element)
-      }};
-    }})
-    .filter(item => {{
-      const haystack = `${{item.label}} ${{item.href}}`.toLowerCase();
-      if (item.href.includes('#collapse')) return false;
-      return /^https?:\\/\\//i.test(item.href) && downloadKeywords.some(keyword => haystack.includes(keyword));
-    }});
-  const buttonCandidates = elements
-    .map((element, index) => ({{
-      index,
-      buttonIndex: index,
-      tag: element.tagName,
-      label: labelOf(element),
-      href: '',
-      kind: 'result-button',
-      rect: rectInfo(element)
-    }}))
-    .filter(item => {{
-      const haystack = item.label.toLowerCase();
-      return item.tag === 'BUTTON' && actionKeywords.some(keyword => haystack.includes(keyword));
-    }});
-  const candidateScore = item => {{
-    const value = `${{item.label}} ${{item.href}} ${{item.kind || ''}}`.toLowerCase();
-    let score = 0;
-    if (item.kind === 'captured-download') score += 350;
-    if (item.kind === 'result-button') score += 80;
-    if (value.includes('mp4')) score += 90;
-    if (value.includes('1080')) score += 80;
-    else if (value.includes('720')) score += 65;
-    else if (value.includes('480')) score += 45;
-    else if (value.includes('360')) score += 25;
-    if (value.includes('download')) score += 35;
-    if (value.includes('video')) score += 25;
-    if (value.includes('audio') || value.includes('mp3') || value.includes('m4a')) score -= 100;
-    if (value.includes('image') || value.includes('jpg') || value.includes('webp')) score -= 120;
-    if (item.href && item.href.startsWith(location.origin) && !value.includes('download')) score -= 100;
-    return score;
-  }};
-  const downloadCandidates = [...hrefCandidates, ...buttonCandidates]
-    .sort((left, right) => candidateScore(right) - candidateScore(left))
-    .slice(0, 40);
-  const mediaOptions = [
-    ...downloadCandidates,
-    ...Array.from(document.querySelectorAll('video source[src], video[src], audio source[src], audio[src]'))
-      .map((element, index) => ({{
-        index,
-        tag: element.tagName,
-        label: 'media source',
-        href: absoluteUrl(element.src || element.getAttribute('src') || ''),
-        rect: {{x: 0, y: 0, width: 0, height: 0}}
-      }}))
-      .filter(item => /^https?:\\/\\//i.test(item.href))
-  ].slice(0, 40);
-
-  const capturedDownloads = [];
-  const recordDownload = (type, href, extra = {{}}) => {{
-    const absolute = absoluteUrl(href || '');
-    if (!absolute) return;
-    capturedDownloads.push({{type, href: absolute, ...extra}});
-  }};
-  const originalOpen = window.open;
-  window.open = function(url, ...args) {{
-    recordDownload('window.open', url);
-    return originalOpen.apply(this, [url, ...args]);
-  }};
-  const originalAnchorClick = HTMLAnchorElement.prototype.click;
-  HTMLAnchorElement.prototype.click = function(...args) {{
-    recordDownload('anchor.click', this.href || this.getAttribute('href') || '', {{
-      download: this.download || ''
-    }});
-    return originalAnchorClick.apply(this, args);
-  }};
-
-  let clickedDownload = false;
-  let downloadLabel = '';
-  if (clickDownload && downloadCandidates.length) {{
-    const item = downloadCandidates[0];
-    const target = elements[item.buttonIndex ?? item.index];
-    if (target && !item.href) {{
-      target.scrollIntoView?.({{block: 'center', inline: 'center'}});
-      await delay(500);
-      target.click();
-      clickedDownload = true;
-      downloadLabel = item.label;
-      await delay(3000);
-    }}
-  }}
-
-  return {{
-    downloaderUrl: location.href,
-    title: document.title,
-    clickedDownload,
-    downloadLabel,
-    downloadCandidates,
-    mediaOptions,
-    capturedDownloads,
-    debugText: includeDebug ? (document.body?.innerText || '').split('\\n').slice(0, 420).join('\\n') : '',
-    debugHtml: includeDebug ? (document.documentElement?.outerHTML || '').slice(0, 2000000) : ''
-  }};
-}}
-"""
-    try:
-        collected = evaluate(cdp, f"({collect_script})()", await_promise=True, timeout=45)
-        if isinstance(collected, dict):
-            result.update(collected)
-    except Exception as error:
-        result["collectError"] = str(error)
-
+def list_subtitle_files(output_dir):
+    result = []
+    allowed_extensions = {".ass", ".smi", ".srt", ".ttml", ".vtt"}
+    for name in sorted(os.listdir(output_dir)):
+        path = os.path.join(output_dir, name)
+        if (
+            os.path.isfile(path)
+            and os.path.splitext(name)[1].lower() in allowed_extensions
+            and os.path.getsize(path) > 0
+        ):
+            result.append(path)
     return result
 
 
-def choose_downloader_media_option(options):
-    usable = [
-        option
-        for option in options
-        if str(option.get("href") or "").startswith(("http://", "https://"))
-        or option.get("buttonIndex") is not None
-    ]
-    if not usable:
-        return {}
-
-    def score(option):
-        label = (option.get("label") or "").lower()
-        href = (option.get("href") or "").lower()
-        value = label + " " + href
-        result = 0
-        if option.get("kind") == "captured-download":
-            result += 350
-        if option.get("kind") == "result-button" or option.get("buttonIndex") is not None:
-            result += 80
-        if "mp4" in value or "video" in value:
-            result += 90
-        if "1080" in value:
-            result += 80
-        elif "720" in value:
-            result += 65
-        elif "480" in value:
-            result += 45
-        elif "360" in value:
-            result += 25
-        if "download" in value:
-            result += 35
-        if href.endswith((".mp4", ".mov", ".webm")):
-            result += 75
-        if "googlevideo.com" in href or "videoplayback" in href:
-            result += 60
-        if "/api/" in href or "download" in href:
-            result += 15
-        if any(word in value for word in ("audio", "mp3", "m4a")):
-            result -= 120
-        if any(word in value for word in ("image", "jpg", "jpeg", "webp", "thumbnail")):
-            result -= 120
-        if any(word in value for word in ("facebook", "twitter", "x.com", "terms", "privacy")):
-            result -= 140
-        if "#collapse" in href:
-            result -= 400
-        if "ytdown.to" in href and not any(word in href for word in ("download", "api", "video", "file")):
-            result -= 200
-        if href.rstrip("/").endswith("ytdown.to") and option.get("buttonIndex") is None:
-            result -= 140
-        return result
-
-    best = sorted(usable, key=score, reverse=True)[0]
-    return best if score(best) > -50 else {}
-
-
-def captured_download_options(downloader_result):
-    options = []
-    for item in downloader_result.get("capturedDownloads", []) or []:
-        href = str(item.get("href") or "")
-        if not href.startswith(("http://", "https://")):
-            continue
-        label = str(item.get("download") or item.get("type") or "captured download")
-        options.append(
-            {
-                "href": href,
-                "label": label,
-                "kind": "captured-download",
-            }
+def is_valid_media_file(path, expected_duration=None):
+    if not path or not os.path.isfile(path) or os.path.getsize(path) <= 0:
+        return False
+    if not shutil.which("ffprobe") or not shutil.which("ffmpeg"):
+        raise RuntimeError("YouTube downloads require ffmpeg and ffprobe")
+    try:
+        probe = run_command(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type:format=duration",
+                "-of",
+                "json",
+                str(path),
+            ],
+            timeout=20,
         )
-    return options
+        info = json.loads(probe.stdout)
+        kinds = {stream.get("codec_type") for stream in info.get("streams", [])}
+        duration = float(info.get("format", {}).get("duration", 0))
+        if not {"video", "audio"}.issubset(kinds) or not duration > 0:
+            return False
+        if expected_duration and abs(duration - float(expected_duration)) > max(
+            2, float(expected_duration) * 0.02
+        ):
+            return False
+        run_command(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-xerror",
+                "-i",
+                str(path),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0",
+                "-f",
+                "null",
+                "-",
+            ],
+            timeout=90,
+        )
+        return True
+    except (CommandError, TimeoutError, ValueError, TypeError):
+        return False
 
 
-def extension_from_response(url, content_type, fallback=".mp4"):
-    if content_type:
-        mime_type = content_type.split(";", 1)[0].strip()
-        extension = mimetypes.guess_extension(mime_type)
-        if extension:
-            return extension
-    path_extension = os.path.splitext(urllib.parse.urlparse(url).path)[1]
-    if path_extension:
-        return path_extension
-    return fallback
+def find_yt_dlp_command():
+    if importlib.util.find_spec("yt_dlp"):
+        return [sys.executable, "-m", "yt_dlp"]
+    executable = shutil.which("yt-dlp")
+    if executable:
+        return [executable]
+    for python_executable in _candidate_python_executables():
+        if _python_has_module(python_executable, "yt_dlp"):
+            return [python_executable, "-m", "yt_dlp"]
+    return []
 
 
-def filename_from_content_disposition(value):
-    if not value:
-        return ""
-    match = re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)\"?", value, flags=re.I)
-    if not match:
-        return ""
-    filename = urllib.parse.unquote(match.group(1)).strip()
-    return re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", filename).strip("._")
+def _python_has_module(python_executable, module_name):
+    process = subprocess.run(
+        [
+            python_executable,
+            "-c",
+            "import importlib.util, sys; "
+            f"sys.exit(0 if importlib.util.find_spec({module_name!r}) else 1)",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return process.returncode == 0
 
 
-def _extract_url_from_json(payload):
-    candidates = []
-
-    def walk(value, depth=0):
-        if depth > 8 or len(candidates) > 80:
-            return
-        if isinstance(value, str):
-            if value.startswith(("http://", "https://")):
-                candidates.append(value)
-            return
-        if isinstance(value, list):
-            for item in value[:100]:
-                walk(item, depth + 1)
-            return
-        if isinstance(value, dict):
-            for key in (
-                "downloadUrl",
-                "download_url",
-                "fileUrl",
-                "file_url",
-                "videoUrl",
-                "video_url",
-                "url",
-                "src",
-                "href",
-            ):
-                if isinstance(value.get(key), str):
-                    walk(value[key], depth + 1)
-            for child in value.values():
-                if isinstance(child, (dict, list)):
-                    walk(child, depth + 1)
-
-    walk(payload)
-
-    def score(url):
-        lower = url.lower()
-        result = 0
-        if ".mp4" in lower or "video" in lower or "videoplayback" in lower:
-            result += 80
-        if "download" in lower:
-            result += 25
-        if any(word in lower for word in ("audio", "mp3", "m4a", "jpg", "webp")):
-            result -= 100
-        return result
-
-    scored = [url for url in candidates if score(url) > 0]
-    return sorted(scored, key=score, reverse=True)[0] if scored else ""
+def find_youtube_dl_command():
+    if importlib.util.find_spec("youtube_dl"):
+        return [sys.executable, "-m", "youtube_dl"]
+    executable = shutil.which("youtube-dl")
+    if executable:
+        return [executable]
+    for python_executable in _candidate_python_executables():
+        if _python_has_module(python_executable, "youtube_dl"):
+            return [python_executable, "-m", "youtube_dl"]
+    return []
 
 
-def _extract_url_from_html(html):
-    urls = re.findall(r"https?://[^\"' <>)]+", html or "")
-    urls = [url.replace("\\/", "/").replace("&amp;", "&") for url in urls]
-    scored = []
-    for url in urls:
-        lower = url.lower()
-        score_value = 0
-        if ".mp4" in lower or "video" in lower or "videoplayback" in lower:
-            score_value += 80
-        if "download" in lower:
-            score_value += 25
-        if any(word in lower for word in ("audio", "mp3", "m4a", "jpg", "webp")):
-            score_value -= 100
-        if any(word in lower for word in ("facebook", "twitter", "privacy", "terms")):
-            score_value -= 120
-        scored.append((score_value, url))
-    scored = [item for item in scored if item[0] > 0]
-    return sorted(scored, reverse=True)[0][1] if scored else ""
+def find_youtube_downloaders():
+    result = []
+    yt_dlp = find_yt_dlp_command()
+    youtube_dl = find_youtube_dl_command()
+    if yt_dlp:
+        result.append(("yt-dlp", yt_dlp))
+    if youtube_dl:
+        result.append(("youtube-dl", youtube_dl))
+    return result
 
 
-def download_downloader_media(option, output_dir, title, video_id, referer, debug_events=None):
-    url = option.get("href", "")
+def run_command(command, capture=True, timeout=60):
+    # Kill the entire group on timeout so downloader-spawned ffmpeg cannot linger.
+    with subprocess.Popen(
+        command,
+        cwd=SCRIPT_DIR,
+        text=True,
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException as error:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+            if isinstance(error, subprocess.TimeoutExpired):
+                raise TimeoutError(f"Downloader exceeded {timeout} seconds") from None
+            raise
+        if process.returncode:
+            raise CommandError(command, process.returncode, stdout, stderr)
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def normalize_channel_tab_url(channel_url, tab):
+    raw_url = channel_url.strip()
+    if not raw_url:
+        raise ValueError("Channel URL is empty")
+    if not raw_url.startswith(("http://", "https://")):
+        raw_url = "https://" + raw_url
+    parsed = urllib.parse.urlparse(raw_url)
+    path = parsed.path.rstrip("/")
+    parts = [part for part in path.split("/") if part]
+    if parts and parts[-1] in {"videos", "shorts", "streams"}:
+        parts[-1] = tab
+    else:
+        parts.append(tab)
+    return urllib.parse.urlunparse(
+        (
+            parsed.scheme or "https",
+            parsed.netloc or "www.youtube.com",
+            "/" + "/".join(parts),
+            "",
+            "",
+            "",
+        )
+    )
+
+
+def parse_json_lines(output):
+    items = []
+    for line in output.splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            items.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return items
+
+
+def extract_video_id_from_url(url):
     if not url:
         return ""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.path == "/watch":
+        values = urllib.parse.parse_qs(parsed.query).get("v")
+        return values[0] if values else ""
+    match = re.search(r"/shorts/([^/?#]+)", parsed.path)
+    return match.group(1) if match else ""
 
-    def build_request(target_url, request_referer):
-        media_host = (urllib.parse.urlparse(target_url).hostname or "").lower()
-        youtube_media_domains = ("googlevideo.com", "youtube.com", "ytimg.com")
-        referer_header = (
-            "https://www.youtube.com/"
-            if any(media_host == domain or media_host.endswith("." + domain) for domain in youtube_media_domains)
-            else request_referer
-        )
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/125.0.0.0 Safari/537.36"
-            ),
-            "Accept": "*/*",
-            "Accept-Language": "en-US,en;q=0.9",
-        }
-        if referer_header:
-            headers["Referer"] = referer_header
-        return urllib.request.Request(target_url, headers=headers)
 
-    request = build_request(url, referer)
-    with urllib.request.urlopen(request, timeout=300) as response:
-        final_url = response.geturl()
-        content_type = response.headers.get("content-type", "")
-        content_disposition = response.headers.get("content-disposition", "")
-        lower_content_type = content_type.lower()
+def build_video_url(info):
+    for candidate in (
+        info.get("webpage_url"),
+        info.get("original_url"),
+        info.get("url"),
+        info.get("id"),
+    ):
+        if not candidate:
+            continue
+        candidate = str(candidate)
+        if candidate.startswith(("http://", "https://")):
+            return candidate
+        if candidate.startswith("/"):
+            return urllib.parse.urljoin("https://www.youtube.com", candidate)
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate):
+            return f"https://www.youtube.com/watch?v={candidate}"
+    return ""
 
-        if "json" in lower_content_type:
-            payload = json.loads(response.read().decode("utf-8"))
-            if debug_events is not None:
-                debug_events.append({"url": url, "payload": payload})
-            candidate_url = _extract_url_from_json(payload)
-            if not candidate_url:
-                raise RuntimeError("YouTube downloader tra ve JSON nhung khong co media URL hop le.")
-            next_option = {"href": candidate_url, "label": option.get("label", "")}
-            return download_downloader_media(
-                next_option,
-                output_dir,
-                title,
-                video_id,
-                final_url,
-                debug_events=debug_events,
-            )
 
-        if "text/html" in lower_content_type:
-            preview = response.read(200000).decode("utf-8", errors="replace")
-            if debug_events is not None:
-                debug_events.append(
-                    {
-                        "url": url,
-                        "contentType": content_type,
-                        "htmlPreview": preview[:12000],
-                    }
-                )
-            candidate_url = _extract_url_from_html(preview)
-            if not candidate_url:
-                raise RuntimeError("YouTube downloader URL tra ve HTML, chua phai file video.")
-            next_option = {"href": candidate_url, "label": option.get("label", "")}
-            return download_downloader_media(
-                next_option,
-                output_dir,
-                title,
-                video_id,
-                final_url,
-                debug_events=debug_events,
-            )
-
-        filename = filename_from_content_disposition(content_disposition)
-        if filename:
-            output_path = os.path.join(output_dir, filename)
+def _downloader_args(
+    backend,
+    command,
+    video_url,
+    output_dir,
+    stem,
+    subtitles=False,
+    subtitle_languages="en,vi",
+):
+    args = [
+        *command,
+        "--ignore-config",
+        "--no-playlist",
+        "--no-warnings",
+        "--no-cache-dir",
+        "--socket-timeout",
+        "15",
+        "--retries",
+        "1",
+        "--fragment-retries",
+        "1",
+        "--output",
+        os.path.join(output_dir, f"{stem}.%(ext)s"),
+    ]
+    if backend == "yt-dlp" and shutil.which("node"):
+        args.extend(["--js-runtimes", "node"])
+    if subtitles:
+        args.remove("--no-warnings")
+        args.extend(["--skip-download", "--sub-format", "vtt/srt"])
+        if backend == "yt-dlp":
+            args.extend(["--write-subs", "--write-auto-subs", "--sub-langs", subtitle_languages])
         else:
-            extension = extension_from_response(final_url, content_type, ".mp4")
-            label = sanitize_path_part(option.get("label", ""), "").replace(" ", "_")
-            stem = sanitize_path_part(f"{title} [{video_id}]", "youtube_video")
-            if label and label != "youtube_video":
-                stem = f"{stem}_{label}"
-            output_path = os.path.join(output_dir, stem + extension)
+            args.extend(["--write-sub", "--write-auto-sub", "--sub-lang", subtitle_languages])
+    else:
+        # Portrait Shorts use their width as the 1080p quality axis.
+        axis = "width" if "/shorts/" in video_url else "height"
+        quality = f"[{axis}<=1080]"
+        formats = (
+            f"bestvideo{quality}[vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
+            f"best{quality}[vcodec^=avc1][acodec^=mp4a]"
+        )
+        args.extend(["--format", formats, "--merge-output-format", "mp4"])
+    args.extend(["--", video_url])
+    return args
 
-        if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-            return output_path
-        with open(output_path, "wb") as file:
-            shutil.copyfileobj(response, file)
-    return output_path
+
+def _run_backend_download(backend, command, video_url, output_dir, stem, expected_duration=None):
+    run_command(_downloader_args(backend, command, video_url, output_dir, stem), timeout=120)
+    path = os.path.join(output_dir, stem + ".mp4")
+    if not is_valid_media_file(path, expected_duration):
+        raise RuntimeError(f"{backend} completed without a valid audio/video MP4")
+    return path
+
+
+def _run_subtitle_download(backend, command, video_url, output_dir, stem, languages):
+    error = ""
+    try:
+        process = run_command(
+            _downloader_args(
+                backend,
+                command,
+                video_url,
+                output_dir,
+                stem,
+                subtitles=True,
+                subtitle_languages=languages,
+            ),
+            timeout=30,
+        )
+        # youtube-dl may report caption HTTP errors as warnings with exit code 0.
+        warnings = [
+            line
+            for line in process.stderr.splitlines()
+            if "HTTP Error" in line or "Unable to download" in line
+        ]
+        error = redact_url("\n".join(warnings), video_url)[-1200:]
+    except Exception as exc:
+        error = redact_url(exc, video_url)
+    # A later language may fail after an earlier track was saved successfully.
+    files = []
+    for path in list_subtitle_files(output_dir):
+        if os.path.getsize(path) > 2 * 1024 * 1024:
+            continue
+        content = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+        if re.search(r"\d{2}:\d{2}[^\n]* --> \d{2}:\d{2}", content):
+            files.append(path)
+    return files, error
+
+
+def download_youtube_media(video_url, output_dir, title, video_id, video_info=None):
+    os.makedirs(output_dir, exist_ok=True)
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        raise RuntimeError("YouTube downloads require ffmpeg and ffprobe")
+    stem = "video"
+    video_info = video_info or {}
+    languages = ["en", "vi"]
+    original = str(video_info.get("language") or "")
+    if re.fullmatch(r"[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]+)*", original) and original not in languages:
+        languages.insert(0, original)
+    errors = []
+    downloaders = find_youtube_downloaders()
+    for backend, command in downloaders:
+        # Each backend gets a clean staging directory; failed streams cannot leak
+        # into the next attempt or be discovered by Telegram delivery.
+        with tempfile.TemporaryDirectory(prefix=".youtube-", dir=output_dir) as staging:
+            try:
+                media = _run_backend_download(
+                    backend,
+                    command,
+                    video_url,
+                    staging,
+                    stem,
+                    video_info.get("duration"),
+                )
+            except Exception as error:
+                errors.append(f"{backend}: {redact_url(error, video_url)}")
+                continue
+            destination = os.path.join(output_dir, "video.mp4")
+            os.replace(media, destination)
+            subtitle_files = []
+            subtitle_error = ""
+            try:
+                sidecars, subtitle_error = _run_subtitle_download(
+                    backend, command, video_url, staging, stem, ",".join(languages)
+                )
+                for sidecar in sidecars:
+                    dest = os.path.join(output_dir, os.path.basename(sidecar))
+                    os.replace(sidecar, dest)
+                    subtitle_files.append(dest)
+            except Exception as error:
+                subtitle_error = redact_url(error, video_url)
+            return {
+                "backend": backend,
+                "files": [destination],
+                "subtitle_files": subtitle_files,
+                "subtitle_backend": backend,
+                "subtitle_status": (
+                    "partial"
+                    if subtitle_files and subtitle_error
+                    else ("ok" if subtitle_files else "failed" if subtitle_error else "none")
+                ),
+                "subtitle_error": subtitle_error,
+                "errors": errors,
+            }
+    if not downloaders:
+        errors.append("Khong tim thay yt-dlp hoac youtube-dl trong moi truong runner.")
+    raise RuntimeError("; ".join(errors))
 
 
 def build_metadata(channel_url, channel_tab_url, video_info, video_url):
@@ -1213,14 +864,12 @@ def build_metadata(channel_url, channel_tab_url, video_info, video_url):
         "upload_date": video_info.get("upload_date", ""),
         "duration": video_info.get("duration", ""),
         "description": video_info.get("description", ""),
-        "downloader_url": "",
-        "downloader_input_found": False,
-        "downloader_submit_clicked": False,
-        "downloader_download_clicked": False,
-        "downloader_selected_media": "",
-        "download_candidates": [],
+        "download_backend": "",
+        "subtitle_backend": "",
+        "subtitle_status": "not_started",
         "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "files": [],
+        "subtitle_files": [],
     }
 
 
@@ -1249,47 +898,72 @@ def _candidate_from_video_info(info, fallback_url="", kind=""):
     )
 
 
-def fetch_yt_metadata(channel_url=None, limit=5, tab="videos", debug=False, debug_port=None, profile_dir=""):
+def _metadata_command(backend, command, url, limit=None):
+    args = [
+        *command,
+        "--ignore-config",
+        "--no-warnings",
+        "--dump-json",
+        "--socket-timeout",
+        "15",
+        "--retries",
+        "1",
+        "--no-cache-dir",
+    ]
+    if backend == "yt-dlp" and shutil.which("node"):
+        args.extend(["--js-runtimes", "node"])
+    if limit is not None:
+        args.extend(["--flat-playlist", "--playlist-end", str(int(limit))])
+    else:
+        args.append("--no-playlist")
+    args.extend(["--", url])
+    return args
+
+
+def fetch_yt_metadata(
+    channel_url=None,
+    limit=5,
+    tab="videos",
+    debug=False,
+    debug_port=None,
+    profile_dir="",
+):
     channel_url = channel_url or CHANNEL_URL
     if _is_youtube_video_url(channel_url):
         kind = "short" if "/shorts/" in channel_url else "video"
-        return [_candidate_from_video_info({"webpage_url": channel_url}, fallback_url=channel_url, kind=kind)]
-
+        return [
+            _candidate_from_video_info(
+                {"webpage_url": channel_url}, fallback_url=channel_url, kind=kind
+            )
+        ]
     if profile_dir:
         global PROFILE_DIR
         PROFILE_DIR = profile_dir
-    debug_port = int(debug_port or DEBUG_PORT)
     channel_tab_url = normalize_channel_tab_url(channel_url, tab)
-    yt_dlp = find_yt_dlp_command()
-    if yt_dlp:
-        command = [
-            *yt_dlp,
-            "--ignore-config",
-            "--flat-playlist",
-            "--playlist-end",
-            str(int(limit)),
-            "--dump-json",
-            "--no-warnings",
-            channel_tab_url,
-        ]
+    errors = []
+    for backend, command in find_youtube_downloaders():
         try:
-            process = run_command(command, capture=True)
+            process = run_command(
+                _metadata_command(backend, command, channel_tab_url, limit=limit),
+                capture=True,
+            )
             items = parse_json_lines(process.stdout)
             item_kind = "short" if tab == "shorts" else ""
-            return [
+            candidates = [
                 _candidate_from_video_info(item, kind=item_kind)
                 for item in items[:limit]
                 if isinstance(item, dict)
             ]
+            if candidates:
+                return candidates
         except Exception as error:
-            print(f"yt-dlp khong quet duoc danh sach YouTube, fallback Chrome: {error}")
-
-    runtime_profile = None
-    browser_process = None
-    cdp = None
+            errors.append(f"{backend}: {redact_url(error, channel_tab_url)}")
+    runtime_profile = browser_process = cdp = None
     try:
-        runtime_profile, browser_process = open_chrome(channel_tab_url, debug_port)
-        websocket_url = wait_for_youtube_tab(channel_tab_url, debug_port)
+        runtime_profile, browser_process = open_chrome(
+            channel_tab_url, int(debug_port or DEBUG_PORT)
+        )
+        websocket_url = wait_for_youtube_tab(channel_tab_url, int(debug_port or DEBUG_PORT))
         cdp = CDPClient(websocket_url)
         info = extract_first_video_with_chrome(cdp, include_debug=debug)
         return [_candidate_from_video_info(info)] if info else []
@@ -1300,36 +974,18 @@ def fetch_yt_metadata(channel_url=None, limit=5, tab="videos", debug=False, debu
         cleanup_runtime_profile(runtime_profile)
 
 
-def open_youtube_session(start_url, debug_port):
-    runtime_profile = None
-    browser_process = None
-    cdp = None
-    try:
-        runtime_profile, browser_process = open_chrome(start_url, int(debug_port or DEBUG_PORT))
-        websocket_url = wait_for_youtube_tab(start_url, int(debug_port or DEBUG_PORT))
-        cdp = CDPClient(websocket_url)
-        wait_for_dom(cdp)
-        return runtime_profile, browser_process, cdp
-    except Exception:
-        if cdp is not None:
-            cdp.close()
-        terminate_browser_process(browser_process)
-        cleanup_runtime_profile(runtime_profile)
-        raise
-
-
-def close_youtube_session(runtime_profile, browser_process, cdp):
-    if cdp is not None:
-        cdp.close()
-    terminate_browser_process(browser_process)
-    cleanup_runtime_profile(runtime_profile)
-
-
-def _youtube_output_dir(output_base, profile_url, post_id):
-    output_dir = _post_output_dir(output_base, "youtube", profile_url, post_id)
-    status = "skipped_history" if history_has_post("youtube", post_id) else "crawled"
-    _write_crawl_marker(output_dir, "youtube", profile_url, post_id, status=status)
-    return str(output_dir)
+def _write_youtube_status(output_dir, profile_url, post_id, status, result=None):
+    marker = _write_crawl_marker(output_dir, "youtube", profile_url, post_id, status=status)
+    payload = json.loads(marker.read_text())
+    result = result or {}
+    payload.update(
+        provider="youtube_direct",
+        backend=result.get("backend", ""),
+        media_files=[os.path.basename(path) for path in result.get("files", [])],
+        subtitle_files=[os.path.basename(path) for path in result.get("subtitle_files", [])],
+        subtitle_status=result.get("subtitle_status", "not_started"),
+    )
+    write_json(marker, payload)
 
 
 def history_has_post(platform, post_id):
@@ -1340,162 +996,123 @@ def history_has_post(platform, post_id):
 
 
 def _load_video_info(video_url, candidate):
-    yt_dlp = find_yt_dlp_command()
-    if not yt_dlp:
-        return dict(candidate.get("metadata") or {})
-    command = [*yt_dlp, "--ignore-config", "--dump-single-json", "--no-warnings", "--no-playlist", video_url]
-    try:
-        process = run_command(command, capture=True)
-        payload = json.loads(process.stdout or "{}")
-        if isinstance(payload, dict):
-            return payload
-    except Exception as error:
-        print(f"Khong lay duoc metadata chi tiet YouTube bang yt-dlp: {error}")
+    for backend, command in find_youtube_downloaders():
+        try:
+            process = run_command(_metadata_command(backend, command, video_url), capture=True)
+            payload = json.loads(process.stdout or "{}")
+            if isinstance(payload, dict):
+                return payload
+        except Exception as error:
+            print(f"Khong lay duoc metadata YouTube bang {backend}: {redact_url(error, video_url)}")
     return dict(candidate.get("metadata") or {})
 
 
-def _crawl_yt_video_in_session(cdp, profile_url, candidate, output_base, args=None, skip_history=True):
+def _crawl_yt_video_in_session(
+    cdp, profile_url, candidate, output_base, args=None, skip_history=True
+):
     candidate = _normalize_candidate("youtube", candidate)
     video_url = candidate["url"]
     post_id = candidate["post_id"]
     already_seen = skip_history and history_has_post("youtube", post_id)
-    output_path = _youtube_output_dir(output_base, profile_url, post_id)
+    output_path = str(_post_output_dir(output_base, "youtube", profile_url, post_id))
+    _write_youtube_status(
+        output_path,
+        profile_url,
+        post_id,
+        "skipped_history" if already_seen else "downloading",
+    )
+    print("\n===== OUTPUT FOLDER =====\n")
+    print(output_path)
     if already_seen:
-        print("\n===== OUTPUT FOLDER =====\n")
-        print(output_path)
-        print("\n===== SKIP HISTORY =====\n")
-        print(f"youtube:{post_id} da co trong Sent_History/Crawled_Links; bo qua crawl chi tiet.")
-        return {"candidate": candidate, "output_dir": output_path, "exit_code": 0, "skipped": True}
-
+        return {
+            "candidate": candidate,
+            "output_dir": output_path,
+            "exit_code": 0,
+            "skipped": True,
+        }
     video_info = _load_video_info(video_url, candidate)
-    if not video_info.get("id"):
-        video_info["id"] = post_id
-    if not video_info.get("webpage_url"):
-        video_info["webpage_url"] = video_url
+    video_info.setdefault("id", post_id)
+    video_info.setdefault("webpage_url", video_url)
     metadata = build_metadata(profile_url, profile_url, video_info, video_url)
-    metadata["content_type"] = candidate.get("kind") or ("short" if "/shorts/" in video_url else "video")
-    metadata["files"] = list_output_files(output_path)
-    content_path = write_content_file(output_path, metadata.get("description", ""))
-    metadata_path = write_metadata_file(output_path, metadata)
-
+    metadata["content_type"] = candidate.get("kind") or (
+        "short" if "/shorts/" in video_url else "video"
+    )
+    write_content_file(output_path, metadata.get("description", ""))
+    write_metadata_file(output_path, metadata)
     print("\n===== YOUTUBE TARGET =====\n")
     print(metadata.get("title") or "(khong co title)")
     print(video_url)
-    print("\n===== OUTPUT FOLDER =====\n")
-    print(output_path)
-
     if _arg(args, "dry_run", False):
-        print("\nDry-run: da luu content/metadata, chua mo YouTube downloader.")
-        print(content_path)
-        print(metadata_path)
+        _write_youtube_status(output_path, profile_url, post_id, "dry_run")
         return {"candidate": candidate, "output_dir": output_path, "exit_code": 0}
-
-    if metadata["files"]:
-        print("\n===== FILES DA CO SAN, BO QUA TAI LAI =====\n")
-        for path in metadata["files"]:
-            print(path)
-        return {"candidate": candidate, "output_dir": output_path, "exit_code": 0}
-
-    set_download_behavior(cdp, output_path)
-    downloader_url = _arg(args, "youtube_downloader_url", os.environ.get("YOUTUBE_DOWNLOADER_URL", YTDOWN_URL)) or YTDOWN_URL
-    wait_downloader = int(
-        _arg(args, "wait_youtube_downloader", os.environ.get("YOUTUBE_WAIT_DOWNLOADER", 35)) or 35
-    )
-    downloader_result = run_ytdown_flow(
-        cdp,
-        downloader_url,
-        video_url,
-        click_download=True,
-        wait_seconds=wait_downloader,
-        include_debug=bool(_arg(args, "debug", False)),
-    )
-    cleanup_partial_downloads(output_path)
-    metadata["files"] = list_output_files(output_path)
-    selected_media = {}
-    errors = []
-    events = []
-
-    if not metadata["files"]:
-        selected_media = choose_downloader_media_option(
-            captured_download_options(downloader_result)
-            + (downloader_result.get("mediaOptions", []) or [])
-        )
-        if selected_media and selected_media.get("href"):
-            for attempt in range(2):
-                try:
-                    download_downloader_media(
-                        selected_media,
-                        output_path,
-                        metadata.get("title", "") or "youtube_video",
-                        post_id,
-                        downloader_result.get("downloaderUrl") or downloader_url,
-                        debug_events=events,
-                    )
-                    errors = []
-                    break
-                except Exception as error:
-                    errors = [f"attempt {attempt + 1}: {error}"]
-                    if attempt == 0:
-                        time.sleep(3)
-        else:
-            errors.append("Khong tim thay media option do YouTube downloader tao ra.")
-
-    cleanup_partial_downloads(output_path)
-    metadata["downloader_url"] = downloader_result.get("downloaderUrl", "")
-    metadata["downloader_input_found"] = bool(downloader_result.get("inputFound"))
-    metadata["downloader_submit_clicked"] = bool(downloader_result.get("clickedSubmit"))
-    metadata["downloader_download_clicked"] = bool(downloader_result.get("clickedDownload"))
-    metadata["downloader_selected_media"] = selected_media.get("label", "") if selected_media else downloader_result.get("downloadLabel", "")
-    metadata["download_candidates"] = downloader_result.get("downloadCandidates", [])
-    metadata["files"] = list_output_files(output_path)
-    write_content_file(output_path, metadata.get("description", ""))
-    write_metadata_file(output_path, metadata)
-    if errors or _arg(args, "debug", False) or not metadata["files"]:
-        debug_path = write_debug_file(
+    try:
+        result = download_youtube_media(
+            video_url,
             output_path,
-            "youtube_downloader_download_issue" if errors or not metadata["files"] else "youtube_downloader_debug_requested",
+            metadata.get("title", "youtube_video"),
+            post_id,
+            video_info=video_info,
+        )
+        metadata.update(
             {
-                "videoUrl": video_url,
-                "candidate": candidate,
-                "downloaderResult": downloader_result,
-                "selectedMedia": selected_media,
-                "downloaderMediaResponses": events,
-                "errors": errors,
+                "download_backend": result["backend"],
+                "subtitle_backend": result["subtitle_backend"],
+                "subtitle_status": result["subtitle_status"],
+                "files": result["files"],
+                "subtitle_files": result["subtitle_files"],
+            }
+        )
+        write_metadata_file(output_path, metadata)
+        _write_youtube_status(output_path, profile_url, post_id, "crawled", result)
+        write_json(
+            os.path.join(output_path, "subtitles.json"),
+            {
+                "status": result["subtitle_status"],
+                "backend": result["subtitle_backend"],
+                "files": [os.path.basename(path) for path in result["subtitle_files"]],
+                "error": result["subtitle_error"],
             },
         )
-        if errors or not metadata["files"]:
-            print("Debug da luu:", debug_path)
-
-    print("\n===== FILES DA LUU =====\n")
-    if metadata["files"]:
-        for path in metadata["files"]:
-            print(path)
-    else:
-        print("(chua thay file download trong output folder)")
-    return {"candidate": candidate, "output_dir": output_path, "exit_code": 0 if metadata["files"] or not errors else 1}
+        if result["errors"] or _arg(args, "debug", False):
+            write_debug_file(
+                output_path,
+                "youtube_debug_requested",
+                {
+                    "backend": result["backend"],
+                    "errors": result["errors"],
+                    "subtitleStatus": result["subtitle_status"],
+                },
+            )
+        return {"candidate": candidate, "output_dir": output_path, "exit_code": 0}
+    except Exception as error:
+        message = redact_url(f"{type(error).__name__}: {error}", video_url)
+        _write_youtube_status(output_path, profile_url, post_id, "failed_download")
+        metadata["files"] = []
+        metadata["subtitle_status"] = "media_failed"
+        write_metadata_file(output_path, metadata)
+        debug_path = write_debug_file(
+            output_path,
+            "youtube_download_failed",
+            {
+                "error": message,
+                "videoId": post_id,
+                "backendOrder": [name for name, _ in find_youtube_downloaders()],
+            },
+        )
+        print("Debug da luu:", debug_path)
+        return {
+            "candidate": candidate,
+            "output_dir": output_path,
+            "exit_code": 1,
+            "error": message,
+        }
 
 
 def crawl_yt_video_url(profile_url, candidate, output_dir=None, args=None):
     output_base = str(runner_data_dir(output_dir or _arg(args, "output_dir", DATA_DIR) or DATA_DIR))
-    candidate = _normalize_candidate("youtube", candidate)
-    runtime_profile = None
-    browser_process = None
-    cdp = None
-    try:
-        runtime_profile, browser_process, cdp = open_youtube_session(
-            candidate["url"],
-            int(_arg(args, "debug_port", DEBUG_PORT) or DEBUG_PORT),
-        )
-        return _crawl_yt_video_in_session(
-            cdp,
-            profile_url,
-            candidate,
-            output_base,
-            args=args,
-            skip_history=True,
-        )
-    finally:
-        close_youtube_session(runtime_profile, browser_process, cdp)
+    return _crawl_yt_video_in_session(
+        None, profile_url, candidate, output_base, args=args, skip_history=True
+    )
 
 
 def crawl_yt_targets(channel_url=None, history_ids=None, limit=5, args=None, no_telegram=True):
@@ -1511,34 +1128,10 @@ def crawl_yt_targets(channel_url=None, history_ids=None, limit=5, args=None, no_
     )
     fresh, skipped = _filter_new_candidates("youtube", candidates, history_ids, limit=limit)
     _print_ingestion_plan("youtube", candidates, fresh, skipped)
-    results = []
-    if not fresh:
-        return results
-
     output_base = str(runner_data_dir(_arg(args, "output_dir", DATA_DIR) or DATA_DIR))
-    runtime_profile = None
-    browser_process = None
-    cdp = None
-    try:
-        runtime_profile, browser_process, cdp = open_youtube_session(
-            fresh[0]["url"],
-            int(_arg(args, "debug_port", DEBUG_PORT) or DEBUG_PORT),
+    return [
+        _crawl_yt_video_in_session(
+            None, channel_url, candidate, output_base, args=args, skip_history=False
         )
-        for candidate in fresh:
-            try:
-                results.append(
-                    _crawl_yt_video_in_session(
-                        cdp,
-                        channel_url,
-                        candidate,
-                        output_base,
-                        args=args,
-                        skip_history=False,
-                    )
-                )
-            except Exception as error:
-                print(f"Khong crawl duoc YouTube target {candidate.get('url')}: {error}")
-                results.append({"candidate": candidate, "output_dir": "", "exit_code": 1})
-        return results
-    finally:
-        close_youtube_session(runtime_profile, browser_process, cdp)
+        for candidate in fresh
+    ]

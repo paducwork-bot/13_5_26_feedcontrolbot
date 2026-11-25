@@ -1320,7 +1320,7 @@ def run_facebook_crawler(no_telegram=False):
             else:
                 print("\nKhong phat hien anh/video can luu trong bai post Facebook.")
 
-        print("Crawler chi luu du lieu vao DATA_DIR; Prefect flow phu trach gui Telegram.")
+        print("Crawler chi luu du lieu vao DATA_DIR; daily runner phu trach gui Telegram.")
         return 0
     finally:
         if cdp is not None:
@@ -1440,7 +1440,7 @@ def run_facebook_story_crawler(profile_url, story_url, no_telegram=False, includ
                 print(path)
         else:
             print("\nKhong phat hien anh/video can luu trong Facebook Story.")
-        print("Crawler chi luu du lieu vao DATA_DIR; Prefect flow phu trach gui Telegram.")
+        print("Crawler chi luu du lieu vao DATA_DIR; daily runner phu trach gui Telegram.")
         return 0
     finally:
         if cdp is not None:

@@ -1,6 +1,15 @@
-prefect>=3.0
 opencv-python-headless>=4.9,<5.0
 Pyrogram>=2.0,<3.0
 python-telegram-bot>=21.0
 TgCrypto>=1.2.5
-yt-dlp>=2025.10.14
+yt-dlp[default]>=2026.10.26
+# Pin the tested upstream revision; the old PyPI release is not the tested fallback.
+youtube-dl @ git+https://github.com/ytdl-org/youtube-dl.git@bc069d2bb40bcbc5bdfdf352ca15bf586c7792cb
+# Pinned upstream core uses these locally; no upstream API service is required.
+pydantic>=2.14,<3
+structlog>=24.4,<27
+wreq>=0.13,<0.14
+httpx>=0.28,<0.29
+
+# Written-language evidence for conservative account classification.
+langdetect==1.0.9
