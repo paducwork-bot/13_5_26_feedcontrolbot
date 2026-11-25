@@ -1,70 +1,73 @@
 # Current State
 
-## Current Phase
+Updated: 2026-11-25. Scope: local source tree; deployment state is not inferred
+from code. Keep this file at or below 80 lines.
 
-AI-first Project OS consolidation is complete for the current repository structure.
+## Current runtime
 
-## Current Focus
+- Worker + D1 manage Telegram topics, monitored links, sent history, delivery
+  status, and account-pool reviews. Internal APIs: targets, history, sync, and
+  `/api/catalog/*`. Webhook checks `X-Telegram-Bot-Api-Secret-Token` when
+  `WEBHOOK_SECRET` is configured.
+- Active local source allowlist: TikTok, YouTube, Douyin and Bilibili. Facebook,
+  Instagram and Threads remain inactive.
+- Runner: sync targets/history, plan, crawl, upload directly to Telegram, copy
+  sent media to a checksum-verified local archive, sync results, then clean up
+  delivered staging media. Failed media is retained.
+- Shared runner config, Chrome/CDP helpers, per-video timeout, validated media,
+  optional subtitle sidecars, and PID-tracked stale-lock recovery are
+  implemented.
+- Local dashboard shows runs/delivery counts and controls the dedicated Chrome
+  profile. No separate frontend app exists.
+- launchd schedules 06:00 local Mac time (`~/Library/Application Support/FeedControlBot/`).
+  Live scheduler health has not been rechecked in this audit.
 
-- Keep cloud as the control plane for Telegram admin commands, D1 routing data, sent history, and runner delivery status.
-- Keep runner responsible for crawling, local file output, direct Telegram upload, and sent/failed delivery sync.
-- Keep Project OS compact and canonical for coding agents.
+## Product direction and current task
 
-## Completed
+- Target: monitor accounts, collect/evaluate videos, and maintain a catalog with
+  traceable metadata and retained media on this server and Telegram.
+- Current task: account-pool pilot hardening and routing cleanup. Catalog,
+  review queue, discovery intake and lifecycle checks are implemented in source;
+  warehouse details remain design-only in [content-warehouse-v1](specs/active/content-warehouse-v1.md).
+- Account-pool rules: controlled taxonomy, bounded classifier, human review
+  callbacks, one-pool-per-Small-Topic projection (cap 50, replenish <30), and
+  consecutive-`not_found` lifecycle checks. Content quality stays
+  `manual_review_required`.
+- Development routing reset (2026-11-24): Telegram has 26 Big Topics (thread IDs
+  711-736); 5 legacy topics, Facebook/Instagram links, and 5 confirmed
+  `not_found` TikTok links were removed from development D1 (evidence retained).
+  Current D1 set: 22 TikTok accounts, 1 YouTube channel; Douyin/Bilibili have no
+  D1 links yet. Read-only review: `experiments/account-pools/data/20261124-routing-review/`.
 
-- Repository was reorganized into `app/` and `project-os/`.
-- `app/feedcontrol-cloud` and `app/feedcrawler-runner` were preserved under `app/`.
-- Cloud `/api/sync` accepts sent and failed delivery records.
-- Cloud has `Delivery_Status` migration for runner delivery metadata.
-- Runner sends media directly to Telegram and syncs delivery status back to cloud.
-- Runner batch crawl can be debugged with `CRAWLER_MAX_PARALLEL` and writes per-run crawl reports under `DATA_DIR/_crawl_reports/`.
-- Runner batch flow now writes stage manifests under `DATA_DIR/_runs/<run_id>/`:
-  `cloud_sync.json`, `crawl_plan.json`, `crawl_results.json`, and `delivery_results.json`.
-- Runner pipeline stages are split into `feedcrawler/sync_cloud.py`,
-  `feedcrawler/manage_crawl.py`, and `feedcrawler/delivery.py`.
-- `feedcrawler/delivery.py` owns Telegram upload, delivery manifests, cloud delivery sync,
-  and delivered-media cleanup.
-- Delivery cleanup deletes media paths from successfully sent items only; failed item media
-  remains local for retry/debug.
-- `crawl_target.py` is the single target crawl/debug CLI.
-- TikTok crawling reuses one Chrome session per profile, scans the first five profile-grid posts, filters against history, and downloads fresh posts through Savetik into `DATA_DIR`.
-- YouTube crawling scans the first five channel items, filters history, reuses one Chrome session for fresh items, and downloads media through `https://app.ytdown.to/en32/` into `DATA_DIR`.
-- YouTube runner cleanup removed the legacy `yt-dlp` media-download path; `yt-dlp` remains only for channel scan and metadata lookup.
-- Runner media/output defaults are centralized through `feedcrawler.config.runner_data_dir()` and point to `app/feedcrawler-runner/data`.
-- Runner Chrome profile defaults are centralized through `feedcrawler.config.runner_chrome_profile_dir()` and point to repo-local `.chrome-profile-run`; crawler launchers auto-create the profile directory before opening Chrome, and `CHROME_PROFILE_MODE=original` persists login/session state by default.
-- Runner CDP websocket handling is centralized in `feedcrawler/cdp.py` and shared by platform crawlers plus the Chrome debug tool.
-- Shared Chrome process/profile helpers live in `feedcrawler/chrome.py`; Facebook, YouTube, TikTok, and Threads platform wrappers now delegate to it while keeping their existing entrypoint function names.
-- Cloud admin link validation now covers the same six platforms as the runner: Facebook, YouTube, TikTok, Instagram, Threads, and Douyin.
-- Runner layout/data contract and remaining cleanup are tracked in `project-os/specs/backlog/runner-cleanup.md`.
-- Runner pipeline replan spec is completed under
-  `project-os/specs/done/feedcrawler-pipeline-replan.md`.
-- Removed app-local runner docs in favor of Project OS as the canonical knowledge location.
-- Previous multi-file Project OS sections were consolidated into AI-first canonical files.
-- Root `AGENTS.md` was added as the agent entry point.
+## Important gaps
 
-## In Progress
+- Local archive is checksum-verified, but no restore drill or remote
+  reconciliation has been run yet. Telegram references alone do not prove
+  byte-identical backups.
+- Migration `0004_account_pool_reviews.sql` is applied to development and Worker
+  is deployed at `https://feedcontrolbot.paduc210.workers.dev`; local P0 fixes
+  (webhook secret check, consecutive `not_found` check) still need redeploy and
+  `WEBHOOK_SECRET` setup.
+- Historical labels remain provisional and require fresh stable account IDs.
+- Account-pool launchd plist exists but has not been installed or verified.
+- Douyin sessions can expire; profile refusal is a failure, not zero new posts.
+  Positive live Douyin subtitle access remains unverified.
 
-Unknown / Not currently defined.
+## Validation evidence
+
+- 2026-11-25: `tools/check_docs.py`, `git diff --check`, cloud `typecheck`,
+  `format:check`, 12 cloud tests (`npm test`), 93 runner unit tests, and runner
+  `compileall` all pass.
+- 2026-11-25 TikTok discovery pilot (`học tiếng Anh`): found 20 profiles,
+  completed 19 assessments, sent 19 review cards (0 admitted pending human
+  approval); 1 crawl failed outside the queue.
+- Prior run details: [historical state snapshot](../referral/history/current-state-before-20261124-audit.md).
 
 ## Next
 
-- Apply D1 migration `app/feedcontrol-cloud/migrations/0003_delivery_status.sql` in local and development-server databases when running cloud.
-- Keep active implementation specs in `project-os/specs/active` when work requires multi-step changes.
-- Update `current-state.md` after major behavior, architecture, or setup changes.
-
-## Known Issues
-
-- Full runner execution requires development credentials, a configured Chrome profile, Telegram access, Worker API access, and network access to external social platforms.
-- Direct platform module entrypoints are legacy/debug paths; prefer `crawl_target.py` or
-  `prefect_flow.py` so shared runner config is applied consistently.
-- YouTube scan/metadata uses `yt-dlp`; media download uses the browser downloader flow and may break if YTDown changes its page structure.
-- TikTok and Douyin flows depend on external downloader/browser behavior that can change.
-- The default system `python3` may lack runner dependencies; use the configured development environment or install `app/feedcrawler-runner/requirements.txt` before live Telegram runs.
-
-## Blockers
-
-Unknown / Not currently defined.
-
-## Last Updated
-
-2026-07-21
+1. Set `WEBHOOK_SECRET` (Wrangler + Telegram `setWebhook`) and deploy updated
+   Worker to development when ready.
+2. Review pending accounts in Telegram before pool admission; import fresh
+   stable-ID assessments as `pending_review`.
+3. Install and verify the account-pool launchd job, then run a read-only archive
+   restore drill.

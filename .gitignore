@@ -2,6 +2,7 @@
 .DS_Store
 .idea/
 .vscode/
+/reports/
 
 # Local secrets
 .env
@@ -33,6 +34,7 @@ htmlcov/
 
 # Feedcrawler local runtime artifacts
 .chrome-profile-run/
+app/feedcrawler-runner/.chrome-feedcontrol-profile/
 app/feedcrawler-runner/data/
 app/feedcrawler-runner/logs/
 app/feedcrawler-runner/.pyrogram/

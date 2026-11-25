@@ -1,6 +1,15 @@
-# Project Repository
+# FeedControl
 
 This repository is organized for AI-agent-friendly development with application source under `app/` and canonical project context under `project-os/`.
+
+Product goal: monitor accounts, collect/evaluate videos, and retain a reusable
+catalog with media on this server and Telegram. The current runtime delivers
+posts and then cleans up sent media; durable warehouse storage is design-only.
+
+Active sources are TikTok, YouTube, Douyin and Bilibili, using runner-local
+direct download paths. Facebook, Instagram and Threads remain inactive. The
+runner requires Python 3.12+, Chrome and ffprobe; media never passes through
+the Worker.
 
 ## Structure
 
@@ -9,9 +18,12 @@ root
 ├── README.md
 ├── AGENTS.md
 ├── project-os
+│   ├── README.md              # reading map and source-of-truth rules
 │   ├── current-state.md
 │   ├── context.md
+│   ├── domain-model.md        # account/video/evidence vocabulary
 │   ├── architecture.md
+│   ├── operations.md          # collection, review, delivery, retention
 │   ├── engineering.md
 │   ├── setup.md
 │   ├── safety.md
@@ -39,7 +51,7 @@ Cloudflare Worker control plane:
 ```bash
 cd app/feedcontrol-cloud
 npm install
-cp .dev.vars.example .dev.vars
+test -f .dev.vars || cp .dev.vars.example .dev.vars
 npm run typecheck
 npm run dev
 ```
@@ -48,16 +60,29 @@ Local Python runner:
 
 ```bash
 cd app/feedcrawler-runner
-python3 -m pip install -r requirements.txt
-cp .env.example .env
-python3 -m unittest discover -s tests
-python3 prefect_flow.py
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+test -f .env || cp .env.example .env
+.venv/bin/python -m unittest discover -s tests
 ```
 
 The `.dev.vars` and `.env` files must contain development-only values. Do not commit secret values.
+For live runs and their send/cleanup effects, follow the
+[operating guide](project-os/operations.md).
 
 ## How To Use Project OS
 
-Future AI agents should start with `AGENTS.md`, then read `project-os/current-state.md` and any relevant canonical Project OS files.
+Start with [AGENTS.md](AGENTS.md), [current state](project-os/current-state.md)
+and the [document map](project-os/README.md); load only the relevant task route.
+
+- [Cloud quick start](app/feedcontrol-cloud/README.md)
+- [Runner quick start](app/feedcrawler-runner/README.md)
+- [Specs and status](project-os/specs/README.md)
+- [Warehouse design](project-os/specs/active/content-warehouse-v1.md)
+- [Account-pool experiment](experiments/account-pools/README.md)
+- [Historical research](referral/README.md)
+
+Documentation checks: `python3 tools/check_docs.py` and `git diff --check`.
+Local audit reports go under ignored reports/, outside Project OS.
 
 Project OS documents current product context, architecture, engineering rules, setup, safety constraints, decisions, and specs. It should be updated whenever behavior, dependencies, paths, or operational assumptions change.

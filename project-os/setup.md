@@ -7,7 +7,7 @@
 ```bash
 cd app/feedcontrol-cloud
 npm install
-cp .dev.vars.example .dev.vars
+test -f .dev.vars || cp .dev.vars.example .dev.vars
 npm run typecheck
 ```
 
@@ -15,19 +15,29 @@ Fill `.dev.vars` with development-only values.
 
 ### Local Runner
 
+Requires Python 3.12+, Chrome and `ffprobe` from FFmpeg. `ffmpeg` is also used for
+optional subtitle-to-SRT conversion and by the explicit live smoke-test tool.
+Missing ffmpeg fails only the optional subtitle phase after media succeeds.
+The direct TikTok/Douyin provider adds
+`pydantic`, `structlog`, `wreq` and `httpx`; install requirements into the runner
+venv. Its vendored components were tested on local Python 3.14.4; the upstream
+full application is not deployed and has its own Python-version constraints.
+
 ```bash
 cd app/feedcrawler-runner
-python3 -m pip install -r requirements.txt
-cp .env.example .env
-python3 -m unittest discover -s tests
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+test -f .env || cp .env.example .env
+.venv/bin/python -m unittest discover -s tests
 ```
 
 Fill `.env` with development-only values for the Worker URL, internal API secret, Telegram credentials, and Chrome profile paths.
-The default runner Chrome profile is the repo-local `.chrome-profile-run` directory. The
+The default runner Chrome profile is the runner-local `.chrome-feedcontrol-profile`
+directory. The
 runner creates it automatically and launches Chrome from platform crawlers when browser/CDP
 access is needed. `CHROME_PROFILE_MODE=original` is the default and persists cookies/login
-sessions in `.chrome-profile-run`. `CHROME_PROFILE_MODE=copy` launches from a temporary copied
-profile and does not write new session changes back to the repo profile.
+sessions in `.chrome-feedcontrol-profile`. `CHROME_PROFILE_MODE=copy` launches from a
+temporary copied profile and does not write new session changes back to the runner profile.
 
 ## Development Environment
 
@@ -42,23 +52,89 @@ Run a runner batch once:
 
 ```bash
 cd app/feedcrawler-runner
-python3 prefect_flow.py
+.venv/bin/python run_daily.py
 ```
 
 Run one URL without Telegram sending from the crawler entry point:
 
 ```bash
 cd app/feedcrawler-runner
-python3 crawl_target.py --url <profile_or_channel_link> --no-telegram
+.venv/bin/python crawl_target.py --url 'https://www.tiktok.com/@example' --no-telegram
 ```
 
-Existing runner documentation mentions this Prefect schedule:
+Run the local dashboard:
+
+```bash
+cd app/feedcrawler-runner
+.venv/bin/python tools/dashboard_server.py
+```
+
+The dashboard serves local-only project status, Telegram delivery counts from runner
+manifests, cloud target/history counts when credentials are available, and buttons to open or
+close the FeedControl Chrome profile.
+
+Runner daily schedule:
 
 ```txt
-cron="0 6 * * *", timezone="Asia/Ho_Chi_Minh", worker pool="mac-m4-pool"
+06:00 local Mac time
 ```
 
-Development scheduler setup details are otherwise Unknown / Not currently defined.
+The current local scheduler uses macOS `launchd`.
+
+LaunchAgent source file:
+
+```bash
+app/feedcrawler-runner/launchd/com.feedcontrolbot.runner.plist
+```
+
+Installed user LaunchAgent path:
+
+```bash
+~/Library/LaunchAgents/com.feedcontrolbot.runner.plist
+```
+
+The repository plist schedules 06:00 local Mac time and calls the installed
+wrapper through /bin/zsh. These paths describe the source configuration;
+verify the installed job separately:
+
+```bash
+~/Library/Application Support/FeedControlBot/run_daily_launchd.sh
+```
+
+The source wrapper is app/feedcrawler-runner/bin/run_daily_launchd.sh. It uses
+~/Library/Application Support/FeedControlBot/logs/feedcrawler-runner.lock (with
+a `pid` file for stale-lock recovery shared with `run_account_pools.py`), then
+runs the runner-local .venv/bin/python. The repository wrapper and plist
+contain host-specific absolute paths; review them before installing on another
+host. Direct manual execution of `run_daily.py` does not acquire this wrapper
+lock.
+
+Check scheduler status:
+
+```bash
+launchctl print gui/$(id -u)/com.feedcontrolbot.runner
+```
+
+Start an installed idle job manually (sends media and performs normal cleanup).
+Avoid -k: it terminates an existing run and can interrupt delivery.
+
+```bash
+launchctl kickstart gui/$(id -u)/com.feedcontrolbot.runner
+```
+
+Disable the schedule:
+
+```bash
+launchctl bootout gui/$(id -u)/com.feedcontrolbot.runner
+```
+
+Logs:
+
+```bash
+~/Library/Application Support/FeedControlBot/logs/feedcrawler-launchd.log
+~/Library/Application Support/FeedControlBot/logs/feedcrawler-launchd.stdout.log
+~/Library/Application Support/FeedControlBot/logs/feedcrawler-launchd.stderr.log
+```
 
 ## Database Setup
 
@@ -97,7 +173,9 @@ No email setup is currently defined.
 ## Storage Setup
 
 - Cloud: D1 stores control data and delivery metadata only.
-- Runner: local filesystem storage under `DATA_DIR` stores crawl output, media, metadata, and debug artifacts.
+- Runner: DATA_DIR holds staging output, metadata, sidecars, debug artifacts, and
+  the checksum-verified local archive (`MEDIA_ARCHIVE_DIR` or `DATA_DIR/_archive`).
+  Sent staging media is copied to the local archive before cloud sync and staging cleanup.
 - Do not store runner media in Cloudflare D1.
 - Do not route runner media through the Worker.
 
@@ -115,7 +193,7 @@ npm run deploy
 
 The exact development server domain, webhook URL, and secret setup process are Unknown / Not currently defined in Project OS.
 
-The runner is expected to run on a local Mac/Prefect worker according to existing docs. Detailed development deployment steps for Prefect are Unknown / Not currently defined.
+The runner is expected to run on a local Mac/Python runner according to existing docs. Detailed development deployment steps for are Unknown / Not currently defined.
 
 Production deployment is intentionally not documented here.
 
@@ -129,6 +207,7 @@ Use development-only values. Do not include secret values in this repository.
 - `ADMIN_USER_ID`
 - `GROUP_CHAT_ID`
 - `INTERNAL_API_SECRET`
+- `WEBHOOK_SECRET` (optional; when set, `POST /webhook` enforces `X-Telegram-Bot-Api-Secret-Token`)
 
 ### `app/feedcrawler-runner/.env`
 
@@ -143,6 +222,7 @@ Use development-only values. Do not include secret values in this repository.
 - `DATA_DIR`
 - `FEEDCONTROLBOT_LOG_PATH`
 - `CRAWLER_TIMEOUT_SECONDS`
+- `CRAWLER_MAX_MEDIA_BYTES` (default 268435456; per downloaded file)
 - `CRAWLER_DEBUG`
 - `TELEGRAM_UPLOAD_BACKEND`
 - `TELEGRAM_API_ID`
@@ -152,8 +232,6 @@ Use development-only values. Do not include secret values in this repository.
 - `PYROGRAM_SESSION_STRING`
 - `TELEGRAM_MAX_MEDIA_FILES`
 - `TELEGRAM_ITEM_TIMEOUT_SECONDS`
-- `PREFECT_API_URL`
-- `PREFECT_API_KEY`
 
 Platform-specific optional names observed in docs/code:
 
@@ -168,17 +246,18 @@ Platform-specific optional names observed in docs/code:
 - `THREADS_CHROME_DEBUG_PORT`
 - `DOUYIN_CHROME_DEBUG_PORT`
 - `YOUTUBE_TAB`
-- `YOUTUBE_FORMAT`
-- `YOUTUBE_COOKIES_FROM_BROWSER`
 - `INSTAGRAM_MODE`
-- `DOUYIN_SEEKIN_URL`
-- `DOUYIN_WAIT_SEEKIN`
-- `DOUYIN_VERIFY_TIMEOUT`
-- `DOUYIN_PROFILE_RELOAD_ATTEMPTS`
 
 ## Notes
 
+- TikTok and Douyin now use native API/CDN downloads. The old Seekin URL/wait/
+  verification flags were removed. Profile requests denied by the platform
+  report a login/verification error; sign into the runner's Chrome profile when
+  needed. Individual public video URLs may work without a logged-in profile.
 - Do not commit `.dev.vars`, `.env`, Pyrogram session files, local data, or logs.
 - Full runner execution can require Chrome profile access, Telegram development credentials, Worker development endpoint access, and network access to social platforms.
-- `.chrome-profile-run/` is local runtime state. Do not commit it, copy browser sessions from other projects into it, or print cookies/login data from it.
-- `prefect_flow.py` loads the runner `.env` before resolving runner paths and pipeline settings.
+- `.chrome-feedcontrol-profile/` is local runtime state. Do not commit it, copy browser
+  sessions from other projects into it, or print cookies/login data from it.
+- The dashboard is local-only and must not display `.env` secret values or browser cookie
+  contents.
+- `run_daily.py` loads the runner `.env` before resolving runner paths and pipeline settings.

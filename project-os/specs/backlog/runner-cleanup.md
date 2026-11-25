@@ -16,7 +16,7 @@ Runner-specific knowledge should live in Project OS instead of an app-local docs
 
 ```text
 app/feedcrawler-runner/
-├── prefect_flow.py             # Thin Prefect orchestration over runner stages
+├── run_daily.py             # Thin orchestration over runner stages
 ├── crawl_target.py             # Thin CLI wrapper for one profile/post crawl
 ├── feedcrawler/
 │   ├── sync_cloud.py           # Cloud targets/history fetch and delivery sync helpers

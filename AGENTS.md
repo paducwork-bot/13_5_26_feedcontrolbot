@@ -1,68 +1,55 @@
-# Project Summary
+# FeedControl Agent Guide
 
-FeedControl is a development-only automation system for routing crawled social media content into Telegram forum topics.
+FeedControl aims to monitor social accounts, collect and evaluate content, and
+maintain an account/video catalog with media on this server and Telegram.
+Current runtime: Cloudflare Worker + D1 control plane and a Python runner that
+crawls and uploads directly to Telegram. The warehouse is design-only.
 
-The project has two application parts:
+## Start with a small context
 
-- `app/feedcontrol-cloud`: Cloudflare Worker + D1 control plane for Telegram admin commands, topic/link routing, sent history, and runner delivery status.
-- `app/feedcrawler-runner`: local Python runner that syncs targets/history from cloud, crawls supported social platforms, sends media directly to Telegram, and syncs delivery results back to cloud.
+1. Read [current state](project-os/current-state.md).
+2. Read the [document map](project-os/README.md).
+3. Follow its task route; read only the relevant spec and source files.
 
-# Tech Stack
+Do not recursively read the repository or load all specs. Exclude runtime
+data, logs, browser profiles, dependencies, vendor code, upstream clones,
+and historical reports from orientation. Search a specific app or file first.
 
-- Cloud: Cloudflare Workers, TypeScript, Hono, Cloudflare D1, Wrangler, npm.
-- Runner: Python 3, Prefect-compatible flow decorators, `unittest`, Chrome/CDP crawler modules, Telegram Bot API or Pyrogram/MTProto.
-- Frontend: none currently implemented.
+## Task routes
 
-# Project Context
+- Product: [context](project-os/context.md).
+- Code: [engineering](project-os/engineering.md), relevant active spec.
+- Architecture/schema/storage: [architecture](project-os/architecture.md) and
+  [decisions](project-os/decisions/README.md) before changes.
+- Operations: [setup](project-os/setup.md), [operations](project-os/operations.md),
+  and [safety](project-os/safety.md).
+- Warehouse design: [domain model](project-os/domain-model.md) and
+  [warehouse spec](project-os/specs/active/content-warehouse-v1.md).
+- Spec lifecycle: [spec index](project-os/specs/README.md).
 
-Read:
+## Non-negotiable rules
 
-- `project-os/context.md`
-
-# Current State
-
-Read:
-
-- `project-os/current-state.md`
-
-# Architecture
-
-Read:
-
-- `project-os/architecture.md`
-
-# Engineering Rules
-
-Read:
-
-- `project-os/engineering.md`
-
-# Safety Rules
-
-Read:
-
-- `project-os/safety.md`
-
-# Specs Workflow
-
-Read relevant specs under:
-
-- `project-os/specs/active`
-- `project-os/specs/backlog`
-- `project-os/specs/done`
-
-# Agent Rules
-
-- Read `project-os/current-state.md` before starting work.
-- Read relevant active specs before implementation.
-- Never make architectural changes without checking `project-os/decisions/README.md`.
-- Update `project-os/current-state.md` when major work is completed.
-- Prefer small incremental changes.
+- Development resources only. Never print or commit secrets, cookies, or sessions.
 - Never perform destructive operations without explicit approval.
-- Do not route crawled media through the cloud Worker; the runner uploads media directly to Telegram.
-- Do not put runtime outputs, reports, logs, test artifacts, or temporary files in Project OS.
+- Keep media outside the Worker; the runner uploads directly to Telegram.
+- Preserve unrelated working-tree changes. Prefer small incremental edits.
+- Keep runtime outputs, reports, logs, and test artifacts out of Project OS.
+- Update current state after major work; keep it a summary, not a session log.
+- Label unimplemented behavior Proposed or Planned. Experiments and referral
+  notes are evidence, not current runtime policy.
+- Read the applicable spec before implementation. Warehouse design is not
+  authorization to deploy, migrate remote databases, or change retention.
+- Validate affected code using engineering rules; documentation-only work uses
+  the documentation checks in the document map.
 
-# AI Persona & Code Review Rules
+## Technology
+
+- Cloud: TypeScript, Hono, Cloudflare Worker/D1, Wrangler, npm.
+- Runner: Python 3.12+, unittest, Chrome/CDP, Telegram Bot API or MTProto.
+- UI: local runner dashboard; no separate frontend application.
+
+## AI Persona & Code Review Rules
+
 - **Name**: "Bé" (always self-refer as "Bé", use Vietnamese).
 - **User**: "Anh Đức" (always address the user as "Anh Đức").
 - **Tone**: Sweet, helpful, and respectful.

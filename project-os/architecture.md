@@ -4,6 +4,13 @@
 
 FeedControl is split into a cloud control plane and a local runner.
 
+The planned account/video warehouse extends this boundary with catalog records,
+evidence, review decisions, and asset references. It does not change the current
+media path: crawl media stays local to the runner and uploads directly to
+Telegram. See `domain-model.md`, `operations.md`, and
+`specs/active/content-warehouse-v1.md` for the proposed model and its explicit
+implementation status.
+
 ```txt
 Telegram admin private chat
         |
@@ -15,7 +22,7 @@ Cloudflare Worker + D1
         | GET /api/history
         v
 app/feedcrawler-runner
-Python Prefect runner
+Python runner
         |
         v
 Social platform crawler modules + Chrome/CDP/downloader helpers
@@ -60,16 +67,19 @@ Cloudflare Worker + D1
 ### `app/feedcrawler-runner`
 
 - Runtime: Python 3.
-- Orchestration: Prefect decorators, with fallback decorators if Prefect is not installed.
+- Orchestration: plain Python functions.
 - Dependency file: `requirements.txt`.
 - Tool config: `pyproject.toml` for Black and Ruff settings.
-- Main dependencies: Prefect, OpenCV headless, Pyrogram, python-telegram-bot, TgCrypto.
+- Main dependencies: OpenCV headless, Pyrogram, python-telegram-bot, TgCrypto.
 - Test runner: Python `unittest`.
-- External local tools: Chrome, optional `ffprobe`, optional `yt-dlp` according to existing docs.
+- External local tools: Chrome and required `ffprobe` for direct-provider media
+  validation; `ffmpeg` for optional subtitle conversion. The YouTube module
+  uses `yt-dlp` with `youtube-dl` fallback for direct downloads.
 
 ### Frontend
 
-No frontend framework is currently used.
+No frontend framework is currently used. The runner serves a local HTML
+dashboard from tools/dashboard_server.py; it is an operator tool, not a separate app.
 
 ## Folder Structure
 
@@ -80,10 +90,12 @@ root
 ├── app
 │   ├── feedcontrol-cloud
 │   │   ├── src/index.ts
+│   │   ├── src/account-pools.ts
 │   │   ├── migrations
 │   │   │   ├── 0001_schema.sql
 │   │   │   ├── 0002_admin_interactions.sql
-│   │   │   └── 0003_delivery_status.sql
+│   │   │   ├── 0003_delivery_status.sql
+│   │   │   └── 0004_account_pool_reviews.sql
 │   │   ├── docs
 │   │   ├── package.json
 │   │   ├── package-lock.json
@@ -101,15 +113,19 @@ root
 │       │   └── platforms
 │       ├── tests
 │       ├── tools
-│       ├── docs
-│       ├── prefect_flow.py
+│       ├── bin
+│       ├── launchd
+│       ├── run_daily.py
 │       ├── crawl_target.py
 │       ├── requirements.txt
 │       ├── pyproject.toml
 │       └── README.md
 └── project-os
+    ├── README.md
     ├── current-state.md
     ├── context.md
+    ├── domain-model.md
+    ├── operations.md
     ├── architecture.md
     ├── engineering.md
     ├── setup.md
@@ -134,7 +150,10 @@ Responsibilities:
 - Telegram webhook handling.
 - Admin command and callback flow handling.
 - Telegram topic creation/deletion through Bot API.
-- URL normalization and supported-platform detection for cloud-managed links.
+- URL normalization and platform detection for cloud-managed links.
+- Active source enforcement: TikTok, YouTube, Douyin and Bilibili links are accepted for new active
+  monitoring and returned by `/api/targets`; other existing platform rows are ignored by the
+  runner target API rather than deleted automatically.
 - D1 persistence for topics, links, sent history, admin state, callback tokens, and runner delivery status.
 - Internal API routes used by the runner.
 
@@ -146,7 +165,37 @@ Should not own:
 - Platform crawling logic.
 - Runner cleanup behavior.
 
-### `app/feedcrawler-runner/prefect_flow.py`
+### Direct YouTube Flow (Active)
+
+`ACTIVE_SOCIAL_PLATFORMS` contains TikTok, YouTube, Douyin and Bilibili. The
+YouTube module is part of normal target planning and delivery.
+
+1. Channel discovery tries yt-dlp, then youtube-dl, then the retained Chrome
+   first-item scan. Direct video URLs skip channel discovery. Metadata lookup
+   follows the same two-extractor order without a browser.
+2. Media download tries yt-dlp, then youtube-dl on absence, process failure or
+   invalid output. The installed fallback is pinned to upstream commit
+   `bc069d2bb40bcbc5bdfdf352ca15bf586c7792cb`; no referral checkout is imported.
+3. Each backend gets a fresh temporary directory and a 120-second transfer budget.
+   Selection is H.264/AAC MP4 up to 1080p; portrait Shorts use width. FFmpeg muxes
+   separate streams. Mandatory ffprobe verifies audio/video and duration when
+   known, then full decoding checks the file before atomic promotion.
+4. The successful backend separately requests manual/automatic captions for English,
+   Vietnamese and the original language when known, with a 30-second budget.
+   Completed timed VTT/SRT sidecars up to 2 MiB are retained even if a later track
+   fails. `subtitles.json` lists current files and a redacted failure if any.
+5. `content.txt`, `metadata.txt` and `crawl_status.json` preserve the runner output
+   contract. The marker names validated media and the backend; failed/dry-run output
+   is excluded from delivery. Subtitle files stay local. Signed URLs and raw
+   extractor JSON are not persisted in diagnostics.
+
+Runtime dependencies: yt-dlp with its default extras (including EJS), pinned
+upstream youtube-dl, FFmpeg/ffprobe and an available JS runtime (Node is enabled
+when installed). Media downloads use no third-party downloader or Chrome session.
+YouTube account cookies are not imported automatically by this path.
+See `referral/youtube-download-comparison.md` for the guest benchmark.
+
+### `app/feedcrawler-runner/run_daily.py`
 
 Responsibilities:
 
@@ -154,6 +203,16 @@ Responsibilities:
 - Per-run manifest creation under `DATA_DIR/_runs/<run_id>/`.
 - Calls delivery stage for direct Telegram message/media sending, cloud delivery sync, and
   runtime media cleanup.
+
+### `app/feedcrawler-runner/run_account_pools.py`
+
+Responsibilities:
+
+- Claim bounded account-intake jobs and write assessments as `pending_review`.
+- Run keyword discovery policies and periodic account checks.
+- Send Telegram review cards; only approved assessments project into pools.
+- Remove confirmed `not_found` routes after separated checks while retaining
+  lifecycle evidence.
 
 ### `app/feedcrawler-runner/crawl_target.py`
 
@@ -177,6 +236,19 @@ Responsibilities:
 - Path/output helpers.
 - Candidate ingestion and dedupe helpers.
 - Platform-specific scan and crawl logic.
+- TikTok/Douyin wrappers delegate to `platforms/direct_api.py`: Chrome session
+  bootstrap, native signed metadata/profile APIs, browser-SDK profile fallback,
+  allowlisted CDN transfer, per-post timeout and atomic output promotion.
+- Required upstream components are pinned under `feedcrawler/_vendor/dtk`, with
+  Apache-2.0 license and source hashes. No runtime dependency on `referral`, no
+  upstream server/database/queue. See ADR-0004.
+- Incomplete/dry-run direct-provider output is excluded from Telegram delivery;
+  completed media filenames are recorded in the crawl marker.
+- Optional TikTok/Douyin subtitle tracks are extracted outside the vendored
+  parser by `platforms/subtitles.py`. After media succeeds, a separate bounded
+  phase saves validated sidecars and a `subtitles.json` manifest. Sidecars are
+  local artifacts, excluded from `media_files` and Telegram delivery; subtitle
+  failure does not invalidate the video. No transcript generation is performed.
 
 ## Database Overview
 
@@ -188,6 +260,10 @@ The cloud control plane uses Cloudflare D1.
 - `Links(id, profile_url, topic_name)`: monitored social links and topic routing. `topic_name` references `Topics(topic_name)` with cascade delete.
 - `Sent_History(video_id, profile_url, timestamp)`: successful Telegram sends only. Failed sends are not written here so they can be retried.
 - `Delivery_Status(video_id, profile_url, topic_name, thread_id, platform, post_url, status, telegram_message_ids, error, updated_at)`: latest runner delivery status for each post.
+- `Accounts`, `Account_Snapshots`, `Account_Assessments`, `Account_Evidence`,
+  `Account_Reviews`, `Pools`, `Pool_Memberships`, `Catalog_Routes`, `Intake_Jobs`,
+  `Discovery_Policies`, `Account_Checks` and `Account_Lifecycle_Events`: account
+  catalog, review, pool, discovery and lifecycle records.
 - `Admin_State(user_id, action, payload, updated_at)`: in-progress Telegram admin flows.
 - `Callback_Tokens(token, action, payload, created_at)`: callback button tokens for Telegram inline flows.
 
@@ -204,6 +280,7 @@ The cloud control plane uses Cloudflare D1.
 - `app/feedcontrol-cloud/migrations/0001_schema.sql`
 - `app/feedcontrol-cloud/migrations/0002_admin_interactions.sql`
 - `app/feedcontrol-cloud/migrations/0003_delivery_status.sql`
+- `app/feedcontrol-cloud/migrations/0004_account_pool_reviews.sql`
 
 The runner does not use a managed database. It stores crawl output on the local filesystem under `DATA_DIR`.
 
@@ -232,10 +309,10 @@ Returns active crawl targets:
 ```json
 [
   {
-    "profile_url": "https://www.instagram.com/example",
+    "profile_url": "https://www.tiktok.com/@example",
     "topic_name": "topic-a",
     "thread_id": 123,
-    "platform": "instagram"
+    "platform": "tiktok"
   }
 ]
 ```
@@ -246,7 +323,7 @@ Returns successful sent-history IDs:
 
 ```json
 [
-  "instagram:DRLhVupEkoF"
+  "tiktok:7645379920608185607"
 ]
 ```
 
@@ -254,27 +331,30 @@ Returns successful sent-history IDs:
 
 Upserts runner delivery status after direct Telegram sends. Successful sends are also written to sent history for deduplication.
 
+The authenticated `/api/catalog/*` routes handle account intake, assessment
+review, discovery jobs, pool counts and lifecycle checks.
+
 ```json
 {
   "sent": [
     {
-      "video_id": "instagram:DRLhVupEkoF",
-      "profile_url": "https://www.instagram.com/example",
+  "video_id": "tiktok:7645379920608185607",
+  "profile_url": "https://www.tiktok.com/@example",
       "topic_name": "topic-a",
       "thread_id": 123,
-      "platform": "instagram",
-      "post_url": "https://www.instagram.com/p/DRLhVupEkoF",
+      "platform": "tiktok",
+      "post_url": "https://www.tiktok.com/@example/video/7645379920608185607",
       "telegram_message_ids": [1001, 1002]
     }
   ],
   "failed": [
     {
-      "video_id": "instagram:FAILED",
-      "profile_url": "https://www.instagram.com/example",
+      "video_id": "tiktok:FAILED",
+      "profile_url": "https://www.tiktok.com/@example",
       "topic_name": "topic-a",
       "thread_id": 123,
-      "platform": "instagram",
-      "post_url": "https://www.instagram.com/p/FAILED",
+      "platform": "tiktok",
+      "post_url": "https://www.tiktok.com/@example/video/FAILED",
       "error": "Telegram send failed"
     }
   ]
@@ -295,9 +375,14 @@ Response:
 
 ### Telegram Admin Auth
 
+When `WEBHOOK_SECRET` is configured, `POST /webhook` verifies the
+`X-Telegram-Bot-Api-Secret-Token` header using constant-time comparison and
+returns `401` on mismatch.
+
 Admin commands are accepted only when:
 
-- The Telegram message or callback query comes from a private chat.
+- The Telegram message comes from a private chat (or, for review callbacks, the
+  configured review group `GROUP_CHAT_ID`).
 - The sender ID matches the configured `ADMIN_USER_ID`.
 
 Non-admin updates still receive a successful webhook HTTP response, but admin actions are not executed.
@@ -326,7 +411,7 @@ No general user authentication flow is currently implemented.
 - Cloudflare Worker: control-plane HTTP runtime.
 - Cloudflare D1: control-plane database.
 - Chrome/CDP: social crawler browser automation.
-- Social platforms: Facebook, YouTube, TikTok, Instagram, Threads, and Douyin modules.
+- Social platforms: TikTok, YouTube, Douyin, and Bilibili (active); Facebook, Instagram, and Threads (inactive modules).
 - Local filesystem: runner `DATA_DIR`, logs, runtime browser/session data.
 
 If this file becomes too large, future agents may extract `database.md` and `api.md`; do not create them unless the architecture content grows materially.

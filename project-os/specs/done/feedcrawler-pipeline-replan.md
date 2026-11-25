@@ -23,7 +23,7 @@ Baseline implementation completed on 2026-06-02:
 - Added `feedcrawler/delivery.py` for Telegram message/sync record helpers,
   live Telegram upload, `delivery_results.json`, cloud delivery sync, and media cleanup
   helpers.
-- Reduced `prefect_flow.py` to thin orchestration over stage tasks and stage manifests under
+- Reduced `run_daily.py` to thin orchestration over stage tasks and stage manifests under
   `DATA_DIR/_runs/<run_id>/`.
 
 Follow-up moved outside this completed spec:
@@ -39,7 +39,7 @@ FeedCrawler already has the correct system boundary:
 - The local runner owns crawling, local `DATA_DIR` output, direct Telegram upload, and
   sent/failed delivery sync back to cloud.
 
-Before this replan, the runner behavior was functional, but `prefect_flow.py` combined too
+Before this replan, the runner behavior was functional, but `run_daily.py` combined too
 many responsibilities:
 
 - fetch cloud targets/history
@@ -83,7 +83,7 @@ The desired flow is:
   `crawl_fb_targets`, `crawl_yt_targets`, `crawl_ig_targets`, `crawl_threads_targets`, and
   `crawl_douyin_targets`.
 - `crawl_target.py` is now the single target compatibility/debug entrypoint.
-- `prefect_flow.py` now writes crawl reports under `DATA_DIR/_crawl_reports/` and stage
+- `run_daily.py` now writes crawl reports under `DATA_DIR/_crawl_reports/` and stage
   manifests under `DATA_DIR/_runs/<run_id>/`.
 - `project-os/specs/backlog/runner-cleanup.md` covers shared helper cleanup. This spec is
   separate: it focuses on runner pipeline boundaries and stage-level debugability.
@@ -114,7 +114,7 @@ The desired flow is:
 
 ```text
 app/feedcrawler-runner/
-├── prefect_flow.py                 # Thin Prefect orchestration wrapper
+├── run_daily.py                 # Thin orchestration wrapper
 ├── crawl_target.py                 # Single social target crawl/debug CLI
 └── feedcrawler/
     ├── sync_cloud.py               # Cloud API fetch/sync helpers and cloud sync manifests
@@ -172,7 +172,7 @@ artifacts and must not be committed or copied into Project OS.
 ## Target Pipeline
 
 ```text
-prefect_flow.py
+run_daily.py
     |
     v
 feedcrawler.sync_cloud.fetch_cloud_snapshot()
@@ -321,7 +321,7 @@ Purpose: final delivery result after Telegram upload and cloud sync.
 Rules:
 
 - The delivery stage sends media directly to Telegram.
-- Baseline implementation keeps the live Telegram upload backend in `prefect_flow.py` while
+- Baseline implementation keeps the live Telegram upload backend in `run_daily.py` while
   `delivery.py` owns delivery records, result manifests, cloud delivery sync, and cleanup
   helpers.
 - Only successful sends become `Sent_History` records, through existing cloud behavior.
@@ -383,18 +383,18 @@ full default folder is `app/feedcrawler-runner/data/_runs/manual/`.
 Status: Completed on 2026-06-02.
 
 - Add `feedcrawler/sync_cloud.py`.
-- Move cloud API request helpers out of `prefect_flow.py` without changing endpoint shape.
+- Move cloud API request helpers out of `run_daily.py` without changing endpoint shape.
 - Write `cloud_sync.json` under `DATA_DIR/_runs/<run_id>/`, which defaults to
   `app/feedcrawler-runner/data/_runs/<run_id>/cloud_sync.json`.
 - Add unit tests for cloud snapshot shape and manifest load/write behavior.
-- Keep `prefect_flow.py` behavior unchanged except calling the extracted helper.
+- Keep `run_daily.py` behavior unchanged except calling the extracted helper.
 
 ### Phase 2 - Rename Single Target CLI
 
 Status: Completed on 2026-06-02.
 
 - Add `crawl_target.py` for the single target crawl/debug behavior.
-- Update `prefect_flow.py` subprocess calls to use `crawl_target.py`.
+- Update `run_daily.py` subprocess calls to use `crawl_target.py`.
 
 ### Phase 3 - Crawl Manager
 
@@ -412,17 +412,17 @@ Status: Completed on 2026-06-02.
 Status: Completed on 2026-06-02.
 
 - Add `feedcrawler/delivery.py`.
-- Move Telegram message/media helpers and delivery sync helpers out of `prefect_flow.py`.
+- Move Telegram message/media helpers and delivery sync helpers out of `run_daily.py`.
 - Write `delivery_results.json`.
 - Keep direct Telegram upload in the runner.
 - Keep `POST /api/sync` payload compatible with current cloud code.
 - Add unit tests for message building, delivery record generation, and cleanup selection.
 
-### Phase 5 - Thin Prefect Flow and Docs
+### Phase 5 - Thin Flow and Docs
 
 Status: Completed on 2026-06-02.
 
-- Reduce `prefect_flow.py` to orchestration:
+- Reduce `run_daily.py` to orchestration:
   1. configure logging
   2. create `run_id` and `run_dir`
   3. fetch/write cloud snapshot
@@ -445,7 +445,7 @@ python3 crawl_target.py --url <profile_or_channel_link> --no-telegram
 - Existing batch command still works:
 
 ```bash
-python3 prefect_flow.py
+python3 run_daily.py
 ```
 
 - Each full run writes stage manifests under `DATA_DIR/_runs/<run_id>/`; with default
@@ -483,7 +483,7 @@ python3 prefect_flow.py
 
 ## Related Files
 
-- `app/feedcrawler-runner/prefect_flow.py`
+- `app/feedcrawler-runner/run_daily.py`
 - `app/feedcrawler-runner/crawl_target.py`
 - `app/feedcrawler-runner/feedcrawler/ingestion.py`
 - `app/feedcrawler-runner/feedcrawler/paths.py`

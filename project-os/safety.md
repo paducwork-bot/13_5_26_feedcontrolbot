@@ -27,7 +27,7 @@ Production deployment, rollback, and migration procedures are intentionally not 
 - Never commit `.dev.vars`, `.env`, Pyrogram session files, Telegram tokens, internal API secrets, Chrome profile secrets, or real cloud credentials.
 - Document secret names only, not values.
 - Use placeholder values in example files.
-- Treat Telegram bot tokens, `INTERNAL_API_SECRET`, Pyrogram credentials, and Prefect credentials as sensitive.
+- Treat Telegram bot tokens, `INTERNAL_API_SECRET`, Pyrogram credentials, and runner credentials as sensitive.
 - If a secret appears in logs or docs, stop and ask the user before attempting cleanup that could destroy data.
 
 ## Deployment Approval Rules

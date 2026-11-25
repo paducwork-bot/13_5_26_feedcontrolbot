@@ -39,7 +39,7 @@
 
 ### Python Runner
 
-- Keep `prefect_flow.py` responsible for high-level orchestration over runner stages.
+- Keep `run_daily.py` responsible for high-level orchestration over runner stages.
 - Keep cloud target/history fetch and delivery status API helpers in `feedcrawler/sync_cloud.py`.
 - Keep crawl planning, platform dispatch, output parsing, and crawl result manifests in
   `feedcrawler/manage_crawl.py`.
@@ -47,19 +47,23 @@
   delivery sync, and cleanup helpers in `feedcrawler/delivery.py`.
 - Keep platform-specific crawling in `feedcrawler/platforms`.
 - Keep shared URL/path/dedupe helpers in `feedcrawler/urls.py`, `feedcrawler/paths.py`, and `feedcrawler/ingestion.py`.
-- Preserve machine-readable stdout markers used by `prefect_flow.py`, including `===== OUTPUT FOLDER =====` and `===== NO NEW TARGETS =====`.
+- Preserve machine-readable stdout markers used by `run_daily.py`, including `===== OUTPUT FOLDER =====` and `===== NO NEW TARGETS =====`.
 - Send media directly from the runner to Telegram; do not route media files through the Worker.
 - Sync both successful and failed Telegram delivery records back to cloud.
 - Delete local media only for successfully sent delivery records; keep failed delivery media
   available for retry and debugging.
 - Do not require live external services for unit tests.
 - Do not include secrets or local credential values in tests or docs.
+- TikTok/Douyin use the direct API provider. Keep cookies/signatures in memory,
+  validate CDN files with ffprobe, and exclude incomplete/dry-run crawl markers
+  from delivery. Vendor refreshes use `tools/vendor_dtk_core.py` against the pinned
+  clean checkout; retain its license and provenance. Do not hand-format vendor code.
 
 ## Frontend Rules
 
-No frontend-specific rules are currently needed.
-
-No frontend application or framework is currently implemented.
+The runner has a local HTML dashboard in tools/dashboard_server.py, without a
+separate frontend application/framework. Preserve local-only binding and keep
+secrets/browser session contents out of its UI.
 
 ## Database Rules
 
@@ -103,6 +107,10 @@ Current runner coverage focuses on:
 - Media dedupe.
 - Threads local data dedupe.
 
+For documentation-only changes, run `python3 tools/check_docs.py` and
+`git diff --check` from repository root. Do not run live crawls or sends to
+validate prose. The [document map](README.md) owns reading budgets and file routing.
+
 Do not run live crawler or Telegram sends unless development credentials and external-service access are intentionally available.
 
 ## Anti Patterns
@@ -138,3 +146,11 @@ Do not run live crawler or Telegram sends unless development credentials and ext
 - Update `safety.md` for safety, secret, data, deployment, or destructive-operation rules.
 - Update `current-state.md` after major work is completed.
 - Prefer editing canonical files instead of creating new one-off documentation.
+- Start agent orientation with AGENTS.md, current-state.md and the document map;
+  then load the task route and relevant spec.
+- Keep current behavior, proposed design, and historical evidence visibly
+  separate. Use `Proposed`, `Planned`, or `Unknown / Not currently defined` for
+  work that is not implemented.
+- Use `domain-model.md` for stable account/video/evidence vocabulary and
+  `operations.md` for operator procedures. Do not duplicate their definitions in
+  app-specific READMEs.
