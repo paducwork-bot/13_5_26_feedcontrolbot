@@ -181,7 +181,7 @@ async def convert(body, fmt):
                 raise SubtitleError("subtitle_invalid_timing")
             content = re.sub(r"\n\s*\n", "\n", content.strip())
             clean.append({"start_time": start, "end_time": end, "text": content})
-            cues.append(f"{len(cues)+1}\n{stamp(start)} --> {stamp(end)}\n{content}")
+            cues.append(f"{len(cues) + 1}\n{stamp(start)} --> {stamp(end)}\n{content}")
         srt = "\n\n".join(cues) + "\n"
         original = json.dumps({"utterances": clean}, ensure_ascii=False).encode("utf-8")
     else:

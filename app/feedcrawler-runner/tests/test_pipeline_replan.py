@@ -43,7 +43,11 @@ class PipelineReplanTest(unittest.TestCase):
                         "platform": "youtube",
                     },
                     {"profile_url": "https://example.com/nope"},
-                    {"profile_url": "https://www.douyin.com/user/demo", "topic_name": "topic-c", "thread_id": 12},
+                    {
+                        "profile_url": "https://www.douyin.com/user/demo",
+                        "topic_name": "topic-c",
+                        "thread_id": 12,
+                    },
                 ],
             }
         )

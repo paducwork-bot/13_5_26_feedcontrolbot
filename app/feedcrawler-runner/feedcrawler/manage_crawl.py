@@ -13,9 +13,22 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
-from feedcrawler.config import RUNNER_ROOT, runner_data_dir
+from feedcrawler.config import RUNNER_ROOT, runner_chrome_profile_dir, runner_data_dir
 from feedcrawler.paths import profile_key_from_url, sanitize_path_part
+from feedcrawler.platform_guard import (
+    DEFAULT_PLATFORM_DEBUG_PORTS,
+    account_cadence_days,
+    cooldown_status,
+    default_scan_limit,
+    notify_platform_cooldown,
+    record_crawl_cadence_results,
+    record_platform_risk_failure,
+    record_platform_success,
+    select_due_crawl_targets,
+)
+from feedcrawler.platforms import direct_api
 from feedcrawler.sync_cloud import local_timestamp, write_json
 from feedcrawler.urls import (
     SUPPORTED_SOCIAL_LABEL,
@@ -23,12 +36,13 @@ from feedcrawler.urls import (
     is_active_social_platform,
 )
 
-
 PROJECT_DIR = RUNNER_ROOT
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | IMAGE_EXTENSIONS
 NO_CONTENT_MARKERS = {
+    "(no description)",
+    "(no caption)",
     "(khong co mo ta)",
     "(khong co caption)",
     "(không có mô tả)",
@@ -50,10 +64,18 @@ def env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
-def build_crawl_plan(snapshot: dict) -> dict:
+def build_crawl_plan(
+    snapshot: dict,
+    *,
+    data_dir: str | os.PathLike[str] | None = None,
+    apply_cadence: bool = False,
+    cadence_days: int | None = None,
+    now: datetime.datetime | None = None,
+) -> dict:
     run_id = str(snapshot.get("run_id") or datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
     platforms: dict[str, list[dict]] = {}
     unsupported_targets = []
+    active_targets: list[dict] = []
     for target in snapshot.get("targets") or []:
         profile_url = str(target.get("profile_url") or "").strip()
         platform = str(target.get("platform") or classify_social_url(profile_url)).strip().lower()
@@ -70,17 +92,46 @@ def build_crawl_plan(snapshot: dict) -> dict:
             unsupported_targets.append(
                 {
                     **normalized,
-                    "error": f"Source temporarily disabled. Active source: {SUPPORTED_SOCIAL_LABEL}",
+                    "error": (
+                        f"Source temporarily disabled. Active source: {SUPPORTED_SOCIAL_LABEL}"
+                    ),
                 }
             )
             continue
-        platforms.setdefault(platform, []).append(normalized)
+        active_targets.append(normalized)
+
+    deferred_targets: list[dict] = []
+    effective_cadence = (
+        max(1, int(cadence_days if cadence_days is not None else account_cadence_days()))
+        if apply_cadence
+        else 1
+    )
+    if apply_cadence and effective_cadence > 1:
+        due_targets, deferred_targets = select_due_crawl_targets(
+            active_targets,
+            data_dir=data_dir,
+            cadence_days=effective_cadence,
+            now=now,
+        )
+    else:
+        due_targets = active_targets
+
+    for normalized in due_targets:
+        platforms.setdefault(normalized["platform"], []).append(normalized)
 
     return {
         "schema_version": 1,
         "run_id": run_id,
         "created_at": local_timestamp(),
         "history_count": len(snapshot.get("history_ids") or snapshot.get("history") or []),
+        "cadence": {
+            "enabled": apply_cadence and effective_cadence > 1,
+            "cadence_days": effective_cadence,
+            "total_active": len(active_targets),
+            "due_count": len(due_targets),
+            "deferred_count": len(deferred_targets),
+            "deferred_urls": [t["profile_url"] for t in deferred_targets],
+        },
         "platforms": platforms,
         "unsupported_targets": unsupported_targets,
     }
@@ -178,7 +229,9 @@ def strip_source_lines(text: str) -> tuple[str, dict[str, str]]:
     content_lines = []
     for raw_line in (text or "").splitlines():
         line = raw_line.strip()
-        match = re.match(r"^(Post URL|Video URL|Shared post|Profile URL|Channel URL):\s*(.+)$", line, re.I)
+        match = re.match(
+            r"^(Post URL|Video URL|Shared post|Profile URL|Channel URL):\s*(.+)$", line, re.I
+        )
         if match:
             key = re.sub(r"[^a-z0-9]+", "_", match.group(1).strip().lower()).strip("_")
             source[key] = match.group(2).strip()
@@ -287,7 +340,8 @@ def iter_post_media(output_dir: Path) -> list[Path]:
     paths = sorted(
         path
         for path in output_dir.rglob("*")
-        if path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS
+        if path.is_file()
+        and path.suffix.lower() in MEDIA_EXTENSIONS
         and not any(part.startswith(".") for part in path.relative_to(output_dir).parts)
     )
     seen = set()
@@ -348,15 +402,19 @@ def parse_scan_dedupe_summary(stdout: str) -> dict:
         line = raw_line.strip()
         if not line:
             continue
-        match = re.match(r"^[A-Za-z0-9_-]+:\s+quet duoc\s+(\d+)\s+link moi nhat\.", line)
+        match = re.match(
+            r"^[A-Za-z0-9_-]+:\s+(?:scanned\s+(\d+)\s+latest\s+link\(s\)|"
+            r"quet duoc\s+(\d+)\s+link moi nhat)\.",
+            line,
+        )
         if match:
-            summary["scanned"] = int(match.group(1))
+            summary["scanned"] = int(match.group(1) or match.group(2))
             continue
-        match = re.match(r"^Bo qua do history:\s+(\d+)$", line)
+        match = re.match(r"^(?:Skipped from history|Bo qua do history):\s+(\d+)$", line)
         if match:
             summary["skipped_history"] = int(match.group(1))
             continue
-        match = re.match(r"^Can crawl chi tiet:\s+(\d+)$", line)
+        match = re.match(r"^(?:To crawl in detail|Can crawl chi tiet):\s+(\d+)$", line)
         if match:
             summary["fresh"] = int(match.group(1))
             continue
@@ -418,6 +476,7 @@ def crawler_command(
     timeout_seconds: int,
     debug_port: int | None = None,
     debug: bool = False,
+    scan_limit: int | None = None,
 ) -> list[str]:
     command = [
         "nice",
@@ -432,6 +491,8 @@ def crawler_command(
         "--timeout-seconds",
         str(timeout_seconds),
     ]
+    if scan_limit is not None and int(scan_limit) > 0:
+        command.extend(["--scan-limit", str(int(scan_limit))])
     if debug_port is not None:
         command.extend(["--debug-port", str(debug_port)])
     if debug:
@@ -439,77 +500,20 @@ def crawler_command(
     return command
 
 
-def run_crawler_target(
+DIRECT_API_BATCH_PLATFORMS = frozenset({"tiktok", "douyin"})
+
+
+def _populate_record_from_output(
+    record: dict,
     target: dict,
-    history: set[str],
+    platform: str,
     index: int,
-    debug_port: int | None,
+    stdout: str,
+    stderr: str,
+    history: set[str],
     report_dir: Path,
-    data_dir: Path,
-    timeout_seconds: int,
-    debug: bool,
 ) -> dict:
     profile_url = target["profile_url"]
-    platform = target.get("platform") or classify_social_url(profile_url)
-    record = {
-        "index": index,
-        "profile_url": profile_url,
-        "topic_name": target.get("topic_name", ""),
-        "thread_id": target.get("thread_id", ""),
-        "platform": platform,
-        "debug_port": debug_port,
-        "started_at": local_timestamp(),
-        "finished_at": "",
-        "duration_seconds": 0.0,
-        "returncode": None,
-        "timed_out": False,
-        "unsupported": False,
-        "scan": {},
-        "output_dirs": [],
-        "items": [],
-        "stdout_path": "",
-        "stderr_path": "",
-        "stdout_tail": "",
-        "stderr_tail": "",
-        "error": "",
-    }
-    start = time.monotonic()
-
-    if not platform:
-        record["unsupported"] = True
-        record["error"] = f"Unsupported link. Supported: {SUPPORTED_SOCIAL_LABEL}"
-        record["finished_at"] = local_timestamp()
-        return record
-
-    command = crawler_command(profile_url, timeout_seconds, debug_port=debug_port, debug=debug)
-    record["command"] = command
-    env = os.environ.copy()
-    env["SOCIAL_PROFILE_URL"] = profile_url
-    env["DATA_DIR"] = str(data_dir)
-    env["TELEGRAM_SEND_MEDIA"] = "false"
-    env["CRAWLER_HISTORY_IDS"] = "\n".join(sorted(history))
-
-    stdout = ""
-    stderr = ""
-    try:
-        completed = subprocess.run(
-            command,
-            cwd=PROJECT_DIR,
-            env=env,
-            text=True,
-            capture_output=True,
-            timeout=None if platform in {"tiktok", "douyin"} or timeout_seconds <= 0 else timeout_seconds + 30,
-        )
-        stdout = completed.stdout or ""
-        stderr = completed.stderr or ""
-        record["returncode"] = completed.returncode
-    except subprocess.TimeoutExpired as error:
-        stdout = subprocess_output_text(error.stdout)
-        stderr = subprocess_output_text(error.stderr)
-        record["timed_out"] = True
-        record["returncode"] = 124
-        record["error"] = f"Crawler hard-timeout after {timeout_seconds + 30} seconds"
-
     stem = report_stem_for_target(index, platform, profile_url)
     record["stdout_path"] = write_report_text(report_dir, stem, "stdout", stdout)
     record["stderr_path"] = write_report_text(report_dir, stem, "stderr", stderr)
@@ -528,8 +532,6 @@ def run_crawler_target(
                 if "===== NO NEW TARGETS =====" in stdout
                 else "Crawler did not report an output folder"
             )
-        record["finished_at"] = local_timestamp()
-        record["duration_seconds"] = round(time.monotonic() - start, 3)
         return record
 
     for output_dir in output_dirs:
@@ -554,24 +556,222 @@ def run_crawler_target(
         if crawl_status.get("provider") in {"direct_api_cdn", "youtube_direct", "bilibili_direct"}:
             expected = {str(output_dir / name) for name in crawl_status.get("media_files", [])}
             media_paths = [path for path in media_paths if path in expected]
-        if item_platform in {"tiktok", "douyin", "youtube", "bilibili"} and crawl_status.get("status") in {
-            "failed_download", "downloading", "dry_run"
-        }:
+        if item_platform in {"tiktok", "douyin", "youtube", "bilibili"} and crawl_status.get(
+            "status"
+        ) in {"failed_download", "downloading", "dry_run"}:
             media_paths = []
-        record["items"].append(
-            {
-                "video_id": history_key,
-                "profile_url": item_profile_url,
-                "topic_name": target["topic_name"],
-                "thread_id": int(target["thread_id"]),
-                "file_path": media_paths[0] if media_paths else "",
-                "media_paths": media_paths,
-                "output_dir": str(output_dir),
-                "crawl_status": crawl_status.get("status", ""),
-                **post_record,
-            }
-        )
+        item_payload = {
+            "video_id": history_key,
+            "profile_url": item_profile_url,
+            "topic_name": target["topic_name"],
+            "thread_id": int(target["thread_id"]),
+            "file_path": media_paths[0] if media_paths else "",
+            "media_paths": media_paths,
+            "output_dir": str(output_dir),
+            "crawl_status": crawl_status.get("status", ""),
+            **post_record,
+        }
+        if isinstance(crawl_status.get("quality"), dict):
+            item_payload["video_quality"] = crawl_status["quality"]
+        if crawl_status.get("low_quality_warning"):
+            item_payload["low_quality_warning"] = str(crawl_status["low_quality_warning"])
+        record["items"].append(item_payload)
+    return record
 
+
+def _build_base_record(target: dict, platform: str, index: int, debug_port: int | None) -> dict:
+    return {
+        "index": index,
+        "profile_url": target["profile_url"],
+        "topic_name": target.get("topic_name", ""),
+        "thread_id": target.get("thread_id", ""),
+        "platform": platform,
+        "debug_port": debug_port,
+        "started_at": local_timestamp(),
+        "finished_at": "",
+        "duration_seconds": 0.0,
+        "returncode": None,
+        "timed_out": False,
+        "unsupported": False,
+        "skipped_cooldown": False,
+        "scan": {},
+        "output_dirs": [],
+        "items": [],
+        "stdout_path": "",
+        "stderr_path": "",
+        "stdout_tail": "",
+        "stderr_tail": "",
+        "error": "",
+    }
+
+
+def run_direct_api_batch(
+    platform: str,
+    indexed_targets: list[tuple[int, dict]],
+    history: set[str],
+    report_dir: Path,
+    data_dir: Path,
+    timeout_seconds: int,
+    debug: bool,
+) -> list[dict]:
+    """Run all targets of a Direct API platform over one shared Chrome/client session."""
+    if not indexed_targets:
+        return []
+
+    active_cooldown = cooldown_status(platform, data_dir=data_dir)
+    if active_cooldown is not None:
+        reason = str(active_cooldown.get("reason") or "risk_control")
+        until = str(active_cooldown.get("cooldown_until") or "later")
+        records: list[dict] = []
+        for index, target in indexed_targets:
+            rec = _build_base_record(target, platform, index, None)
+            rec["returncode"] = 1
+            rec["skipped_cooldown"] = True
+            rec["error"] = f"skipped_cooldown:{reason} (until {until})"
+            rec["finished_at"] = local_timestamp()
+            records.append(rec)
+        return records
+
+    default_port = env_int(
+        f"{platform.upper()}_CHROME_DEBUG_PORT",
+        DEFAULT_PLATFORM_DEBUG_PORTS.get(platform, 9227),
+    )
+    batch_args = SimpleNamespace(
+        output_dir=str(data_dir),
+        profile_dir=str(runner_chrome_profile_dir()),
+        debug_port=default_port,
+        timeout_seconds=timeout_seconds,
+        dry_run=False,
+        debug=debug,
+    )
+    scan_limit = default_scan_limit()
+    profile_urls = [target["profile_url"] for _, target in indexed_targets]
+    batch_started = local_timestamp()
+    batch_result = direct_api.crawl_targets_batch(
+        platform,
+        profile_urls,
+        history_ids=history,
+        limit=scan_limit,
+        args=batch_args,
+    )
+    batch_finished = local_timestamp()
+
+    records = []
+    succeeded_count = 0
+    for (index, target), outcome in zip(
+        indexed_targets, batch_result.get("targets") or [], strict=False
+    ):
+        rec = _build_base_record(target, platform, index, default_port)
+        rec["started_at"] = batch_started
+        rec["returncode"] = int(outcome.get("returncode", 1))
+        rec["duration_seconds"] = float(outcome.get("duration_seconds") or 0.0)
+        rec["skipped_cooldown"] = bool(outcome.get("skipped_cooldown"))
+        if outcome.get("error"):
+            rec["error"] = str(outcome["error"])
+        _populate_record_from_output(
+            rec,
+            target,
+            platform,
+            index,
+            str(outcome.get("stdout") or ""),
+            "",
+            history,
+            report_dir,
+        )
+        rec["finished_at"] = batch_finished
+        if rec["returncode"] == 0 and not rec["skipped_cooldown"]:
+            succeeded_count += 1
+        records.append(rec)
+
+    if batch_result.get("tripped"):
+        reason = str(batch_result.get("tripped_reason") or "risk_control")
+        guard = record_platform_risk_failure(
+            platform,
+            reason,
+            data_dir=data_dir,
+            threshold=1,
+        )
+        if guard.get("newly_tripped"):
+            notify_platform_cooldown(
+                platform,
+                reason,
+                guard.get("cooldown_until"),
+                data_dir=data_dir,
+                context=f"daily crawl {succeeded_count}/{len(indexed_targets)} OK",
+            )
+    elif succeeded_count > 0:
+        record_platform_success(platform, data_dir=data_dir)
+
+    return records
+
+
+def run_crawler_target(
+    target: dict,
+    history: set[str],
+    index: int,
+    debug_port: int | None,
+    report_dir: Path,
+    data_dir: Path,
+    timeout_seconds: int,
+    debug: bool,
+) -> dict:
+    profile_url = target["profile_url"]
+    platform = target.get("platform") or classify_social_url(profile_url)
+    record = _build_base_record(target, platform, index, debug_port)
+    start = time.monotonic()
+
+    if not platform:
+        record["unsupported"] = True
+        record["error"] = f"Unsupported link. Supported: {SUPPORTED_SOCIAL_LABEL}"
+        record["finished_at"] = local_timestamp()
+        return record
+
+    scan_limit = default_scan_limit()
+    command = crawler_command(
+        profile_url,
+        timeout_seconds,
+        debug_port=debug_port,
+        debug=debug,
+        scan_limit=scan_limit,
+    )
+    record["command"] = command
+    env = os.environ.copy()
+    env["SOCIAL_PROFILE_URL"] = profile_url
+    env["DATA_DIR"] = str(data_dir)
+    env["TELEGRAM_SEND_MEDIA"] = "false"
+    env["CRAWLER_HISTORY_IDS"] = "\n".join(sorted(history))
+
+    if platform in {"tiktok", "douyin"} or timeout_seconds <= 0:
+        hard_timeout = None
+    elif platform in {"youtube", "bilibili"}:
+        hard_timeout = timeout_seconds * max(1, scan_limit) + 60
+    else:
+        hard_timeout = timeout_seconds + 30
+
+    stdout = ""
+    stderr = ""
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=PROJECT_DIR,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=hard_timeout,
+        )
+        stdout = completed.stdout or ""
+        stderr = completed.stderr or ""
+        record["returncode"] = completed.returncode
+    except subprocess.TimeoutExpired as error:
+        stdout = subprocess_output_text(error.stdout)
+        stderr = subprocess_output_text(error.stderr)
+        record["timed_out"] = True
+        record["returncode"] = 124
+        record["error"] = f"Crawler hard-timeout after {hard_timeout} seconds"
+
+    _populate_record_from_output(
+        record, target, platform, index, stdout, stderr, history, report_dir
+    )
     record["finished_at"] = local_timestamp()
     record["duration_seconds"] = round(time.monotonic() - start, 3)
     return record
@@ -647,8 +847,36 @@ def execute_crawl_plan(
             }
         )
 
+    use_shared_session = os.environ.get("CRAWLER_SHARED_SESSION", "true").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+    direct_batches: dict[str, list[tuple[int, dict]]] = {}
+    subprocess_targets: list[tuple[int, dict]] = []
+    for index, target in enumerate(targets):
+        plat = str(target.get("platform") or classify_social_url(target.get("profile_url", "")))
+        if use_shared_session and plat in DIRECT_API_BATCH_PLATFORMS:
+            direct_batches.setdefault(plat, []).append((index, target))
+        else:
+            subprocess_targets.append((index, target))
+
+    for plat, indexed_batch in direct_batches.items():
+        records.extend(
+            run_direct_api_batch(
+                plat,
+                indexed_batch,
+                history_ids,
+                report_dir,
+                data_path,
+                timeout_seconds,
+                debug,
+            )
+        )
+
     if worker_count <= 1:
-        for index, target in enumerate(targets):
+        for index, target in subprocess_targets:
             records.append(
                 run_crawler_target(
                     target,
@@ -661,7 +889,7 @@ def execute_crawl_plan(
                     debug,
                 )
             )
-    else:
+    elif subprocess_targets:
         with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
             futures = [
                 executor.submit(
@@ -675,12 +903,13 @@ def execute_crawl_plan(
                     timeout_seconds,
                     debug,
                 )
-                for index, target in enumerate(targets)
+                for index, target in subprocess_targets
             ]
             for future in concurrent.futures.as_completed(futures):
                 records.append(future.result())
 
     sorted_records = sorted(records, key=lambda item: item["index"])
+    record_crawl_cadence_results(sorted_records, data_dir=data_path)
     items = [item for record in sorted_records for item in record.get("items", [])]
     report_path = write_crawl_report(report_dir, sorted_records, items)
     return {

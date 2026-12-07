@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from feedcrawler import delivery, manage_crawl
+from feedcrawler import account_sample_sender, delivery, manage_crawl
 
 
 class TelegramMessageTest(unittest.TestCase):
@@ -82,8 +82,8 @@ class TelegramMessageTest(unittest.TestCase):
 
         self.assertIn("<b>Content</b>", message)
         self.assertIn("Demo &lt;Title&gt;\n\nCreator caption", message)
-        self.assertIn("<b>Nguồn</b>", message)
-        self.assertIn("Bài post: https://www.youtube.com/watch?v=abc12345678", message)
+        self.assertIn("<b>Source</b>", message)
+        self.assertIn("Post: https://www.youtube.com/watch?v=abc12345678", message)
         self.assertIn('<a href="https://www.youtube.com/@demo">Demo Channel</a>', message)
 
     def test_build_telegram_message_compacts_blank_content_lines(self):
@@ -218,6 +218,41 @@ class TelegramMessageTest(unittest.TestCase):
             sender=lambda _items: {"sent": [], "failed": []},
         )
         self.assertIn("Missing or incomplete Bilibili media", result["failed"][0]["error"])
+
+    def test_build_telegram_message_renders_low_quality_warning_when_present(self):
+        with_warning = delivery.build_telegram_message(
+            {
+                "content": "Demo video",
+                "post_url": "https://www.tiktok.com/@demo/video/1",
+                "low_quality_warning": "Chỉ đạt 576x1024 (576p < 720p) · nguồn tối đa 576p.",
+            }
+        )
+        self.assertIn("<b>⚠️ Chất lượng video (&lt; 720p)</b>", with_warning)
+        self.assertIn("576x1024 (576p &lt; 720p)", with_warning)
+
+        without_warning = delivery.build_telegram_message(
+            {
+                "content": "Demo HD video",
+                "post_url": "https://www.tiktok.com/@demo/video/2",
+            }
+        )
+        self.assertNotIn("Chất lượng video", without_warning)
+
+    def test_sample_post_caption_includes_low_quality_warning(self):
+        caption = account_sample_sender.build_sample_post_caption(
+            {"display_name": "Creator", "handle": "demo"},
+            {
+                "post_url": "https://www.tiktok.com/@demo/video/1",
+                "caption": "Hello",
+                "_low_quality_warning": "Chỉ đạt 540x960 (540p < 720p).",
+            },
+            index=1,
+            total=2,
+            reason="newest",
+        )
+        self.assertIn("⚠️ Chất lượng (&lt; 720p):", caption)
+        self.assertIn("540x960", caption)
+
 
 if __name__ == "__main__":
     unittest.main()

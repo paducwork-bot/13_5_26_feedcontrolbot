@@ -9,7 +9,11 @@ class IngestionPipelineTest(unittest.TestCase):
             ("facebook", "https://www.facebook.com/groups/demo/posts/123", "123"),
             ("instagram", "https://www.instagram.com/reel/ABC123/", "ABC123"),
             ("youtube", "https://www.youtube.com/shorts/NgDFMAvC5XI", "NgDFMAvC5XI"),
-            ("tiktok", "https://www.tiktok.com/@demo/video/7638071675300498705", "7638071675300498705"),
+            (
+                "tiktok",
+                "https://www.tiktok.com/@demo/video/7638071675300498705",
+                "7638071675300498705",
+            ),
         ]
         for platform, url, expected in cases:
             with self.subTest(url=url):

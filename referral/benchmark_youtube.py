@@ -136,12 +136,8 @@ def trial(method, sample, output):
     )
     checks = validate(output, duration)
     row["validation"] = checks
-    row["success"] = bool(
-        row["success"] and not timed_out and any(c["valid"] for c in checks)
-    )
-    (output / "result.json").write_text(
-        json.dumps(row, ensure_ascii=False, indent=2) + "\n"
-    )
+    row["success"] = bool(row["success"] and not timed_out and any(c["valid"] for c in checks))
+    (output / "result.json").write_text(json.dumps(row, ensure_ascii=False, indent=2) + "\n")
     return row
 
 
@@ -187,9 +183,7 @@ def main():
                 ),
                 flush=True,
             )
-    (run / "results.json").write_text(
-        json.dumps(results, ensure_ascii=False, indent=2) + "\n"
-    )
+    (run / "results.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
 
 
 if __name__ == "__main__":

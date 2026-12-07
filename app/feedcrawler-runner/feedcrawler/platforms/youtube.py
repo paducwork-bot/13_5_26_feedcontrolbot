@@ -18,6 +18,9 @@ from pathlib import Path
 
 from feedcrawler.cdp import CDPClient
 from feedcrawler.chrome import (
+    DEFAULT_RUNTIME_TEMP_DIR,
+)
+from feedcrawler.chrome import (
     cleanup_runtime_profile as _cleanup_runtime_profile,
 )
 from feedcrawler.chrome import (
@@ -49,6 +52,12 @@ from feedcrawler.ingestion import (
 from feedcrawler.ingestion import (
     print_ingestion_plan as _print_ingestion_plan,
 )
+from feedcrawler.media_quality import (
+    build_low_quality_warning,
+    is_below_min_quality,
+    notify_low_video_quality,
+    probe_video_quality,
+)
 from feedcrawler.paths import post_output_dir as _post_output_dir
 from feedcrawler.paths import write_crawl_marker as _write_crawl_marker
 
@@ -57,7 +66,7 @@ CHANNEL_URL = "https://www.youtube.com/@HiHi_Review"
 DEBUG_PORT = 9226
 CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
-CHROME_RUNTIME_TEMP_DIR = "/Volumes/WD_BLACK/System/Temp"
+CHROME_RUNTIME_TEMP_DIR = DEFAULT_RUNTIME_TEMP_DIR
 
 
 def terminate_browser_process(browser_process):
@@ -435,6 +444,10 @@ def write_metadata_file(output_dir, metadata):
         f"Channel: {metadata.get('channel', '')}",
         f"Channel URL: {metadata.get('channel_url', '')}",
         f"Channel tab URL: {metadata.get('channel_tab_url', '')}",
+        f"Published at: {metadata.get('published_at', '')}",
+        f"Views: {'' if metadata.get('views') is None else metadata.get('views')}",
+        f"Likes: {'' if metadata.get('likes') is None else metadata.get('likes')}",
+        f"Comments: {'' if metadata.get('comments') is None else metadata.get('comments')}",
         f"Download backend: {metadata.get('download_backend', '')}",
         f"Subtitle backend: {metadata.get('subtitle_backend', '')}",
         f"Subtitle status: {metadata.get('subtitle_status', '')}",
@@ -544,6 +557,8 @@ def is_valid_media_file(path, expected_duration=None):
                 "-v",
                 "error",
                 "-xerror",
+                "-t",
+                "30",
                 "-i",
                 str(path),
                 "-map",
@@ -704,6 +719,27 @@ def build_video_url(info):
     return ""
 
 
+def _youtube_download_timeout() -> int:
+    raw = os.environ.get("YOUTUBE_DOWNLOAD_TIMEOUT_SECONDS", "600").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return 600
+    return max(60, min(value, 3600))
+
+
+def _resolve_cookies_file(platform: str = "youtube", cookies_file: str | None = None) -> str | None:
+    candidates = [cookies_file]
+    if str(platform or "").strip().lower() == "bilibili":
+        candidates.append(os.environ.get("BILIBILI_COOKIES_FILE"))
+    candidates.append(os.environ.get("YT_DLP_COOKIES_FILE"))
+    for raw in candidates:
+        text = str(raw or "").strip()
+        if text and os.path.isfile(text):
+            return text
+    return None
+
+
 def _downloader_args(
     backend,
     command,
@@ -712,6 +748,7 @@ def _downloader_args(
     stem,
     subtitles=False,
     subtitle_languages="en,vi",
+    cookies_file=None,
 ):
     args = [
         *command,
@@ -730,6 +767,8 @@ def _downloader_args(
     ]
     if backend == "yt-dlp" and shutil.which("node"):
         args.extend(["--js-runtimes", "node"])
+    if cookies_file:
+        args.extend(["--cookies", str(cookies_file)])
     if subtitles:
         args.remove("--no-warnings")
         args.extend(["--skip-download", "--sub-format", "vtt/srt"])
@@ -738,27 +777,52 @@ def _downloader_args(
         else:
             args.extend(["--write-sub", "--write-auto-sub", "--sub-lang", subtitle_languages])
     else:
-        # Portrait Shorts use their width as the 1080p quality axis.
-        axis = "width" if "/shorts/" in video_url else "height"
-        quality = f"[{axis}<=1080]"
-        formats = (
-            f"bestvideo{quality}[vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
-            f"best{quality}[vcodec^=avc1][acodec^=mp4a]"
-        )
+        # Always pull highest available video + highest available audio (no 1080p/codec cap).
+        # Format-sort prioritizes resolution, FPS, HDR, video bitrate, and audio bitrate,
+        # breaking exact ties in favor of MP4/M4A.
+        formats = "bestvideo+bestaudio/best"
         args.extend(["--format", formats, "--merge-output-format", "mp4"])
+        if backend == "yt-dlp":
+            args.extend(["--format-sort", "res,fps,hdr:12,vbr,abr,ext:mp4:m4a"])
     args.extend(["--", video_url])
     return args
 
 
-def _run_backend_download(backend, command, video_url, output_dir, stem, expected_duration=None):
-    run_command(_downloader_args(backend, command, video_url, output_dir, stem), timeout=120)
+def _run_backend_download(
+    backend,
+    command,
+    video_url,
+    output_dir,
+    stem,
+    expected_duration=None,
+    cookies_file=None,
+):
+    run_command(
+        _downloader_args(
+            backend,
+            command,
+            video_url,
+            output_dir,
+            stem,
+            cookies_file=cookies_file,
+        ),
+        timeout=_youtube_download_timeout(),
+    )
     path = os.path.join(output_dir, stem + ".mp4")
     if not is_valid_media_file(path, expected_duration):
         raise RuntimeError(f"{backend} completed without a valid audio/video MP4")
     return path
 
 
-def _run_subtitle_download(backend, command, video_url, output_dir, stem, languages):
+def _run_subtitle_download(
+    backend,
+    command,
+    video_url,
+    output_dir,
+    stem,
+    languages,
+    cookies_file=None,
+):
     error = ""
     try:
         process = run_command(
@@ -770,6 +834,7 @@ def _run_subtitle_download(backend, command, video_url, output_dir, stem, langua
                 stem,
                 subtitles=True,
                 subtitle_languages=languages,
+                cookies_file=cookies_file,
             ),
             timeout=30,
         )
@@ -793,12 +858,26 @@ def _run_subtitle_download(backend, command, video_url, output_dir, stem, langua
     return files, error
 
 
-def download_youtube_media(video_url, output_dir, title, video_id, video_info=None):
+def download_youtube_media(
+    video_url,
+    output_dir,
+    title,
+    video_id,
+    video_info=None,
+    *,
+    platform=None,
+    cookies_file=None,
+    profile_url="",
+):
     os.makedirs(output_dir, exist_ok=True)
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise RuntimeError("YouTube downloads require ffmpeg and ffprobe")
     stem = "video"
     video_info = video_info or {}
+    effective_platform = str(
+        platform or ("bilibili" if "bilibili.com" in str(video_url).lower() else "youtube")
+    ).lower()
+    effective_cookies = _resolve_cookies_file(effective_platform, cookies_file)
     languages = ["en", "vi"]
     original = str(video_info.get("language") or "")
     if re.fullmatch(r"[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]+)*", original) and original not in languages:
@@ -810,6 +889,7 @@ def download_youtube_media(video_url, output_dir, title, video_id, video_info=No
         # into the next attempt or be discovered by Telegram delivery.
         with tempfile.TemporaryDirectory(prefix=".youtube-", dir=output_dir) as staging:
             try:
+                dl_kwargs = {"cookies_file": effective_cookies} if effective_cookies else {}
                 media = _run_backend_download(
                     backend,
                     command,
@@ -817,17 +897,40 @@ def download_youtube_media(video_url, output_dir, title, video_id, video_info=No
                     staging,
                     stem,
                     video_info.get("duration"),
+                    **dl_kwargs,
                 )
             except Exception as error:
                 errors.append(f"{backend}: {redact_url(error, video_url)}")
                 continue
             destination = os.path.join(output_dir, "video.mp4")
             os.replace(media, destination)
+            quality = probe_video_quality(destination)
+            low_quality_warning = ""
+            if is_below_min_quality(quality):
+                low_quality_warning = build_low_quality_warning(
+                    platform=effective_platform,
+                    quality=quality,
+                )
+                notify_low_video_quality(
+                    platform=effective_platform,
+                    post_id=str(video_id),
+                    quality=quality,
+                    warning_text=low_quality_warning,
+                    post_url=str(video_url),
+                    profile_url=str(profile_url or ""),
+                )
             subtitle_files = []
             subtitle_error = ""
             try:
+                sub_kwargs = {"cookies_file": effective_cookies} if effective_cookies else {}
                 sidecars, subtitle_error = _run_subtitle_download(
-                    backend, command, video_url, staging, stem, ",".join(languages)
+                    backend,
+                    command,
+                    video_url,
+                    staging,
+                    stem,
+                    ",".join(languages),
+                    **sub_kwargs,
                 )
                 for sidecar in sidecars:
                     dest = os.path.join(output_dir, os.path.basename(sidecar))
@@ -838,6 +941,8 @@ def download_youtube_media(video_url, output_dir, title, video_id, video_info=No
             return {
                 "backend": backend,
                 "files": [destination],
+                "quality": quality,
+                "low_quality_warning": low_quality_warning,
                 "subtitle_files": subtitle_files,
                 "subtitle_backend": backend,
                 "subtitle_status": (
@@ -854,6 +959,20 @@ def download_youtube_media(video_url, output_dir, title, video_id, video_info=No
 
 
 def build_metadata(channel_url, channel_tab_url, video_info, video_url):
+    upload_date = str(video_info.get("upload_date") or "").strip()
+    raw_ts = video_info.get("timestamp")
+    published_at = ""
+    if raw_ts is not None:
+        try:
+            published_at = (
+                datetime.datetime.fromtimestamp(int(raw_ts), tz=datetime.UTC)
+                .isoformat(timespec="seconds")
+                .replace("+00:00", "Z")
+            )
+        except (TypeError, ValueError, OSError):
+            published_at = ""
+    if not published_at and len(upload_date) == 8 and upload_date.isdigit():
+        published_at = f"{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:8]}"
     return {
         "title": video_info.get("title", ""),
         "id": video_info.get("id", ""),
@@ -861,7 +980,11 @@ def build_metadata(channel_url, channel_tab_url, video_info, video_url):
         "channel": video_info.get("channel") or video_info.get("uploader") or "",
         "channel_url": channel_url,
         "channel_tab_url": channel_tab_url,
-        "upload_date": video_info.get("upload_date", ""),
+        "upload_date": upload_date,
+        "published_at": published_at,
+        "views": video_info.get("view_count"),
+        "likes": video_info.get("like_count"),
+        "comments": video_info.get("comment_count"),
         "duration": video_info.get("duration", ""),
         "description": video_info.get("description", ""),
         "download_backend": "",
@@ -985,6 +1108,10 @@ def _write_youtube_status(output_dir, profile_url, post_id, status, result=None)
         subtitle_files=[os.path.basename(path) for path in result.get("subtitle_files", [])],
         subtitle_status=result.get("subtitle_status", "not_started"),
     )
+    if isinstance(result.get("quality"), dict):
+        payload["quality"] = result["quality"]
+    if result.get("low_quality_warning"):
+        payload["low_quality_warning"] = str(result["low_quality_warning"])
     write_json(marker, payload)
 
 
@@ -1052,6 +1179,8 @@ def _crawl_yt_video_in_session(
             metadata.get("title", "youtube_video"),
             post_id,
             video_info=video_info,
+            platform="youtube",
+            profile_url=profile_url,
         )
         metadata.update(
             {

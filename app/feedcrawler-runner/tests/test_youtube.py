@@ -52,27 +52,131 @@ class YouTubeCrawlerTest(unittest.TestCase):
             with self.subTest(backend=backend):
                 args = yt._downloader_args(backend, command, URL, "/tmp", "video")
                 fmt = args[args.index("--format") + 1]
-                self.assertIn("height<=1080", fmt)
-                self.assertIn("vcodec^=avc1", fmt)
-                self.assertIn("acodec^=mp4a", fmt)
-                self.assertFalse(fmt.endswith("/best"))
-                args = yt._downloader_args(
+                self.assertEqual(fmt, "bestvideo+bestaudio/best")
+                self.assertNotIn("height<=1080", fmt)
+                self.assertNotIn("vcodec^=avc1", fmt)
+                self.assertNotIn("acodec^=mp4a", fmt)
+                self.assertIn("--merge-output-format", args)
+                self.assertEqual(args[args.index("--merge-output-format") + 1], "mp4")
+                if backend == "yt-dlp":
+                    self.assertIn("--format-sort", args)
+                    self.assertEqual(
+                        args[args.index("--format-sort") + 1],
+                        "res,fps,hdr:12,vbr,abr,ext:mp4:m4a",
+                    )
+                else:
+                    self.assertNotIn("--format-sort", args)
+
+                shorts_args = yt._downloader_args(
                     backend,
                     command,
                     "https://www.youtube.com/shorts/k5Z7sFwFF7Q",
                     "/tmp",
                     "video",
                 )
-                self.assertIn("width<=1080", args[args.index("--format") + 1])
-                args = yt._downloader_args(backend, command, URL, "/tmp", "video", True)
-                self.assertIn("--skip-download", args)
-                self.assertNotIn("--format", args)
-                self.assertIn("en,vi", args)
-                self.assertNotIn("all,-live_chat", args)
+                self.assertEqual(
+                    shorts_args[shorts_args.index("--format") + 1],
+                    "bestvideo+bestaudio/best",
+                )
+                sub_args = yt._downloader_args(backend, command, URL, "/tmp", "video", True)
+                self.assertIn("--skip-download", sub_args)
+                self.assertNotIn("--format", sub_args)
+                self.assertIn("en,vi", sub_args)
+                self.assertNotIn("all,-live_chat", sub_args)
                 self.assertIn(
                     "--write-auto-subs" if backend == "yt-dlp" else "--write-auto-sub",
-                    args,
+                    sub_args,
                 )
+
+    def test_bilibili_cookies_file_is_forwarded_to_downloader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cookie_file = Path(tmp) / "bili.txt"
+            cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            with mock.patch.dict("os.environ", {"BILIBILI_COOKIES_FILE": str(cookie_file)}):
+                resolved = yt._resolve_cookies_file(platform="bilibili")
+                self.assertEqual(resolved, str(cookie_file))
+                args = yt._downloader_args(
+                    "yt-dlp",
+                    ["yt-dlp"],
+                    "https://www.bilibili.com/video/BV123abc",
+                    tmp,
+                    "video",
+                    cookies_file=resolved,
+                )
+        self.assertIn("--cookies", args)
+        self.assertEqual(args[args.index("--cookies") + 1], str(cookie_file))
+
+    def test_download_youtube_media_probes_and_notifies_below_720p(self):
+        def fake_run(args, **kwargs):
+            stage = Path(args[args.index("--output") + 1]).parent
+            if "--skip-download" not in args:
+                (stage / "video.mp4").write_bytes(b"low-res-video")
+            return success()
+
+        probe_360 = {
+            "width": 640,
+            "height": 360,
+            "short_side": 360,
+            "long_side": 640,
+            "video_codec": "avc1",
+            "video_bitrate_kbps": 450,
+            "audio_codec": "aac",
+            "audio_bitrate_kbps": 96,
+            "has_audio": True,
+            "duration_sec": 30.0,
+            "size_bytes": 13,
+        }
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.object(yt, "find_youtube_downloaders", return_value=BACKENDS[:1]),
+            mock.patch.object(yt, "run_command", side_effect=fake_run),
+            mock.patch.object(yt, "is_valid_media_file", return_value=True),
+            mock.patch.object(yt, "probe_video_quality", return_value=probe_360),
+            mock.patch.object(yt, "notify_low_video_quality") as notify_mock,
+        ):
+            result = yt.download_youtube_media(
+                "https://www.bilibili.com/video/BV123abc",
+                temp,
+                "Demo",
+                "BV123abc",
+                platform="bilibili",
+                profile_url="https://space.bilibili.com/1",
+            )
+            self.assertEqual(result["quality"]["short_side"], 360)
+            self.assertIn("BILIBILI_COOKIES_FILE", result["low_quality_warning"])
+            notify_mock.assert_called_once()
+            self.assertEqual(notify_mock.call_args.kwargs["platform"], "bilibili")
+            self.assertEqual(notify_mock.call_args.kwargs["post_id"], "BV123abc")
+
+    def test_is_valid_media_file_limits_ffmpeg_decode_to_30s(self):
+        seen_cmds = []
+
+        def fake_subproc(cmd, **kwargs):
+            seen_cmds.append(cmd)
+            if "ffprobe" in cmd[0]:
+                stdout = json.dumps(
+                    {
+                        "streams": [
+                            {"codec_type": "video", "width": 1920, "height": 1080},
+                            {"codec_type": "audio"},
+                        ],
+                        "format": {"duration": "3600.0"},
+                    }
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout, "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.object(yt, "run_command", side_effect=fake_subproc),
+        ):
+            media = Path(temp) / "video.mp4"
+            media.write_bytes(b"video-bytes")
+            self.assertTrue(yt.is_valid_media_file(media))
+
+        ffmpeg_cmd = next(cmd for cmd in seen_cmds if "ffmpeg" in cmd[0])
+        self.assertIn("-t", ffmpeg_cmd)
+        self.assertEqual(ffmpeg_cmd[ffmpeg_cmd.index("-t") + 1], "30")
 
     def test_primary_failure_uses_clean_fallback_staging(self):
         stages = []

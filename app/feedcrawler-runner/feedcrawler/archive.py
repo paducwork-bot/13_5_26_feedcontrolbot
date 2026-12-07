@@ -1,4 +1,5 @@
-"""Content-addressed local retention before delivered staging files are removed."""
+"""Content-addressed local retention helper (relative-path safe, warehouse-compatible)."""
+
 from __future__ import annotations
 
 import hashlib
@@ -19,6 +20,27 @@ def checksum(path):
     return digest.hexdigest()
 
 
+def _resolve_blob_path(root: Path, data: dict) -> Path | None:
+    relpath = data.get("relpath")
+    if relpath:
+        candidate = (root / relpath).resolve()
+        if candidate.is_file():
+            return candidate
+    raw_path = data.get("path")
+    if raw_path:
+        candidate = Path(raw_path)
+        if not candidate.is_absolute():
+            candidate = (root / candidate).resolve()
+        if candidate.is_file():
+            return candidate
+    digest = str(data.get("sha256") or "")
+    if len(digest) >= 2:
+        matches = list((root / digest[:2]).glob(f"{digest}.*"))
+        if matches:
+            return matches[0].resolve()
+    return None
+
+
 def retain_delivery(result, data_dir=None):
     data = runner_data_dir(data_dir)
     root = Path(os.environ.get("MEDIA_ARCHIVE_DIR") or data / "_archive").resolve()
@@ -35,7 +57,8 @@ def retain_delivery(result, data_dir=None):
             if not source.is_file():
                 raise FileNotFoundError("archive_source_missing")
             digest = checksum(source)
-            target = root / digest[:2] / (digest + source.suffix.lower())
+            relpath = f"{digest[:2]}/{digest}{source.suffix.lower()}"
+            target = root / relpath
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.exists():
                 if shutil.disk_usage(root).free < source.stat().st_size + 1024**3:
@@ -53,25 +76,36 @@ def retain_delivery(result, data_dir=None):
                     Path(tmp).unlink(missing_ok=True)
             if checksum(target) != digest:
                 raise OSError("archive_checksum_mismatch")
-            record = {"sha256": digest, "size_bytes": source.stat().st_size, "path": str(target), "history_id": post.get("video_id"), "profile_url": post.get("profile_url"), "telegram_message_ids": post.get("telegram_message_ids", []), "telegram_fidelity": "unverified"}
+            stored_record = {
+                "sha256": digest,
+                "size_bytes": source.stat().st_size,
+                "relpath": relpath,
+                "history_id": post.get("video_id"),
+                "profile_url": post.get("profile_url"),
+                "telegram_message_ids": post.get("telegram_message_ids", []),
+                "telegram_fidelity": "unverified",
+            }
             # Each delivery keeps its own references even when bytes are shared.
-            ref = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+            ref = hashlib.sha256(json.dumps(stored_record, sort_keys=True).encode()).hexdigest()
             meta = root / "records" / f"{ref}.json"
             meta.parent.mkdir(exist_ok=True)
-            with meta.open("w") as file:
-                json.dump(record, file, indent=2)
+            with meta.open("w", encoding="utf-8") as file:
+                json.dump(stored_record, file, indent=2)
                 file.flush()
                 os.fsync(file.fileno())
-            retained.append(record)
+            runtime_record = dict(stored_record)
+            runtime_record["path"] = str(target)
+            retained.append(runtime_record)
     return retained
 
 
 def verify_archive(root):
+    archive_root = Path(root).resolve()
     errors = []
-    for record in (Path(root) / "records").glob("*.json"):
-        data = json.loads(record.read_text())
-        path = Path(data["path"])
-        if not path.is_file():
+    for record in (archive_root / "records").glob("*.json"):
+        data = json.loads(record.read_text(encoding="utf-8"))
+        path = _resolve_blob_path(archive_root, data)
+        if not path or not path.is_file():
             errors.append({"record": str(record), "status": "missing"})
         elif path.stat().st_size != data["size_bytes"] or checksum(path) != data["sha256"]:
             errors.append({"record": str(record), "status": "corrupt"})
@@ -79,8 +113,12 @@ def verify_archive(root):
 
 
 def restore(record_path, destination):
-    data = json.loads(Path(record_path).read_text())
-    source = Path(data["path"])
+    rec = Path(record_path).resolve()
+    archive_root = rec.parent.parent
+    data = json.loads(rec.read_text(encoding="utf-8"))
+    source = _resolve_blob_path(archive_root, data)
+    if not source or not source.is_file():
+        raise FileNotFoundError("archive_blob_missing")
     if checksum(source) != data["sha256"]:
         raise OSError("archive_checksum_mismatch")
     # Exclusive creation prevents an operator restore from overwriting another file.

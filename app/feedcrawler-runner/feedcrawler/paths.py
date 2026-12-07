@@ -64,9 +64,7 @@ def post_hash_id(text: str, prefix: str = "post_hash") -> str:
 
 def social_profile_dir(base_dir: str | Path, platform: str, profile_url: str) -> Path:
     return (
-        Path(base_dir)
-        / sanitize_path_part(platform, "social")
-        / profile_key_from_url(profile_url)
+        Path(base_dir) / sanitize_path_part(platform, "social") / profile_key_from_url(profile_url)
     )
 
 

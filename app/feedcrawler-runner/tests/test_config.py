@@ -22,7 +22,9 @@ class RunnerConfigTest(unittest.TestCase):
         self.assertEqual(runner_path("data"), (RUNNER_ROOT / "data").resolve())
 
     def test_explicit_data_dir_overrides_default(self):
-        self.assertEqual(runner_data_dir("/tmp/feedcrawler-data"), runner_path("/tmp/feedcrawler-data"))
+        self.assertEqual(
+            runner_data_dir("/tmp/feedcrawler-data"), runner_path("/tmp/feedcrawler-data")
+        )
 
     def test_default_chrome_profile_is_repo_local(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -32,7 +34,10 @@ class RunnerConfigTest(unittest.TestCase):
             )
 
     def test_relative_chrome_profile_is_resolved_from_repo_root(self):
-        self.assertEqual(runner_chrome_profile_dir(".chrome-profile-run"), (REPO_ROOT / ".chrome-profile-run").resolve())
+        self.assertEqual(
+            runner_chrome_profile_dir(".chrome-profile-run"),
+            (REPO_ROOT / ".chrome-profile-run").resolve(),
+        )
 
     def test_chrome_profile_mode_defaults_to_original(self):
         with patch.dict(os.environ, {}, clear=True):

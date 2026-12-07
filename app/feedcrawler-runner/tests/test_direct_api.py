@@ -182,6 +182,160 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
                     )
         self.assertEqual(count, 1)
 
+    async def test_slow_mirror_fails_over_to_fast_host_and_skips_slow_redirects(self):
+        requested_urls = []
+        clock = [0.0]
+
+        class TimedStream(httpx.AsyncByteStream):
+            def __init__(self, chunks, step_sec):
+                self.chunks = chunks
+                self.step_sec = step_sec
+
+            async def __aiter__(self):
+                for chunk in self.chunks:
+                    clock[0] += self.step_sec
+                    yield chunk
+
+        def respond(request):
+            requested_urls.append(str(request.url))
+            if request.url.host == "www.douyin.com":
+                return httpx.Response(
+                    302, headers={"location": "https://v5-hl-mly-ov.zjcdn.com/slow-redir"}
+                )
+            if request.url.host == "v5-hl-mly-ov.zjcdn.com":
+                # 10 bytes over 7s -> way below 512 KB/s with 100MB remaining.
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "video/mp4", "content-length": "100000000"},
+                    stream=TimedStream([b"0123456789", b"never-read"], step_sec=7.0),
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "video/mp4", "content-length": "9"},
+                stream=TimedStream([b"fastvideo"], step_sec=0.1),
+            )
+
+        plan_item = PlannedItem(
+            name="video.mp4",
+            kind="video",
+            mirrors=(
+                "https://v5-hl-mly-ov.zjcdn.com/slow1",
+                "https://v5-hl-mly-ov.zjcdn.com/slow2",
+                "https://www.douyin.com/redir",
+                "https://v5-dy-ov-experiment.zjcdn.com/fast",
+            ),
+            accept=("video/",),
+            max_bytes=200_000_000,
+        )
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.object(api, "validate_media", new_callable=mock.AsyncMock),
+            mock.patch.object(api.time, "monotonic", side_effect=lambda: clock[0]),
+        ):
+            dest = Path(temp) / "video.mp4"
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                await api.transfer_file(client, "douyin", identity(), plan_item, dest)
+            self.assertEqual(dest.read_bytes(), b"fastvideo")
+
+        self.assertEqual(
+            requested_urls,
+            [
+                "https://v5-hl-mly-ov.zjcdn.com/slow1",
+                "https://www.douyin.com/redir",
+                "https://v5-dy-ov-experiment.zjcdn.com/fast",
+            ],
+        )
+
+    async def test_slow_mirror_falls_back_when_fast_host_errors(self):
+        calls = []
+        clock = [0.0]
+
+        class TimedStream(httpx.AsyncByteStream):
+            def __init__(self, chunks, step_sec):
+                self.chunks = chunks
+                self.step_sec = step_sec
+
+            async def __aiter__(self):
+                for chunk in self.chunks:
+                    clock[0] += self.step_sec
+                    yield chunk
+
+        def respond(request):
+            calls.append(request.url.host)
+            if request.url.host == "v5-dy-ov-experiment.zjcdn.com":
+                return httpx.Response(403, headers={"content-type": "text/plain"})
+            return httpx.Response(
+                200,
+                headers={"content-type": "video/mp4", "content-length": "10"},
+                stream=TimedStream([b"12345", b"67890"], step_sec=7.0),
+            )
+
+        plan_item = PlannedItem(
+            name="video.mp4",
+            kind="video",
+            mirrors=(
+                "https://v5-hl-mly-ov.zjcdn.com/slow",
+                "https://v5-dy-ov-experiment.zjcdn.com/denied",
+            ),
+            accept=("video/",),
+            max_bytes=100,
+        )
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.object(api, "validate_media", new_callable=mock.AsyncMock),
+            mock.patch.object(api.time, "monotonic", side_effect=lambda: clock[0]),
+        ):
+            dest = Path(temp) / "video.mp4"
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                await api.transfer_file(client, "douyin", identity(), plan_item, dest)
+            self.assertEqual(dest.read_bytes(), b"1234567890")
+
+        self.assertEqual(
+            calls,
+            [
+                "v5-hl-mly-ov.zjcdn.com",
+                "v5-dy-ov-experiment.zjcdn.com",
+                "v5-hl-mly-ov.zjcdn.com",
+            ],
+        )
+
+    async def test_single_host_never_aborts_slow_mirror(self):
+        calls = 0
+        clock = [0.0]
+
+        class TimedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for chunk in (b"12345", b"67890"):
+                    clock[0] += 8.0
+                    yield chunk
+
+        def respond(request):
+            nonlocal calls
+            calls += 1
+            return httpx.Response(
+                200,
+                headers={"content-type": "video/mp4", "content-length": "10"},
+                stream=TimedStream(),
+            )
+
+        plan_item = PlannedItem(
+            name="video.mp4",
+            kind="video",
+            mirrors=("https://v5-hl-mly-ov.zjcdn.com/only",),
+            accept=("video/",),
+            max_bytes=100,
+        )
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.object(api, "validate_media", new_callable=mock.AsyncMock),
+            mock.patch.object(api.time, "monotonic", side_effect=lambda: clock[0]),
+        ):
+            dest = Path(temp) / "video.mp4"
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                await api.transfer_file(client, "douyin", identity(), plan_item, dest)
+            self.assertEqual(dest.read_bytes(), b"1234567890")
+        self.assertEqual(calls, 1)
+
 
 class ClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_refused_profile_uses_sdk_and_retains_browser_identity(self):
@@ -340,6 +494,308 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             api.safe_error(RuntimeError("https://cdn.invalid?token=secret")), "RuntimeError"
         )
+
+    def test_browser_wait_for_identity_polls_until_shortlink_and_tiktok_cookies_ready(self):
+        session = api.BrowserSession("tiktok", "https://vt.tiktok.com/demo", None)
+        not_ready = api.Identity(
+            "tiktok",
+            api.Fingerprint(browser_family=api.BrowserFamily.CHROME, device_id=None),
+            {},
+        )
+        ready = api.Identity(
+            "tiktok",
+            api.Fingerprint(browser_family=api.BrowserFamily.CHROME, device_id="123456"),
+            {"tt_chain_token": "tok"},
+        )
+        calls = 0
+
+        def fake_read():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                session.resolved_url = "https://vt.tiktok.com/demo"
+                return not_ready
+            if calls == 2:
+                session.resolved_url = "https://www.tiktok.com/@demo/video/1"
+                return not_ready
+            session.resolved_url = "https://www.tiktok.com/@demo/video/1"
+            return ready
+
+        session.read_identity = fake_read
+        with mock.patch.object(api.time, "sleep"):
+            result = session._wait_for_identity(min_wait=0.0, max_wait=5.0)
+        self.assertEqual(calls, 3)
+        self.assertEqual(result.fingerprint.device_id, "123456")
+
+    async def test_tiktok_open_reports_session_not_ready_without_name_error(self):
+        client = api.DirectClient("tiktok", "https://vt.tiktok.com/demo", None)
+        missing_token = api.Identity(
+            "tiktok",
+            api.Fingerprint(browser_family=api.BrowserFamily.CHROME, device_id=None),
+            {},
+        )
+        client.browser.open = mock.Mock(return_value=missing_token)
+        client.browser.resolved_url = "https://www.tiktok.com/@demo/video/1"
+        client.transport.request = mock.AsyncMock(
+            return_value=RawResponse(status=200, body=b"<html></html>")
+        )
+        try:
+            with mock.patch.object(api.sys, "stderr") as fake_stderr:
+                with self.assertRaisesRegex(
+                    api.CrawlError, "tiktok_session_not_ready_open_profile_in_chrome"
+                ):
+                    await client.open()
+            fake_stderr.write.assert_called_once()
+            written = fake_stderr.write.call_args.args[0]
+            self.assertIn("host=www.tiktok.com", written)
+            self.assertIn("has_device_id=False", written)
+            self.assertIn("has_tt_chain_token=False", written)
+        finally:
+            await client.close()
+
+    def test_shortlink_wait_uses_extended_default_deadline(self):
+        session = api.BrowserSession("tiktok", "https://vt.tiktok.com/demo", None)
+        not_ready = api.Identity(
+            "tiktok",
+            api.Fingerprint(browser_family=api.BrowserFamily.CHROME, device_id=None),
+            {},
+        )
+        ready = api.Identity(
+            "tiktok",
+            api.Fingerprint(browser_family=api.BrowserFamily.CHROME, device_id="123456"),
+            {"tt_chain_token": "tok"},
+        )
+        clock = [0.0]
+
+        def fake_sleep(dt):
+            clock[0] += dt
+
+        def fake_read():
+            session.resolved_url = "https://www.tiktok.com/@demo/video/1"
+            return ready if clock[0] >= 22.0 else not_ready
+
+        session.read_identity = fake_read
+        with (
+            mock.patch.object(api.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(api.time, "sleep", side_effect=fake_sleep),
+        ):
+            result = session._wait_for_identity(min_wait=0.0)
+        self.assertEqual(result.fingerprint.device_id, "123456")
+        self.assertGreaterEqual(clock[0], 22.0)
+
+    async def test_album_download_fetches_music_sidecar_without_exposing_to_telegram(self):
+        cases = [
+            (
+                "tiktok",
+                {
+                    "images": [
+                        {"url": "https://p16-sign.tiktokcdn.com/slide1.jpeg"},
+                        {"url": "https://p16-sign.tiktokcdn.com/slide2.jpeg"},
+                    ],
+                    "streams": [],
+                },
+                SimpleNamespace(play_url="https://sf16-ies-music-va.tiktokcdn.com/track.mp3"),
+                None,
+            ),
+            (
+                "douyin",
+                {
+                    "images": [{"url": "https://p3-pc-sign.douyinpic.com/slide1.jpeg"}],
+                    "streams": [],
+                },
+                SimpleNamespace(play_url="https://sf11-cdn-tos.douyinstatic.com/bgm.m4a"),
+                None,
+            ),
+            (
+                "douyin",
+                {
+                    "images": [{"url": "https://p3-pc-sign.douyinpic.com/slide1.jpeg"}],
+                    "streams": [],
+                },
+                None,
+                {"video": {"play_addr": {"url_list": ["https://v9.douyinvod.com/bgm.mp3"]}}},
+            ),
+        ]
+        for platform, media, music, raw in cases:
+            client = api.DirectClient(platform, api.ORIGINS[platform], None)
+            client.identity = identity()
+            content = SimpleNamespace(
+                media=SimpleNamespace(model_dump=lambda m=media, **kw: m),
+                music=music,
+                raw=raw,
+            )
+            transferred_kinds: list[tuple[str, str]] = []
+
+            async def fake_transfer(http, plat, ident, plan_item, dest, records=transferred_kinds):
+                records.append((plan_item.kind, dest.name))
+                dest.write_bytes(b"payload-" + dest.name.encode())
+                return dest
+
+            try:
+                with (
+                    tempfile.TemporaryDirectory() as temp,
+                    mock.patch.object(api, "transfer_file", side_effect=fake_transfer),
+                ):
+                    out = Path(temp)
+                    names = await client.download(content, out)
+                    expected_audio_name = (
+                        "music.m4a"
+                        if music and str(music.play_url).endswith(".m4a")
+                        else "music.mp3"
+                    )
+                    self.assertTrue((out / expected_audio_name).is_file())
+                    self.assertNotIn(expected_audio_name, names)
+                    self.assertEqual(
+                        client.last_album_audio_result,
+                        {"status": "downloaded", "file": expected_audio_name},
+                    )
+                    self.assertIn(("audio", expected_audio_name), transferred_kinds)
+                    # Telegram media discovery must only see images, never the audio file.
+                    telegram_media = [p.name for p in manage_crawl.iter_post_media(out)]
+                    self.assertEqual(sorted(telegram_media), sorted(names))
+                    self.assertNotIn(expected_audio_name, telegram_media)
+            finally:
+                await client.close()
+
+    async def test_album_music_failure_is_non_fatal_when_images_succeed(self):
+        client = api.DirectClient("tiktok", api.ORIGINS["tiktok"], None)
+        client.identity = identity()
+        media = {
+            "images": [{"url": "https://p16-sign.tiktokcdn.com/slide1.jpeg"}],
+            "streams": [],
+        }
+        content = SimpleNamespace(
+            media=SimpleNamespace(model_dump=lambda **kw: media),
+            music=SimpleNamespace(play_url="https://sf16-ies-music-va.tiktokcdn.com/track.mp3"),
+            raw=None,
+        )
+
+        async def fake_transfer(http, plat, ident, plan_item, dest):
+            if plan_item.kind == "audio":
+                raise api.CrawlError("cdn_http_403")
+            dest.write_bytes(b"image-bytes")
+            return dest
+
+        try:
+            with (
+                tempfile.TemporaryDirectory() as temp,
+                mock.patch.object(api, "transfer_file", side_effect=fake_transfer),
+            ):
+                out = Path(temp)
+                names = await client.download(content, out)
+                self.assertEqual(names, ["image-01.jpeg"])
+                self.assertTrue((out / "image-01.jpeg").is_file())
+                self.assertFalse((out / "music.mp3").exists())
+                self.assertEqual(
+                    client.last_album_audio_result,
+                    {"status": "failed", "error": "cdn_http_403"},
+                )
+        finally:
+            await client.close()
+
+    async def test_validate_media_supports_audio_kind(self):
+        class FakeProc:
+            def __init__(self, returncode, stdout_bytes):
+                self.returncode = returncode
+                self._stdout = stdout_bytes
+
+            async def communicate(self):
+                return self._stdout, b""
+
+            def kill(self):
+                pass
+
+            async def wait(self):
+                return self.returncode
+
+        with tempfile.TemporaryDirectory() as temp:
+            audio = Path(temp) / "music.mp3"
+            audio.write_bytes(b"fake-mp3")
+            valid_json = json.dumps(
+                {"streams": [{"codec_type": "audio", "duration": "18.5"}], "format": {}}
+            ).encode()
+            invalid_json = json.dumps({"streams": [], "format": {"duration": "0"}}).encode()
+
+            with (
+                mock.patch.object(api.shutil, "which", return_value="/usr/bin/ffprobe"),
+                mock.patch.object(
+                    api.asyncio,
+                    "create_subprocess_exec",
+                    new=mock.AsyncMock(return_value=FakeProc(0, valid_json)),
+                ),
+            ):
+                await api.validate_media(audio, "audio")
+
+            with (
+                mock.patch.object(api.shutil, "which", return_value="/usr/bin/ffprobe"),
+                mock.patch.object(
+                    api.asyncio,
+                    "create_subprocess_exec",
+                    new=mock.AsyncMock(return_value=FakeProc(0, invalid_json)),
+                ),
+            ):
+                with self.assertRaisesRegex(api.CrawlError, "invalid_media_file"):
+                    await api.validate_media(audio, "audio")
+
+    async def test_tiktok_live_photo_slide_extraction_and_download(self):
+        client = api.DirectClient("tiktok", api.ORIGINS["tiktok"], None)
+        client.identity = identity()
+        media = {
+            "images": [
+                {"url": "https://p16-common-sign.tiktokcdn-us.com/slide1.jpeg"},
+                {"url": "https://p16-common-sign.tiktokcdn-us.com/slide2.jpeg"},
+            ],
+            "streams": [],
+        }
+        raw = {
+            "imagePost": {
+                "images": [
+                    {
+                        "imageURL": {
+                            "urlList": ["https://p16-common-sign.tiktokcdn-us.com/slide1.jpeg"]
+                        },
+                        "livePhoto": {
+                            "playAddr": "https://v16-webapp-prime.us.tiktok.com/live1.mp4",
+                        },
+                    },
+                    {
+                        "imageURL": {
+                            "urlList": ["https://p16-common-sign.tiktokcdn-us.com/slide2.jpeg"]
+                        },
+                    },
+                ]
+            },
+            "music": {
+                "playUrl": "https://sf16-ies-music-va.tiktokcdn.com/obj/bgm.mp3",
+            },
+        }
+        content = SimpleNamespace(
+            platform=api.Platform.TIKTOK,
+            media=SimpleNamespace(model_dump=lambda **kw: media),
+            music=SimpleNamespace(play_url="https://sf16-ies-music-va.tiktokcdn.com/obj/bgm.mp3"),
+            raw=raw,
+        )
+
+        downloaded_items = []
+
+        async def fake_transfer(http, platform, ident, plan_item, dest):
+            downloaded_items.append((plan_item.name, plan_item.kind))
+            dest.write_bytes(b"ok")
+            return dest
+
+        try:
+            with (
+                tempfile.TemporaryDirectory() as temp,
+                mock.patch.object(api, "transfer_file", side_effect=fake_transfer),
+            ):
+                out_dir = Path(temp)
+                names = await client.download(content, out_dir)
+                self.assertEqual(names, ["image-01.jpeg", "image-01.mp4", "image-02.jpeg"])
+                self.assertIn(("image-01.mp4", "live_video"), downloaded_items)
+                self.assertIn(("music.mp3", "audio"), downloaded_items)
+                self.assertTrue((out_dir / "music.mp3").is_file())
+        finally:
+            await client.close()
 
 
 if __name__ == "__main__":

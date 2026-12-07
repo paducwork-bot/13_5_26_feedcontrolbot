@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: E501
 
 import argparse
 import base64
@@ -8,15 +9,27 @@ import mimetypes
 import os
 import re
 import shutil
-import socket
 import subprocess
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 from feedcrawler.cdp import CDPClient
+from feedcrawler.chrome import (
+    DEFAULT_RUNTIME_TEMP_DIR,
+    build_chrome_args,
+    clean_stale_chrome_locks,
+)
+from feedcrawler.chrome import (
+    cleanup_runtime_profile as _cleanup_runtime_profile,
+)
+from feedcrawler.chrome import (
+    copy_profile_to_temp as _copy_profile_to_temp,
+)
+from feedcrawler.chrome import (
+    terminate_browser_process as _terminate_browser_process,
+)
 from feedcrawler.config import (
     RUNNER_ROOT,
     ensure_chrome_profile_dir,
@@ -25,17 +38,20 @@ from feedcrawler.config import (
     runner_data_dir,
 )
 
-
 PROFILE_DIR = str(runner_chrome_profile_dir())
 INSTAGRAM_URL = "https://www.instagram.com/linhllle/"
 DEBUG_PORT = 9223
 CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
-CHROME_RUNTIME_TEMP_DIR = "/Volumes/WD_BLACK/System/Temp"
+CHROME_RUNTIME_TEMP_DIR = DEFAULT_RUNTIME_TEMP_DIR
 CHROME_PROFILE_MODE = runner_chrome_profile_mode(
     os.environ.get("INSTAGRAM_CHROME_PROFILE_MODE", os.environ.get("CHROME_PROFILE_MODE", ""))
 )
-CHROME_LAUNCHER = os.environ.get("INSTAGRAM_CHROME_LAUNCHER", os.environ.get("CHROME_LAUNCHER", "open")).strip().lower()
+CHROME_LAUNCHER = (
+    os.environ.get("INSTAGRAM_CHROME_LAUNCHER", os.environ.get("CHROME_LAUNCHER", "direct"))
+    .strip()
+    .lower()
+)
 CHROME_NEW_WINDOW = os.environ.get("INSTAGRAM_CHROME_NEW_WINDOW", "1").strip().lower() in {
     "1",
     "true",
@@ -46,39 +62,21 @@ CHROME_NEW_WINDOW = os.environ.get("INSTAGRAM_CHROME_NEW_WINDOW", "1").strip().l
 
 
 def terminate_browser_process(browser_process):
-    if browser_process is None:
-        return
-    try:
-        browser_process.terminate()
-        browser_process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        browser_process.kill()
-        browser_process.wait(timeout=5)
-    except Exception as error:
-        print(f"Khong dong duoc Chrome runtime process: {error}")
+    _terminate_browser_process(browser_process, debug_port=DEBUG_PORT)
 
 
 def cleanup_runtime_profile(runtime_profile):
-    if not runtime_profile:
-        return
-    abs_profile = os.path.abspath(runtime_profile)
-    temp_root = os.path.abspath(CHROME_RUNTIME_TEMP_DIR)
-    if not abs_profile.startswith(temp_root + os.sep):
-        print(f"Bo qua cleanup profile ngoai temp: {abs_profile}")
-        return
-    try:
-        shutil.rmtree(abs_profile)
-        print(f"Da xoa Chrome runtime profile tam: {abs_profile}")
-    except FileNotFoundError:
-        pass
-    except Exception as error:
-        print(f"Khong xoa duoc Chrome runtime profile tam {abs_profile}: {error}")
+    _cleanup_runtime_profile(runtime_profile, CHROME_RUNTIME_TEMP_DIR)
+
+
 SCRIPT_DIR = str(RUNNER_ROOT)
 DATA_DIR = str(runner_data_dir())
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Get the first Instagram post/reel and save compact output.")
+    parser = argparse.ArgumentParser(
+        description="Get the first Instagram post/reel and save compact output."
+    )
     parser.add_argument(
         "--debug",
         action="store_true",
@@ -113,26 +111,20 @@ def write_debug_file(output_dir, reason, payload):
     return debug_path
 
 
-
-
 def open_chrome():
     profile_dir = str(ensure_chrome_profile_dir(PROFILE_DIR))
 
     use_original_profile = runner_chrome_profile_mode(CHROME_PROFILE_MODE) == "original"
     runtime_profile = None if use_original_profile else copy_profile_to_temp()
     user_data_dir = profile_dir if use_original_profile else runtime_profile
-    chrome_args = [
-        f"--remote-debugging-port={DEBUG_PORT}",
-        "--remote-debugging-address=127.0.0.1",
-        "--profile-directory=Default",
-        "--use-mock-keychain",
-        "--no-first-run",
-        "--no-default-browser-check",
-        f"--user-data-dir={user_data_dir}",
-    ]
-    if CHROME_NEW_WINDOW:
-        chrome_args.append("--new-window")
-    chrome_args.append(INSTAGRAM_URL)
+    if use_original_profile:
+        clean_stale_chrome_locks(user_data_dir)
+    chrome_args = build_chrome_args(
+        user_data_dir,
+        DEBUG_PORT,
+        INSTAGRAM_URL,
+        new_window=bool(CHROME_NEW_WINDOW),
+    )
 
     if CHROME_LAUNCHER == "open":
         browser_process = subprocess.Popen(["open", "-na", "Google Chrome", "--args", *chrome_args])
@@ -140,8 +132,6 @@ def open_chrome():
             return None, None
     elif os.path.exists(CHROME_BIN):
         browser_process = subprocess.Popen([CHROME_BIN, *chrome_args])
-        if use_original_profile:
-            return None, None
     else:
         browser_process = subprocess.Popen(["open", "-na", "Google Chrome", "--args", *chrome_args])
         if use_original_profile:
@@ -150,31 +140,12 @@ def open_chrome():
 
 
 def copy_profile_to_temp():
-    source_profile = ensure_chrome_profile_dir(PROFILE_DIR)
-    runtime_profile = tempfile.mkdtemp(prefix="chrome_profile_01_instagram_runtime_", dir=CHROME_RUNTIME_TEMP_DIR)
-
-    def ignore(_directory, names):
-        ignored_names = {
-            "Cache",
-            "Code Cache",
-            "GPUCache",
-            "GrShaderCache",
-            "ShaderCache",
-            "Crashpad",
-            "BrowserMetrics",
-            "SingletonCookie",
-            "SingletonLock",
-            "SingletonSocket",
-            "RunningChromeVersion",
-            "DevToolsActivePort",
-            "lockfile",
-        }
-        return [name for name in names if name in ignored_names or name.startswith("Singleton")]
-
-    os.makedirs(CHROME_RUNTIME_TEMP_DIR, exist_ok=True)
-    print("Dang copy profile sang folder tam de tranh bi khoa profile...")
-    shutil.copytree(source_profile, runtime_profile, dirs_exist_ok=True, ignore=ignore)
-    return runtime_profile
+    return _copy_profile_to_temp(
+        PROFILE_DIR,
+        CHROME_RUNTIME_TEMP_DIR,
+        prefix="chrome_profile_01_instagram_runtime_",
+        message="Dang copy profile sang folder tam de tranh bi khoa profile...",
+    )
 
 
 def get_json(url, timeout=2):
@@ -199,9 +170,13 @@ def wait_for_instagram_tab(target_url=None, allow_profile_redirect=False):
                 page_path = urllib.parse.urlparse(page_url).path.strip("/")
                 if target_path and target_path in page_path:
                     return page["webSocketDebuggerUrl"]
-                if allow_profile_redirect and target_username and page_path.lower().startswith(target_username):
+                if (
+                    allow_profile_redirect
+                    and target_username
+                    and page_path.lower().startswith(target_username)
+                ):
                     return page["webSocketDebuggerUrl"]
-        except (urllib.error.URLError, TimeoutError, ConnectionError, socket.timeout):
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
             pass
         time.sleep(1)
 
@@ -585,7 +560,13 @@ async includeDebug => {
 """
     value = evaluate(cdp, f"({script})({json.dumps(bool(include_debug))})", await_promise=True)
     if not isinstance(value, dict):
-        return {"text": str(value or "").strip(), "postUrl": "", "media": [], "debugText": "", "debugHtml": ""}
+        return {
+            "text": str(value or "").strip(),
+            "postUrl": "",
+            "media": [],
+            "debugText": "",
+            "debugHtml": "",
+        }
 
     value["text"] = value.get("text", "").strip()
     value["postUrl"] = value.get("postUrl", "").strip()
@@ -615,7 +596,8 @@ def media_rank(media):
 
 def prune_resource_video_items(media_items):
     resource_items = [
-        item for item in media_items
+        item
+        for item in media_items
         if item.get("url") and item.get("resource") and item.get("type") == "video"
     ]
     if not resource_items:
@@ -658,8 +640,7 @@ def prune_post_media_items(media_items, post_url):
 
     if is_reel:
         direct_videos = [
-            item for item in media
-            if item.get("type") == "video" and not item.get("resource")
+            item for item in media if item.get("type") == "video" and not item.get("resource")
         ]
         selected = resource_selected or direct_videos[:1]
     else:
@@ -835,7 +816,9 @@ def download_media_files(cdp, media_items, output_dir):
                 saved_files.append(output_path)
                 continue
             except Exception as error:
-                print(f"Bo qua media #{index}: {payload.get('error', 'khong tai duoc')}; direct={error}")
+                print(
+                    f"Bo qua media #{index}: {payload.get('error', 'khong tai duoc')}; direct={error}"
+                )
                 continue
 
         data_url = payload.get("dataUrl", "")
@@ -916,12 +899,10 @@ def merge_split_video_audio(saved_files, output_dir):
             probed.append({"path": path, **info})
 
     video_only = [
-        item for item in probed
-        if "video" in item["streams"] and "audio" not in item["streams"]
+        item for item in probed if "video" in item["streams"] and "audio" not in item["streams"]
     ]
     audio_only = [
-        item for item in probed
-        if "audio" in item["streams"] and "video" not in item["streams"]
+        item for item in probed if "audio" in item["streams"] and "video" not in item["streams"]
     ]
     if not video_only or not audio_only:
         return saved_files
@@ -973,8 +954,7 @@ def merge_split_video_audio(saved_files, output_dir):
             print(f"Khong chuyen duoc split media {path}: {error}")
 
     return [merged_path] + [
-        path for path in saved_files
-        if path not in split_paths and os.path.exists(path)
+        path for path in saved_files if path not in split_paths and os.path.exists(path)
     ]
 
 
@@ -1048,7 +1028,9 @@ def crawl_post_url(
                 debug_dir = error_output_dir_factory("instagram_post")
             else:
                 debug_dir = make_error_output_dir("instagram_post")
-            debug_path = write_debug_file(debug_dir, "instagram_first_post_link_not_found", {"page": debug})
+            debug_path = write_debug_file(
+                debug_dir, "instagram_first_post_link_not_found", {"page": debug}
+            )
             print("\nDebug da luu:", debug_path)
             return {"exit_code": 1, "output_dir": debug_dir, "post_url": "", "saved_files": []}
 
@@ -1082,7 +1064,11 @@ def crawl_post_url(
         content_path = write_content_file(output_dir, post)
         debug_path = ""
         if include_debug or not text:
-            reason = "instagram_post_debug_requested" if include_debug else "instagram_post_caption_not_found"
+            reason = (
+                "instagram_post_debug_requested"
+                if include_debug
+                else "instagram_post_caption_not_found"
+            )
             debug_path = write_debug_file(output_dir, reason, {"post": post})
         print("\n===== OUTPUT FOLDER =====\n")
         print(output_dir)

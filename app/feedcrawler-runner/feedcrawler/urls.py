@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 import urllib.parse
 
-
 SUPPORTED_SOCIAL_LABEL = "TikTok, Douyin, YouTube, Bilibili"
 ACTIVE_SOCIAL_PLATFORMS = {"tiktok", "douyin", "youtube", "bilibili"}
 SUPPORTED_SOCIAL_PLATFORMS = {
@@ -26,16 +25,12 @@ def normalize_social_url(value: str) -> str:
     raw = (value or "").strip()
     if not raw:
         return ""
-    parsed = urllib.parse.urlparse(
-        raw if re.match(r"^https?://", raw, re.I) else "https://" + raw
-    )
+    parsed = urllib.parse.urlparse(raw if re.match(r"^https?://", raw, re.I) else "https://" + raw)
     host = (parsed.hostname or "").lower()
     path = re.sub(r"/+", "/", parsed.path or "/")
     if path != "/":
         path = path.rstrip("/")
-    return urllib.parse.urlunparse(
-        (parsed.scheme or "https", host, path, "", parsed.query, "")
-    )
+    return urllib.parse.urlunparse((parsed.scheme or "https", host, path, "", parsed.query, ""))
 
 
 def classify_social_url(value: str) -> str:
@@ -73,10 +68,12 @@ def validate_supported_social_url(value: str) -> tuple[str, str]:
     platform = classify_social_url(normalized)
     if not platform:
         raise ValueError(
-            f"Link chua duoc thiet lap. Hien chi ho tro cac loai social: {SUPPORTED_SOCIAL_LABEL}."
+            f"Unsupported link. Currently supported social platforms: {SUPPORTED_SOCIAL_LABEL}."
         )
     if not is_active_social_platform(platform):
-        raise ValueError(f"Nguon nay dang tam dong. Hien chi chay nguon: {SUPPORTED_SOCIAL_LABEL}.")
+        raise ValueError(
+            f"This source is temporarily disabled. Active sources: {SUPPORTED_SOCIAL_LABEL}."
+        )
     return platform, normalized
 
 

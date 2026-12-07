@@ -6,7 +6,12 @@ import json
 import os
 import urllib.parse
 
-from feedcrawler.config import runner_chrome_profile_dir, runner_chrome_profile_mode, runner_data_dir
+from feedcrawler.chrome import DEFAULT_RUNTIME_TEMP_DIR
+from feedcrawler.config import (
+    runner_chrome_profile_dir,
+    runner_chrome_profile_mode,
+    runner_data_dir,
+)
 from feedcrawler.ingestion import (
     extract_social_post_id,
     filter_new_candidates,
@@ -14,15 +19,23 @@ from feedcrawler.ingestion import (
     normalize_candidate,
     print_ingestion_plan,
 )
-from feedcrawler.paths import failed_output_dir, post_hash_id, post_output_dir, social_profile_dir, write_crawl_marker
+from feedcrawler.paths import (
+    failed_output_dir,
+    post_hash_id,
+    post_output_dir,
+    social_profile_dir,
+    write_crawl_marker,
+)
 from feedcrawler.platforms import instagram_posts as post_core
 from feedcrawler.platforms import instagram_stories as story_core
 from feedcrawler.urls import is_instagram_story_url
 
 PROFILE_DIR = str(runner_chrome_profile_dir(os.environ.get("CHROME_PROFILE_DIR")))
 DATA_DIR = str(runner_data_dir(os.environ.get("DATA_DIR")))
-CHROME_BIN = os.environ.get("CHROME_BIN", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-CHROME_RUNTIME_TEMP_DIR = os.environ.get("CHROME_RUNTIME_TEMP_DIR", "/Volumes/WD_BLACK/System/Temp")
+CHROME_BIN = os.environ.get(
+    "CHROME_BIN", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+)
+CHROME_RUNTIME_TEMP_DIR = os.environ.get("CHROME_RUNTIME_TEMP_DIR", DEFAULT_RUNTIME_TEMP_DIR)
 
 
 def env_int(name, default):
@@ -120,15 +133,23 @@ def _configure_post_core(target_url, debug_port=None, profile_dir=""):
     post_core.DEBUG_PORT = int(debug_port or platform_debug_port("instagram", 9223))
     post_core.CHROME_BIN = CHROME_BIN
     post_core.CHROME_RUNTIME_TEMP_DIR = CHROME_RUNTIME_TEMP_DIR
-    post_core.CHROME_PROFILE_MODE = runner_chrome_profile_mode(os.environ.get(
-        "INSTAGRAM_CHROME_PROFILE_MODE",
-        os.environ.get("CHROME_PROFILE_MODE", post_core.CHROME_PROFILE_MODE),
-    ))
-    post_core.CHROME_LAUNCHER = os.environ.get(
-        "INSTAGRAM_CHROME_LAUNCHER",
-        os.environ.get("CHROME_LAUNCHER", post_core.CHROME_LAUNCHER),
-    ).strip().lower()
-    post_core.CHROME_NEW_WINDOW = env_bool("INSTAGRAM_CHROME_NEW_WINDOW", post_core.CHROME_NEW_WINDOW)
+    post_core.CHROME_PROFILE_MODE = runner_chrome_profile_mode(
+        os.environ.get(
+            "INSTAGRAM_CHROME_PROFILE_MODE",
+            os.environ.get("CHROME_PROFILE_MODE", post_core.CHROME_PROFILE_MODE),
+        )
+    )
+    post_core.CHROME_LAUNCHER = (
+        os.environ.get(
+            "INSTAGRAM_CHROME_LAUNCHER",
+            os.environ.get("CHROME_LAUNCHER", post_core.CHROME_LAUNCHER),
+        )
+        .strip()
+        .lower()
+    )
+    post_core.CHROME_NEW_WINDOW = env_bool(
+        "INSTAGRAM_CHROME_NEW_WINDOW", post_core.CHROME_NEW_WINDOW
+    )
     post_core.INSTAGRAM_URL = target_url
 
 
@@ -137,15 +158,23 @@ def _configure_story_core(target_url, debug_port=None, profile_dir=""):
     story_core.DATA_DIR = DATA_DIR
     story_core.CHROME_BIN = CHROME_BIN
     story_core.CHROME_RUNTIME_TEMP_DIR = CHROME_RUNTIME_TEMP_DIR
-    story_core.CHROME_PROFILE_MODE = runner_chrome_profile_mode(os.environ.get(
-        "INSTAGRAM_CHROME_PROFILE_MODE",
-        os.environ.get("CHROME_PROFILE_MODE", story_core.CHROME_PROFILE_MODE),
-    ))
-    story_core.CHROME_LAUNCHER = os.environ.get(
-        "INSTAGRAM_CHROME_LAUNCHER",
-        os.environ.get("CHROME_LAUNCHER", story_core.CHROME_LAUNCHER),
-    ).strip().lower()
-    story_core.CHROME_NEW_WINDOW = env_bool("INSTAGRAM_CHROME_NEW_WINDOW", story_core.CHROME_NEW_WINDOW)
+    story_core.CHROME_PROFILE_MODE = runner_chrome_profile_mode(
+        os.environ.get(
+            "INSTAGRAM_CHROME_PROFILE_MODE",
+            os.environ.get("CHROME_PROFILE_MODE", story_core.CHROME_PROFILE_MODE),
+        )
+    )
+    story_core.CHROME_LAUNCHER = (
+        os.environ.get(
+            "INSTAGRAM_CHROME_LAUNCHER",
+            os.environ.get("CHROME_LAUNCHER", story_core.CHROME_LAUNCHER),
+        )
+        .strip()
+        .lower()
+    )
+    story_core.CHROME_NEW_WINDOW = env_bool(
+        "INSTAGRAM_CHROME_NEW_WINDOW", story_core.CHROME_NEW_WINDOW
+    )
     story_core.configure_target(
         url=target_url,
         debug_port=int(debug_port or platform_debug_port("instagram_stories", 9224)),
@@ -241,7 +270,11 @@ async payload => {
         if mode == "reels" and not value.get("onReelsPath"):
             return []
         rows = value.get("rows")
-        return [normalize_candidate("instagram", item) for item in rows] if isinstance(rows, list) else []
+        return (
+            [normalize_candidate("instagram", item) for item in rows]
+            if isinstance(rows, list)
+            else []
+        )
     finally:
         if cdp is not None:
             cdp.close()
@@ -276,7 +309,9 @@ def scan_reel_candidates(profile_url, limit=5, debug=False, debug_port=None, pro
         if "/reel/" not in path:
             return []
         return [normalize_candidate("instagram", {"url": profile_url, "kind": "reel"})]
-    reels_url = profile_url if is_instagram_reels_url(profile_url) else instagram_reels_url(profile_url)
+    reels_url = (
+        profile_url if is_instagram_reels_url(profile_url) else instagram_reels_url(profile_url)
+    )
     if not reels_url:
         return []
     try:
@@ -298,7 +333,9 @@ def scan_reel_candidates(profile_url, limit=5, debug=False, debug_port=None, pro
 def scan_story_candidates(profile_url, debug=False, debug_port=None, profile_dir=""):
     if is_instagram_post_url(profile_url) or is_instagram_reels_url(profile_url):
         return []
-    story_url = profile_url if is_instagram_story_url(profile_url) else instagram_story_url(profile_url)
+    story_url = (
+        profile_url if is_instagram_story_url(profile_url) else instagram_story_url(profile_url)
+    )
     if not story_url:
         return []
     _configure_story_core(story_url, debug_port=debug_port, profile_dir=profile_dir)
@@ -353,19 +390,25 @@ def _story_output_dir(profile_url, story):
 
 def _crawl_instagram_post(profile_url, candidate, args=None):
     debug_port = _arg(args, "debug_port", None) or platform_debug_port("instagram", 9223)
-    _configure_post_core(candidate["url"], debug_port=debug_port, profile_dir=_arg(args, "profile_dir", ""))
+    _configure_post_core(
+        candidate["url"], debug_port=debug_port, profile_dir=_arg(args, "profile_dir", "")
+    )
     result = post_core.crawl_post_url(
         post_url=candidate["url"],
         include_debug=bool(_arg(args, "debug", False)),
         output_dir_factory=lambda post: _post_output_dir(profile_url, post),
-        error_output_dir_factory=lambda label: str(failed_output_dir(DATA_DIR, "instagram", profile_url, label)),
+        error_output_dir_factory=lambda label: str(
+            failed_output_dir(DATA_DIR, "instagram", profile_url, label)
+        ),
     )
     return {"candidate": candidate, "exit_code": int(result.get("exit_code", 0)), "result": result}
 
 
 def _crawl_instagram_story(profile_url, candidate, args=None):
     debug_port = _arg(args, "debug_port", None) or platform_debug_port("instagram_stories", 9224)
-    _configure_story_core(candidate["url"], debug_port=debug_port, profile_dir=_arg(args, "profile_dir", ""))
+    _configure_story_core(
+        candidate["url"], debug_port=debug_port, profile_dir=_arg(args, "profile_dir", "")
+    )
     run_dir = str(social_profile_dir(DATA_DIR, "instagram", profile_url))
     result = story_core.crawl_profile_stories(
         run_dir=run_dir,
@@ -381,32 +424,48 @@ def _scan_and_filter(profile_url, limit, args, mode, history_ids):
     profile_dir = _arg(args, "profile_dir", "")
 
     print("\n===== INSTAGRAM CHECK POSTS =====\n")
-    post_candidates = scan_post_candidates(
-        profile_url,
-        limit=limit,
-        debug=debug,
-        debug_port=debug_port,
-        profile_dir=profile_dir,
-    ) if mode in {"auto", "post"} else []
-    fresh_posts, skipped_posts = filter_new_candidates("instagram", post_candidates, history_ids, limit=limit)
+    post_candidates = (
+        scan_post_candidates(
+            profile_url,
+            limit=limit,
+            debug=debug,
+            debug_port=debug_port,
+            profile_dir=profile_dir,
+        )
+        if mode in {"auto", "post"}
+        else []
+    )
+    fresh_posts, skipped_posts = filter_new_candidates(
+        "instagram", post_candidates, history_ids, limit=limit
+    )
 
     print("\n===== INSTAGRAM CHECK REELS =====\n")
-    reel_candidates = scan_reel_candidates(
-        profile_url,
-        limit=limit,
-        debug=debug,
-        debug_port=debug_port,
-        profile_dir=profile_dir,
-    ) if mode in {"auto", "reel"} else []
-    fresh_reels, skipped_reels = filter_new_candidates("instagram", reel_candidates, history_ids, limit=limit)
+    reel_candidates = (
+        scan_reel_candidates(
+            profile_url,
+            limit=limit,
+            debug=debug,
+            debug_port=debug_port,
+            profile_dir=profile_dir,
+        )
+        if mode in {"auto", "reel"}
+        else []
+    )
+    fresh_reels, skipped_reels = filter_new_candidates(
+        "instagram", reel_candidates, history_ids, limit=limit
+    )
 
     print("\n===== INSTAGRAM CHECK STORIES =====\n")
-    story_candidates = scan_story_candidates(
-        profile_url,
-        debug=debug,
-        debug_port=debug_port,
-        profile_dir=profile_dir,
-    ) if mode in {"auto", "story"} else []
+    story_candidates = (
+        scan_story_candidates(
+            profile_url,
+            debug=debug,
+            debug_port=debug_port,
+            profile_dir=profile_dir,
+        )
+        if mode in {"auto", "story"}
+        else []
+    )
     fresh_stories, skipped_stories = filter_new_candidates(
         "instagram",
         story_candidates,

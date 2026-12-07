@@ -7,7 +7,6 @@ from feedcrawler.urls import (
     validate_supported_social_url,
 )
 
-
 DOUYIN_PROFILE_URL = (
     "https://www.douyin.com/user/"
     "MS4wLjABAAAAYkvPhj2j6GDt4y9nOuV5w5mrOCxJcCVnO-kPbj3N0ktYn6TlhN7NSwAH9dbUIwHA"
@@ -45,8 +44,12 @@ class UrlHelperTest(unittest.TestCase):
             "tiktok",
         )
         self.assertEqual(validate_supported_social_url("https://v.douyin.com/demo")[0], "douyin")
-        self.assertEqual(validate_supported_social_url("https://www.youtube.com/@demo")[0], "youtube")
-        self.assertEqual(validate_supported_social_url("https://space.bilibili.com/123")[0], "bilibili")
+        self.assertEqual(
+            validate_supported_social_url("https://www.youtube.com/@demo")[0], "youtube"
+        )
+        self.assertEqual(
+            validate_supported_social_url("https://space.bilibili.com/123")[0], "bilibili"
+        )
         with self.assertRaises(ValueError):
             validate_supported_social_url("https://www.instagram.com/example")
 

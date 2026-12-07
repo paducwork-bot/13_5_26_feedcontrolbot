@@ -48,7 +48,10 @@ def extractor_trial(method, url, output, row):
 
     axis = "width" if "/shorts/" in url else "height"
     opts = {
-        "format": f"bestvideo[ext=mp4][{axis}<=1080]+bestaudio[ext=m4a]/best[ext=mp4][{axis}<=1080]/best[{axis}<=1080]",
+        "format": (
+            f"bestvideo[ext=mp4][{axis}<=1080]+bestaudio[ext=m4a]/"
+            f"best[ext=mp4][{axis}<=1080]/best[{axis}<=1080]"
+        ),
         "outtmpl": str(output / "video.%(ext)s"),
         "merge_output_format": "mp4",
         "noplaylist": True,
@@ -121,9 +124,7 @@ def main():
         extractor_trial(method, url, output, row)
     except Exception as error:  # noqa: BLE001 - record provider failures, redact URLs
         row.update(success=False, error_type=type(error).__name__, error=safe(error))
-    (output / "method.json").write_text(
-        json.dumps(row, ensure_ascii=False, indent=2) + "\n"
-    )
+    (output / "method.json").write_text(json.dumps(row, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps(row, ensure_ascii=False), flush=True)
 
 

@@ -8,7 +8,6 @@ from collections.abc import Iterable
 
 from feedcrawler.paths import post_hash_id
 
-
 HISTORY_ENV_NAMES = (
     "CRAWLER_HISTORY_IDS",
     "CRAWLER_CRAWLED_LINKS",
@@ -45,9 +44,7 @@ def normalize_candidate_url(url: str) -> str:
     raw = (url or "").strip()
     if not raw:
         return ""
-    parsed = urllib.parse.urlparse(
-        raw if re.match(r"^https?://", raw, re.I) else "https://" + raw
-    )
+    parsed = urllib.parse.urlparse(raw if re.match(r"^https?://", raw, re.I) else "https://" + raw)
     host = (parsed.hostname or "").lower()
     path = re.sub(r"/+", "/", parsed.path or "/")
     if path != "/":
@@ -163,7 +160,9 @@ def candidate_history_keys(platform: str, candidate: dict) -> set[str]:
     return keys
 
 
-def history_has_candidate(platform: str, candidate: dict, history_ids: Iterable[str] | None = None) -> bool:
+def history_has_candidate(
+    platform: str, candidate: dict, history_ids: Iterable[str] | None = None
+) -> bool:
     history = set(history_ids) if history_ids is not None else history_ids_from_env()
     return bool(candidate_history_keys(platform, candidate) & history)
 
@@ -202,14 +201,19 @@ def filter_new_candidates(
     return fresh, skipped
 
 
-def print_ingestion_plan(platform: str, candidates: list[dict], fresh: list[dict], skipped: list[dict]) -> None:
+def print_ingestion_plan(
+    platform: str, candidates: list[dict], fresh: list[dict], skipped: list[dict]
+) -> None:
     print("\n===== SCAN & DEDUPE =====\n")
-    print(f"{platform}: quet duoc {len(candidates)} link moi nhat.")
-    print(f"Bo qua do history: {len(skipped)}")
-    print(f"Can crawl chi tiet: {len(fresh)}")
+    print(f"{platform}: scanned {len(candidates)} latest link(s).")
+    print(f"Skipped from history: {len(skipped)}")
+    print(f"To crawl in detail: {len(fresh)}")
     if not fresh:
         print("\n===== NO NEW TARGETS =====\n")
-        print("Tat ca link quet duoc da co trong Sent_History/Crawled_Links hoac khong co link hop le.")
+        print(
+            "All scanned links are already in Sent_History/Crawled_Links "
+            "or no valid links were found."
+        )
     if fresh:
         print("\n===== TARGET URLS =====\n")
         for candidate in fresh:

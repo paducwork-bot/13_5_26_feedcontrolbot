@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app/feedcrawler-runner"))
 
 import httpx  # noqa: E402
+
 from feedcrawler._vendor.dtk.core.types import Platform  # noqa: E402
 from feedcrawler._vendor.dtk.media.domains import is_media_url  # noqa: E402
 from feedcrawler._vendor.dtk.signing.native.wbi import keys_from_nav, sign  # noqa: E402
@@ -147,7 +148,9 @@ def subtitles(client, keys, bvid, cid, dest):
     result["status"] = (
         "login_required"
         if result["need_login_subtitle"] and not tracks
-        else "tracks_returned" if tracks else "no_tracks_returned"
+        else "tracks_returned"
+        if tracks
+        else "no_tracks_returned"
     )
     return result
 

@@ -151,6 +151,39 @@ class VideoTimeoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["items"][0]["media_paths"], [])
             self.assertEqual(result["items"][0]["crawl_status"], "failed_download")
 
+    def test_youtube_and_bilibili_hard_timeout_scales_with_scan_limit(self):
+        cases = [
+            ("youtube", "https://www.youtube.com/channel/UC1234567890"),
+            ("bilibili", "https://space.bilibili.com/123456"),
+        ]
+        for platform, profile_url in cases:
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "reports").mkdir()
+                completed = subprocess.CompletedProcess([], 0, "===== NO NEW TARGETS =====\n", "")
+                with (
+                    mock.patch.object(manage_crawl, "default_scan_limit", return_value=10),
+                    mock.patch.object(
+                        manage_crawl.subprocess, "run", return_value=completed
+                    ) as run,
+                ):
+                    manage_crawl.run_crawler_target(
+                        {
+                            "profile_url": profile_url,
+                            "platform": platform,
+                            "topic_name": "test",
+                            "thread_id": 1,
+                        },
+                        set(),
+                        0,
+                        None,
+                        root / "reports",
+                        root,
+                        180,
+                        False,
+                    )
+                self.assertEqual(run.call_args.kwargs["timeout"], 1860)
+
 
 if __name__ == "__main__":
     unittest.main()

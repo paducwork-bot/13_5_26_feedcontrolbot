@@ -37,7 +37,7 @@ _CRAWLER_HISTORY_IDS = None
 def load_env_file(path):
     if not os.path.exists(path):
         return
-    with open(path, "r", encoding="utf-8") as file:
+    with open(path, encoding="utf-8") as file:
         for raw_line in file:
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
@@ -143,18 +143,40 @@ def build_parser():
         or os.environ.get("FACEBOOK_URL", "").strip()
         or FACEBOOK_URL
     )
-    parser = argparse.ArgumentParser(description="Crawl latest social posts with scan/dedupe pipeline")
+    parser = argparse.ArgumentParser(
+        description="Crawl latest social posts with scan/dedupe pipeline"
+    )
     parser.add_argument("url_arg", nargs="?", help="Profile/channel/story/post URL to crawl.")
-    parser.add_argument("--url", default=default_url, help="Profile/channel/story/post URL to crawl.")
-    parser.add_argument("--no-telegram", action="store_true", help="Only save files to DATA_DIR; do not send Telegram from crawler.")
-    parser.add_argument("--debug", action="store_true", help="Save crawler debug artifacts when supported.")
-    parser.add_argument("--dry-run", action="store_true", help="Resolve metadata without downloader step where supported.")
-    parser.add_argument("--scan-limit", default=5, type=int, help="Number of latest URLs to scan before history filtering.")
+    parser.add_argument(
+        "--url", default=default_url, help="Profile/channel/story/post URL to crawl."
+    )
+    parser.add_argument(
+        "--no-telegram",
+        action="store_true",
+        help="Only save files to DATA_DIR; do not send Telegram from crawler.",
+    )
+    parser.add_argument(
+        "--debug", action="store_true", help="Save crawler debug artifacts when supported."
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Resolve metadata without downloader step where supported.",
+    )
+    parser.add_argument(
+        "--scan-limit",
+        default=5,
+        type=int,
+        help="Number of latest URLs to scan before history filtering.",
+    )
     parser.add_argument(
         "--timeout-seconds",
         default=env_int("CRAWLER_TIMEOUT_SECONDS", 180),
         type=int,
-        help="Maximum seconds per TikTok/Douyin post, including metadata and all media. Use 0 to disable.",
+        help=(
+            "Maximum seconds per TikTok/Douyin post, including metadata and all media. "
+            "Use 0 to disable."
+        ),
     )
     parser.add_argument(
         "--youtube-tab",
@@ -205,27 +227,58 @@ def main():
     print(platform)
     print(normalized_url)
 
-    if args.timeout_seconds > 0 and platform not in {"tiktok", "douyin"}:
-        signal.signal(signal.SIGALRM, timeout_handler)
-        signal.alarm(args.timeout_seconds)
-
     history_ids = crawler_history_ids()
     limit = max(1, int(args.scan_limit or 5))
+    alarm_seconds = args.timeout_seconds
+    if args.timeout_seconds > 0 and platform not in {"tiktok", "douyin"}:
+        # YouTube/Bilibili enforce per-video timeouts inside yt-dlp/ffmpeg; scale the
+        # outer SIGALRM budget by scan_limit so multi-video channels finish cleanly.
+        alarm_seconds = (
+            args.timeout_seconds * limit
+            if platform in {"youtube", "bilibili"}
+            else args.timeout_seconds
+        )
+        signal.signal(signal.SIGALRM, timeout_handler)
+        signal.alarm(alarm_seconds)
     try:
         if platform == "facebook":
             args.debug_port = args.debug_port or platform_debug_port("facebook", DEBUG_PORT)
-            results = crawl_facebook.crawl_fb_targets(normalized_url, history_ids=history_ids, limit=limit, args=args, no_telegram=args.no_telegram)
+            results = crawl_facebook.crawl_fb_targets(
+                normalized_url,
+                history_ids=history_ids,
+                limit=limit,
+                args=args,
+                no_telegram=args.no_telegram,
+            )
             return _exit_code(results)
         if platform == "youtube":
             args.debug_port = args.debug_port or platform_debug_port("youtube", 9226)
-            results = crawl_youtube.crawl_yt_targets(normalized_url, history_ids=history_ids, limit=limit, args=args, no_telegram=args.no_telegram)
+            results = crawl_youtube.crawl_yt_targets(
+                normalized_url,
+                history_ids=history_ids,
+                limit=limit,
+                args=args,
+                no_telegram=args.no_telegram,
+            )
             return _exit_code(results)
         if platform == "tiktok":
             args.debug_port = args.debug_port or platform_debug_port("tiktok", 9227)
-            results = crawl_tiktok.crawl_tiktok_targets(normalized_url, history_ids=history_ids, limit=limit, args=args, no_telegram=args.no_telegram)
+            results = crawl_tiktok.crawl_tiktok_targets(
+                normalized_url,
+                history_ids=history_ids,
+                limit=limit,
+                args=args,
+                no_telegram=args.no_telegram,
+            )
             return _exit_code(results)
         if platform == "instagram":
-            results = crawl_instagram.crawl_ig_targets(normalized_url, history_ids=history_ids, limit=limit, args=args, no_telegram=args.no_telegram)
+            results = crawl_instagram.crawl_ig_targets(
+                normalized_url,
+                history_ids=history_ids,
+                limit=limit,
+                args=args,
+                no_telegram=args.no_telegram,
+            )
             return _exit_code(results)
         if platform == "threads":
             args.debug_port = args.debug_port or platform_debug_port("threads", 9225)
@@ -237,19 +290,25 @@ def main():
             )
             return _exit_code(results)
         if platform == "bilibili":
-            return _exit_code(crawl_bilibili.crawl_bilibili_targets(normalized_url, history_ids=history_ids, limit=limit, args=args))
+            return _exit_code(
+                crawl_bilibili.crawl_bilibili_targets(
+                    normalized_url, history_ids=history_ids, limit=limit, args=args
+                )
+            )
         if platform == "douyin":
             args.debug_port = args.debug_port or platform_debug_port("douyin", 9228)
-            results = crawl_douyin.crawl_douyin_targets(normalized_url, history_ids=history_ids, limit=limit, args=args)
+            results = crawl_douyin.crawl_douyin_targets(
+                normalized_url, history_ids=history_ids, limit=limit, args=args
+            )
             return _exit_code(results)
     except TimeoutError as error:
-        print(f"Crawler timeout sau {args.timeout_seconds} giay: {error}")
+        print(f"Crawler timed out after {alarm_seconds}s: {error}")
         return 124
     finally:
         if args.timeout_seconds > 0:
             signal.alarm(0)
 
-    print(f"Platform khong duoc ho tro: {platform or '(unknown)'}")
+    print(f"Unsupported platform: {platform or '(unknown)'}")
     return 2
 
 

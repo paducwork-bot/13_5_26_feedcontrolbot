@@ -1,7 +1,7 @@
 #!/bin/zsh
 set -eu
 
-RUNNER_DIR="/Volumes/WD_BLACK/Documents/SoftwareFactory/Projects/13_5_26_feedcontrolbot/app/feedcrawler-runner"
+RUNNER_DIR="/Volumes/WD_BLACK/Documents/SoftwareFactory/projects/automation/feedcontrolbot/app/feedcrawler-runner"
 PYTHON_BIN="$RUNNER_DIR/.venv/bin/python"
 SUPPORT_DIR="$HOME/Library/Application Support/FeedControlBot"
 LOCK_DIR="$SUPPORT_DIR/logs/feedcrawler-runner.lock"

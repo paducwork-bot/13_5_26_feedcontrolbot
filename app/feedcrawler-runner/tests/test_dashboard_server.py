@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -67,31 +68,121 @@ class DashboardServerTest(unittest.TestCase):
         self.assertFalse(dashboard.is_valid_origin("https://evil.example"))
         self.assertTrue(
             dashboard.verify_csrf_form_token(
-                f"csrf_token={dashboard.CSRF_TOKEN}".encode("utf-8"),
+                f"csrf_token={dashboard.CSRF_TOKEN}".encode(),
                 dashboard.CSRF_TOKEN,
             )
         )
-        self.assertFalse(dashboard.verify_csrf_form_token(b"csrf_token=wrong", dashboard.CSRF_TOKEN))
-        rendered = dashboard.render_dashboard(
-            {
-                "generated_at": "2026-11-25T00:00:00+07:00",
-                "data_dir": "/tmp/data",
-                "local": {
-                    "runs": [],
-                    "sent_items": [],
-                    "failed_items": [],
-                    "totals": {"sent_unique": 0, "failed_unique": 0},
-                },
-                "cloud": {"ok": True, "targets": 0, "history": 0, "by_platform": {}, "error": ""},
-                "profile": {
-                    "path": "/tmp/profile",
-                    "cookies": False,
-                    "login_data": False,
-                    "running": False,
-                },
-            }
+        self.assertFalse(
+            dashboard.verify_csrf_form_token(b"csrf_token=wrong", dashboard.CSRF_TOKEN)
         )
-        self.assertIn(f'name="csrf_token" value="{dashboard.CSRF_TOKEN}"', rendered)
+        base_state = {
+            "generated_at": "2026-12-06T00:00:00+07:00",
+            "data_dir": "/tmp/data",
+            "local": {
+                "runs": [],
+                "sent_items": [],
+                "failed_items": [],
+                "totals": {"sent_unique": 0, "failed_unique": 0},
+            },
+            "cloud": {"ok": True, "targets": 0, "history": 0, "by_platform": {}, "error": ""},
+            "profile": {
+                "path": "/tmp/profile",
+                "cookies": False,
+                "login_data": False,
+                "running": False,
+            },
+        }
+        for tab in ("viewer", "warehouse", "ops"):
+            rendered = dashboard.render_dashboard({**base_state, "active_tab": tab})
+            self.assertIn(f'name="csrf_token" value="{dashboard.CSRF_TOKEN}"', rendered)
+
+    def test_collect_warehouse_profile_and_supply_vs_demand(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir)
+            wh_dir = data_dir / "warehouse"
+            wh_dir.mkdir(parents=True)
+            db_path = wh_dir / "warehouse.sqlite3"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE videos (
+                  video_key TEXT PRIMARY KEY,
+                  platform TEXT,
+                  account_handle TEXT,
+                  has_video INTEGER,
+                  has_transcript INTEGER,
+                  duration_sec REAL,
+                  audio_gate_status TEXT,
+                  classification_status TEXT,
+                  primary_topic TEXT,
+                  labels_json TEXT,
+                  video_language TEXT,
+                  quality_grade TEXT,
+                  quality_score REAL,
+                  selection_score REAL,
+                  audio_type TEXT,
+                  content_format TEXT,
+                  active_assessment_version TEXT,
+                  views INTEGER,
+                  likes INTEGER,
+                  saves INTEGER,
+                  comments INTEGER,
+                  shares INTEGER,
+                  published_at TEXT
+                );
+                INSERT INTO videos VALUES (
+                  'tiktok:1', 'tiktok', 'dev_a', 1, 1, 45.0, 'transcript_ready',
+                  'classified_auto', 'technology-ai-tools', '["technology-ai-tools"]', 'en',
+                  'A', 88.0, 86.0, 'speech', 'explainer', 'auto_v3',
+                  10000, 900, 100, 20, 15, '2026-12-06T00:00:00Z'
+                );
+                INSERT INTO videos VALUES (
+                  'douyin:2', 'douyin', 'chef_b', 1, 0, 30.0, 'pending_audio_transcript',
+                  'pending_audio_transcript', NULL, NULL, NULL,
+                  NULL, NULL, NULL, 'unknown', NULL, NULL,
+                  NULL, 500, 40, 10, 5, '2026-12-06T00:00:00Z'
+                );
+                INSERT INTO videos VALUES (
+                  'youtube:3', 'youtube', 'yt_c', 1, 1, 90.0, 'transcript_ready',
+                  'classified_auto', 'finance-personal', '["finance-personal"]', 'vi',
+                  'B', 75.0, 74.0, 'speech', 'talking_head', 'auto_v3',
+                  4000, 200, NULL, 12, NULL, '2026-12-06T00:00:00Z'
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            wh = dashboard.collect_warehouse_profile(data_dir)
+            self.assertTrue(wh["ok"])
+            self.assertEqual(wh["total_videos"], 3)
+            self.assertEqual(wh["classified_count"], 2)
+            self.assertEqual(wh["unclassified_count"], 1)
+            self.assertEqual(wh["pending_audio_count"], 1)
+            self.assertEqual(wh["auto_v3_count"], 2)
+            self.assertTrue(any("Douyin" in item for item in wh["platform_limits"]))
+            self.assertTrue(any("YouTube" in item for item in wh["platform_limits"]))
+
+            sd = dashboard.build_supply_vs_demand(
+                wh,
+                {
+                    "inspect": {
+                        "longTermAffinities": {
+                            "primary_topic": [
+                                {
+                                    "value": "technology-ai-tools",
+                                    "score": 0.65,
+                                    "exposures": 5,
+                                    "positives": 4,
+                                    "negatives": 0,
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+            ai_row = next(r for r in sd if r["topic_id"] == "technology-ai-tools")
+            self.assertEqual(ai_row["signal"], "Nên săn thêm kênh")
 
 
 if __name__ == "__main__":

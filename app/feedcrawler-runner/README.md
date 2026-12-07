@@ -40,13 +40,30 @@ profile is preferred and new logins from that crawl do not need to persist.
 
 ## Run Once
 
-This sends to Telegram, syncs delivery metadata, then deletes sent media.
-It does not preserve a durable local video archive. Use
-[operations](../../project-os/operations.md) for recovery and reconciliation.
+This sends to Telegram, retains a verified bundle (media, metadata, subtitles, extracted audio) into the local Video Warehouse (`DATA_DIR/warehouse/` by default, or `WAREHOUSE_DIR`), syncs delivery metadata, then cleans delivered staging media. Use [operations](../../project-os/operations.md) for recovery and reconciliation.
 
 ```bash
 .venv/bin/python run_daily.py
 ```
+
+## Unified Local Video Warehouse
+
+All retained videos, lossless extracted audio (`audio/audio.m4a`), subtitles/ASR scripts (`transcripts/script.txt`), crawl metadata, and versioned assessments (`auto_v2.json` with bilingual `languages`/`instruction_language`/`target_language` and separated `audio_type = 'music_only'` + `music-rubric.v1`) live under one root folder (`DATA_DIR/warehouse/` by default, configurable via `WAREHOUSE_DIR`) with a local SQLite index (`warehouse.sqlite3`, including `v_speech_videos` and `v_music_only_videos` views) and relative paths only.
+
+```bash
+.venv/bin/python -m feedcrawler.warehouse status
+.venv/bin/python -m feedcrawler.warehouse migrate --move
+.venv/bin/python -m feedcrawler.warehouse extract-audio
+.venv/bin/python -m feedcrawler.warehouse transcribe
+.venv/bin/python -m feedcrawler.warehouse lyrics-sync --scope music
+.venv/bin/python -m feedcrawler.warehouse classify --scope all --concurrency 4
+.venv/bin/python -m feedcrawler.warehouse backfill-metrics
+.venv/bin/python -m feedcrawler.warehouse publish-telegram --dry-run
+.venv/bin/python -m feedcrawler.warehouse verify
+.venv/bin/python -m feedcrawler.warehouse restore tiktok:<post_id> /tmp/restored
+```
+
+On Apple Silicon macOS, `mlx-whisper` (listed in `requirements.txt`) provides local offline ASR for videos with spoken audio that lack platform subtitles. `warehouse lyrics-sync` uses local `demucs` + `silero-vad` to separate vocal songs from instrumental tracks (marking instrumental videos so `app/rub-web` hides ASR hallucinations), looks up songs metadata-first with free `shazamio` fallback, fetches synced lyrics (`LRCLIB`/`syncedlyrics`/Shazam), and writes checksum-verified `lyrics_verified_<lang>.srt` + `song_match.json` without overwriting `asr_mlx_whisper.srt`.
 
 For a debug run that crawls up to three targets at the same time:
 
@@ -137,11 +154,15 @@ See `project-os/architecture.md` and `referral/youtube-download-comparison.md`.
 
 ## Account-pool maintenance
 
-The account-pool runner evaluates queued shared links, runs keyword discovery
-policies, sends pending review cards and performs bounded lifecycle checks. It
-never approves shared-link candidates automatically. A confirmed account
-`not_found` result requires two separated observations before its legacy Link,
-catalog route and pool memberships are removed; access errors remain retryable.
+The account-pool runner evaluates queued manual shared links (video or profile
+URLs) using Level 2 deep inspection (full profile facts, full captions, and up
+to 3 sampled videos via subtitles/`mlx-whisper` ASR + keyframes/Apple Vision OCR
+and multimodal LLM), sends review cards to admin private chat, and performs
+lightweight periodic lifecycle checks. Autonomous keyword discovery is kept
+dormant behind `ENABLE_ACCOUNT_DISCOVERY=1` (default `0` / paused), and
+candidates are never approved automatically. A confirmed account `not_found`
+result requires two separated observations before its legacy Link, catalog route
+and pool memberships are removed; access errors remain retryable.
 
 ```bash
 .venv/bin/python run_account_pools.py --max-jobs 3
@@ -190,6 +211,11 @@ Remaining runner cleanup is tracked in `project-os/specs/backlog/runner-cleanup.
 │   ├── sync_cloud.py           # Cloud targets/history fetch and delivery sync helpers
 │   ├── manage_crawl.py         # Crawl plan, dispatch, crawl result manifests
 │   ├── delivery.py             # Telegram upload, delivery records, manifests, cleanup
+│   ├── warehouse.py            # Unified local Video Warehouse (SQLite index, bundles, audio, ASR)
+│   ├── music_lyrics.py         # Local vocal/instrumental filter, song match & verified lyrics sync
+│   ├── video_classifier.py     # Keyframe extraction + LLM taxonomy classification & rubric grading
+│   ├── warehouse_publisher.py  # Minimalist Telegram Big-Topic publisher for warehouse bundles
+│   ├── archive.py              # Relative-path content-addressed archive helper
 │   ├── ingestion.py            # Scan/dedupe helpers shared by platform crawlers
 │   ├── config.py               # Runner root and canonical DATA_DIR resolution
 │   ├── paths.py

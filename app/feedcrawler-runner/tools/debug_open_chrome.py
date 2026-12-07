@@ -7,17 +7,27 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
 from pathlib import Path
 
-
 RUNNER_ROOT = Path(__file__).resolve().parents[1]
+if str(RUNNER_ROOT) not in sys.path:
+    sys.path.insert(0, str(RUNNER_ROOT))
+
+from feedcrawler.chrome import (  # noqa: E402
+    DEFAULT_CHROME_BIN,
+    DEFAULT_RUNTIME_TEMP_DIR,
+    build_chrome_args,
+    clean_stale_chrome_locks,
+    terminate_browser_process,
+)
+
 REPO_ROOT = RUNNER_ROOT.parents[1]
-DEFAULT_CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 DEFAULT_PROFILE_DIR = str((RUNNER_ROOT / ".chrome-feedcontrol-profile").resolve())
-DEFAULT_RUNTIME_ROOT = "/Volumes/WD_BLACK/System/Temp"
+DEFAULT_RUNTIME_ROOT = DEFAULT_RUNTIME_TEMP_DIR
 DEFAULT_URL = "https://www.instagram.com/"
 
 
@@ -134,7 +144,9 @@ def launch_chrome(args, chrome_args: list[str], log_path: Path):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Open a visible Chrome window for Instagram login/debug.")
+    parser = argparse.ArgumentParser(
+        description="Open a visible Chrome window for Instagram login/debug."
+    )
     parser.add_argument(
         "--url",
         default=os.environ.get("SOCIAL_PROFILE_URL", "").strip() or DEFAULT_URL,
@@ -202,6 +214,8 @@ def main() -> int:
 
     if args.profile_mode == "original":
         user_data_dir = profile_dir
+        user_data_dir.mkdir(parents=True, exist_ok=True)
+        clean_stale_chrome_locks(user_data_dir)
     elif args.profile_mode == "copy":
         user_data_dir = copy_profile_to_temp(profile_dir, runtime_root)
         cleanup_profile = user_data_dir
@@ -210,16 +224,12 @@ def main() -> int:
         cleanup_profile = user_data_dir
 
     debug_port = resolve_debug_port(args.debug_port, 9333)
-    chrome_args = [
-        f"--remote-debugging-port={debug_port}",
-        "--remote-debugging-address=127.0.0.1",
-        "--no-first-run",
-        "--no-default-browser-check",
-        f"--user-data-dir={user_data_dir}",
-    ]
-    if args.new_window:
-        chrome_args.append("--new-window")
-    chrome_args.append(args.url)
+    chrome_args = build_chrome_args(
+        user_data_dir,
+        debug_port,
+        args.url,
+        new_window=bool(args.new_window),
+    )
 
     log_path = runtime_root / f"debug_open_chrome_{debug_port}.log"
     process = launch_chrome(args, chrome_args, log_path)
@@ -244,11 +254,7 @@ def main() -> int:
     try:
         input("Press Enter to close this Chrome debug window...")
     finally:
-        try:
-            process.terminate()
-            process.wait(timeout=5)
-        except Exception:
-            pass
+        terminate_browser_process(process, debug_port=debug_port)
         if cleanup_profile:
             shutil.rmtree(cleanup_profile, ignore_errors=True)
             print(f"Removed temp profile: {cleanup_profile}")

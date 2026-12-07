@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import httpx
+
 from feedcrawler.platforms import direct_api as api
 from feedcrawler.platforms import subtitles as sub
 

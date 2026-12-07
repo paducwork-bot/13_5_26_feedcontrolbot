@@ -10,7 +10,6 @@ import mimetypes
 import os
 import re
 import shutil
-import socket
 import time
 import urllib.error
 import urllib.parse
@@ -19,9 +18,18 @@ from pathlib import Path
 
 from feedcrawler.cdp import CDPClient
 from feedcrawler.chrome import (
+    DEFAULT_RUNTIME_TEMP_DIR,
+)
+from feedcrawler.chrome import (
     cleanup_runtime_profile as _cleanup_runtime_profile,
+)
+from feedcrawler.chrome import (
     copy_profile_to_temp as _copy_profile_to_temp,
+)
+from feedcrawler.chrome import (
     open_chrome as _open_chrome,
+)
+from feedcrawler.chrome import (
     terminate_browser_process as _terminate_browser_process,
 )
 from feedcrawler.config import (
@@ -37,12 +45,11 @@ from feedcrawler.ingestion import (
 )
 from feedcrawler.paths import sanitize_path_part, write_crawl_marker
 
-
 PROFILE_DIR = str(runner_chrome_profile_dir())
 THREADS_URL = "https://www.threads.com/@huyentrangtrf"
 DEBUG_PORT = 9225
 CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-CHROME_RUNTIME_TEMP_DIR = "/Volumes/WD_BLACK/System/Temp"
+CHROME_RUNTIME_TEMP_DIR = DEFAULT_RUNTIME_TEMP_DIR
 
 DATA_DIR = str(runner_data_dir(os.environ.get("DATA_DIR")))
 MEDIA_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".m4v", ".webm"}
@@ -83,7 +90,11 @@ def normalize_threads_url(value):
 
 def is_threads_host(host):
     host = (host or "").lower().lstrip(".")
-    return host in {"threads.com", "threads.net"} or host.endswith(".threads.com") or host.endswith(".threads.net")
+    return (
+        host in {"threads.com", "threads.net"}
+        or host.endswith(".threads.com")
+        or host.endswith(".threads.net")
+    )
 
 
 def threads_username_from_url(value):
@@ -125,7 +136,9 @@ def clean_threads_post_url(value):
         parsed = urllib.parse.urlparse(normalized)
     except ValueError:
         return normalized
-    return urllib.parse.urlunparse((parsed.scheme or "https", parsed.netloc, parsed.path, "", "", ""))
+    return urllib.parse.urlunparse(
+        (parsed.scheme or "https", parsed.netloc, parsed.path, "", "", "")
+    )
 
 
 def is_threads_post_url(value):
@@ -151,8 +164,6 @@ def _configure_runtime(output_dir=None, debug_port=None, profile_dir=""):
         DEBUG_PORT = int(debug_port)
     if profile_dir:
         PROFILE_DIR = profile_dir
-
-
 
 
 def terminate_browser_process(browser_process):
@@ -221,7 +232,7 @@ def wait_for_threads_tab(target_url, debug_port=None):
                 page_url = page.get("url", "")
                 if _page_matches_target(page_url, target_url):
                     return page["webSocketDebuggerUrl"]
-        except (urllib.error.URLError, TimeoutError, ConnectionError, socket.timeout):
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
             pass
         time.sleep(1)
 
@@ -802,7 +813,9 @@ async includeDebug => {
   };
 }
 """
-    value = evaluate(cdp, f"({script})({json.dumps(bool(include_debug))})", await_promise=True, timeout=70)
+    value = evaluate(
+        cdp, f"({script})({json.dumps(bool(include_debug))})", await_promise=True, timeout=70
+    )
     if not isinstance(value, dict):
         return {
             "text": str(value or "").strip(),
@@ -1136,7 +1149,9 @@ def download_media_files(cdp, media_items, output_dir):
         media_type = media.get("type", "image")
         print(f"Dang tai Threads {media_type} #{index}...")
         payload = fetch_media_as_data_url(cdp, url)
-        extension = extension_for_media(media_type, payload.get("mime", ""), media.get("extHint", ""))
+        extension = extension_for_media(
+            media_type, payload.get("mime", ""), media.get("extHint", "")
+        )
         filename = f"{index:02d}_{media_type}{extension}"
         output_path = os.path.join(output_dir, filename)
         if os.path.exists(output_path):
@@ -1150,7 +1165,9 @@ def download_media_files(cdp, media_items, output_dir):
                 saved_files.append(output_path)
                 continue
             except Exception as error:
-                print(f"Bo qua media #{index}: {payload.get('error', 'khong tai duoc')}; direct={error}")
+                print(
+                    f"Bo qua media #{index}: {payload.get('error', 'khong tai duoc')}; direct={error}"
+                )
                 continue
 
         if is_non_media_mime(payload.get("mime", "")):
@@ -1200,7 +1217,9 @@ def crawl_threads_post_url(profile_url, candidate, output_dir=None, args=None):
     candidate = normalize_candidate("threads", candidate)
     post_url = clean_threads_post_url(candidate.get("url", ""))
     post_id = candidate.get("post_id") or extract_social_post_id("threads", post_url)
-    target_profile_url = candidate.get("profile_url") or profile_url or threads_profile_url_from_post(post_url)
+    target_profile_url = (
+        candidate.get("profile_url") or profile_url or threads_profile_url_from_post(post_url)
+    )
     if is_threads_post_url(target_profile_url):
         target_profile_url = threads_profile_url_from_post(post_url, target_profile_url)
     output_path = _threads_output_dir(output_base, target_profile_url, post_id)
@@ -1226,7 +1245,9 @@ def crawl_threads_post_url(profile_url, candidate, output_dir=None, args=None):
         if not post.get("postId"):
             post["postId"] = post_id
         if not post.get("username"):
-            post["username"] = threads_username_from_url(post.get("postUrl", "")) or threads_username_from_url(target_profile_url)
+            post["username"] = threads_username_from_url(
+                post.get("postUrl", "")
+            ) or threads_username_from_url(target_profile_url)
 
         if not post.get("text") and not post.get("media") and not _arg(args, "debug", False):
             post = extract_threads_post(cdp, include_debug=True)
@@ -1247,8 +1268,14 @@ def crawl_threads_post_url(profile_url, candidate, output_dir=None, args=None):
 
         debug_paths = []
         if _arg(args, "debug", False) or (not post.get("text") and not post.get("media")):
-            reason = "threads_debug_requested" if _arg(args, "debug", False) else "threads_post_content_not_found"
-            debug_paths.append(write_debug_file(output_path, reason, {"candidate": candidate, "post": post}))
+            reason = (
+                "threads_debug_requested"
+                if _arg(args, "debug", False)
+                else "threads_post_content_not_found"
+            )
+            debug_paths.append(
+                write_debug_file(output_path, reason, {"candidate": candidate, "post": post})
+            )
             debug_paths.extend(write_debug_artifacts(output_path, post))
 
         existing_files = list_existing_media_files(output_path)
@@ -1275,7 +1302,9 @@ def crawl_threads_post_url(profile_url, candidate, output_dir=None, args=None):
             print("\nKhong phat hien anh/video can luu trong post Threads.")
 
         if not post.get("text") and not saved_files:
-            failed_dir = _threads_failed_output_dir(output_base, target_profile_url, "threads_post_extract", post_id)
+            failed_dir = _threads_failed_output_dir(
+                output_base, target_profile_url, "threads_post_extract", post_id
+            )
             debug = get_page_debug_text(cdp)
             debug_path = write_debug_file(
                 failed_dir,

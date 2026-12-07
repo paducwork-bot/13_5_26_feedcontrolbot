@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: E501
 
 import base64
 import json
@@ -6,7 +7,6 @@ import mimetypes
 import os
 import re
 import shutil
-import socket
 import time
 import urllib.error
 import urllib.parse
@@ -14,15 +14,39 @@ import urllib.request
 
 from feedcrawler.cdp import CDPClient
 from feedcrawler.chrome import (
+    DEFAULT_RUNTIME_TEMP_DIR,
+)
+from feedcrawler.chrome import (
     cleanup_runtime_profile as _cleanup_runtime_profile,
+)
+from feedcrawler.chrome import (
     copy_profile_to_temp as _copy_profile_to_temp,
+)
+from feedcrawler.chrome import (
     open_chrome as _open_chrome,
+)
+from feedcrawler.chrome import (
     terminate_browser_process as _terminate_browser_process,
 )
 from feedcrawler.config import (
     RUNNER_ROOT,
     runner_chrome_profile_dir,
     runner_data_dir,
+)
+from feedcrawler.ingestion import (
+    extract_social_post_id as _extract_social_post_id,
+)
+from feedcrawler.ingestion import (
+    filter_new_candidates as _filter_new_candidates,
+)
+from feedcrawler.ingestion import (
+    history_ids_from_env as _history_ids_from_env,
+)
+from feedcrawler.ingestion import (
+    normalize_candidate as _normalize_candidate,
+)
+from feedcrawler.ingestion import (
+    print_ingestion_plan as _print_ingestion_plan,
 )
 from feedcrawler.paths import (
     failed_output_dir,
@@ -31,13 +55,12 @@ from feedcrawler.paths import (
     write_crawl_marker,
 )
 
-
 PROFILE_DIR = str(runner_chrome_profile_dir())
 FACEBOOK_URL = ""
 DEBUG_PORT = 9222
 CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
-CHROME_RUNTIME_TEMP_DIR = "/Volumes/WD_BLACK/System/Temp"
+CHROME_RUNTIME_TEMP_DIR = DEFAULT_RUNTIME_TEMP_DIR
 
 
 def terminate_browser_process(browser_process):
@@ -46,6 +69,8 @@ def terminate_browser_process(browser_process):
 
 def cleanup_runtime_profile(runtime_profile):
     _cleanup_runtime_profile(runtime_profile, CHROME_RUNTIME_TEMP_DIR)
+
+
 SCRIPT_DIR = str(RUNNER_ROOT)
 
 
@@ -53,7 +78,7 @@ def load_env_file(path):
     if not os.path.exists(path):
         return
 
-    with open(path, "r", encoding="utf-8") as file:
+    with open(path, encoding="utf-8") as file:
         for raw_line in file:
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
@@ -95,8 +120,6 @@ DATA_DIR = str(runner_data_dir(os.environ.get("DATA_DIR")))
 MEDIA_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".m4v", ".webm"}
 
 
-
-
 def open_chrome():
     return _open_chrome(
         FACEBOOK_URL,
@@ -121,7 +144,7 @@ def get_json(url, timeout=2):
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
-    except socket.timeout as error:
+    except TimeoutError as error:
         raise urllib.error.URLError(error) from error
 
 
@@ -725,7 +748,15 @@ async () => {
             wait_for_dom(cdp)
     value = result.get("result", {}).get("value", {})
     if not isinstance(value, dict):
-        return {"text": str(value).strip(), "profileName": "", "postUrl": "", "sharedPostUrl": "", "media": [], "debugText": "", "debugHtml": ""}
+        return {
+            "text": str(value).strip(),
+            "profileName": "",
+            "postUrl": "",
+            "sharedPostUrl": "",
+            "media": [],
+            "debugText": "",
+            "debugHtml": "",
+        }
     value["text"] = value.get("text", "").strip()
     value["profileName"] = value.get("profileName", "").strip()
     value["postUrl"] = value.get("postUrl", "").strip()
@@ -840,16 +871,6 @@ def extract_post_id_from_url(url):
 def sanitize_folder_name(value):
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("._")
     return cleaned[:120]
-
-
-def get_post_output_dir(post):
-    post_id = extract_post_id_from_url(post.get("postUrl", ""))
-    if not post_id:
-        post_id = post_hash_id(post.get("text", ""))
-
-    output_dir = post_output_dir(DATA_DIR, "facebook", FACEBOOK_URL, post_id)
-    write_crawl_marker(output_dir, "facebook", FACEBOOK_URL, post_id)
-    return str(output_dir), post_id
 
 
 def write_content_file(output_dir, post):
@@ -968,7 +989,9 @@ def download_media_files(cdp, media_items, output_dir):
                 saved_files.append(output_path)
                 continue
             except Exception as error:
-                print(f"Bo qua media #{index}: {payload.get('error', 'khong tai duoc')}; direct={error}")
+                print(
+                    f"Bo qua media #{index}: {payload.get('error', 'khong tai duoc')}; direct={error}"
+                )
                 continue
 
         data_url = payload.get("dataUrl", "")
@@ -1041,14 +1064,6 @@ def get_page_debug_text(cdp):
     )
     return result.get("result", {}).get("value", {})
 
-
-from feedcrawler.ingestion import (
-    extract_social_post_id as _extract_social_post_id,
-    filter_new_candidates as _filter_new_candidates,
-    history_ids_from_env as _history_ids_from_env,
-    normalize_candidate as _normalize_candidate,
-    print_ingestion_plan as _print_ingestion_plan,
-)
 
 FACEBOOK_TARGET_PROFILE_URL = FACEBOOK_URL
 
@@ -1191,14 +1206,18 @@ async payload => {
   return rows.slice(0, limit);
 }
 """
-        value = cdp.call(
-            "Runtime.evaluate",
-            {
-                "expression": f"({script})({json.dumps({'limit': int(limit), 'isGroup': is_group})})",
-                "awaitPromise": True,
-                "returnByValue": True,
-            },
-        ).get("result", {}).get("value", [])
+        value = (
+            cdp.call(
+                "Runtime.evaluate",
+                {
+                    "expression": f"({script})({json.dumps({'limit': int(limit), 'isGroup': is_group})})",
+                    "awaitPromise": True,
+                    "returnByValue": True,
+                },
+            )
+            .get("result", {})
+            .get("value", [])
+        )
         candidates = []
         for item in value if isinstance(value, list) else []:
             url = item.get("url", "") if isinstance(item, dict) else ""
@@ -1261,10 +1280,14 @@ def run_facebook_crawler(no_telegram=False):
             print(debug.get("text", ""))
             print("\n===== DEBUG ARTICLES =====\n")
             for article in debug.get("articles", []):
-                print(f"ARTICLE #{article.get('index')} height={article.get('height')} messageCount={article.get('messageCount')}")
+                print(
+                    f"ARTICLE #{article.get('index')} height={article.get('height')} messageCount={article.get('messageCount')}"
+                )
                 print(article.get("text", ""))
                 print("---")
-            debug_dir = failed_output_dir(DATA_DIR, "facebook", FACEBOOK_TARGET_PROFILE_URL, "facebook_post_extract")
+            debug_dir = failed_output_dir(
+                DATA_DIR, "facebook", FACEBOOK_TARGET_PROFILE_URL, "facebook_post_extract"
+            )
             debug_path = write_failure_debug_file(
                 debug_dir,
                 "facebook_post_not_found",
@@ -1293,7 +1316,9 @@ def run_facebook_crawler(no_telegram=False):
                 print(path)
         if history_has_post("facebook", post_id):
             print("\n===== SKIP HISTORY =====\n")
-            print(f"facebook:{post_id} da co trong Sent_History/Crawled_Links; bo qua download/gui lai.")
+            print(
+                f"facebook:{post_id} da co trong Sent_History/Crawled_Links; bo qua download/gui lai."
+            )
             return 0
         if post_url:
             print("\n===== LINK BAI POST =====\n")
@@ -1430,7 +1455,9 @@ def run_facebook_story_crawler(profile_url, story_url, no_telegram=False, includ
                 print(path)
         if history_has_post("facebook", post_id):
             print("\n===== SKIP HISTORY =====\n")
-            print(f"facebook:{post_id} da co trong Sent_History/Crawled_Links; bo qua download/gui lai.")
+            print(
+                f"facebook:{post_id} da co trong Sent_History/Crawled_Links; bo qua download/gui lai."
+            )
             return 0
 
         saved_files = download_media_files(cdp, post.get("media", []), str(output_dir))

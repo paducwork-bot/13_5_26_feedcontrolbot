@@ -1,10 +1,35 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>com.feedcontrolbot.account-pools</string>
-<key>ProgramArguments</key><array><string>/bin/zsh</string><string>/Volumes/WD_BLACK/Documents/SoftwareFactory/Projects/13_5_26_feedcontrolbot/app/feedcrawler-runner/bin/run_account_pools_launchd.sh</string></array>
-<key>StartInterval</key><integer>300</integer>
-<key>RunAtLoad</key><false/>
-<key>StandardOutPath</key><string>/Users/sever/Library/Application Support/FeedControlBot/logs/account-pools.log</string>
-<key>StandardErrorPath</key><string>/Users/sever/Library/Application Support/FeedControlBot/logs/account-pools-error.log</string>
-</dict></plist>
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.feedcontrolbot.account-pools</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>/Users/sever/Library/Application Support/FeedControlBot/run_account_pools_launchd.sh</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/sever/Library/Application Support/FeedControlBot</string>
+
+  <key>StartInterval</key>
+  <integer>30</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/sever/Library/Application Support/FeedControlBot/logs/account-pools.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/Users/sever/Library/Application Support/FeedControlBot/logs/account-pools-error.log</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+</dict>
+</plist>

@@ -9,7 +9,6 @@ from feedcrawler.paths import (
     write_crawl_marker,
 )
 
-
 DOUYIN_PROFILE_ID = "MS4wLjABAAAAYkvPhj2j6GDt4y9nOuV5w5mrOCxJcCVnO-kPbj3N0ktYn6TlhN7NSwAH9dbUIwHA"
 DOUYIN_PROFILE_URL = f"https://www.douyin.com/user/{DOUYIN_PROFILE_ID}"
 

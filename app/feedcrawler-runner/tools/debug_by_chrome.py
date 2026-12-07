@@ -13,13 +13,19 @@ import urllib.request
 from pathlib import Path
 
 from feedcrawler.cdp import CDPClient
-
+from feedcrawler.chrome import (
+    DEFAULT_RUNTIME_TEMP_DIR,
+    build_chrome_args,
+    terminate_browser_process,
+)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = SCRIPT_DIR.parent
 REPO_ROOT = PROJECT_DIR.parents[1]
-CHROME_RUNTIME_TEMP_DIR = Path("/Volumes/WD_BLACK/System/Temp")
-DEFAULT_BOT_URL = "https://web.telegram.org/k/#@Controllfeed_bot"
+CHROME_RUNTIME_TEMP_DIR = Path(
+    os.environ.get("CHROME_RUNTIME_TEMP_DIR") or DEFAULT_RUNTIME_TEMP_DIR
+)
+DEFAULT_BOT_URL = os.environ.get("TELEGRAM_WEB_BOT_URL", "https://web.telegram.org/k/")
 
 
 def load_env_file(path: Path) -> None:
@@ -50,7 +56,9 @@ def env_int(name: str, default: int) -> int:
 
 load_env_file(PROJECT_DIR / ".env")
 
-CHROME_BIN = os.environ.get("CHROME_BIN", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+CHROME_BIN = os.environ.get(
+    "CHROME_BIN", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+)
 CHROME_PROFILE_DIR = Path(
     os.environ.get("CHROME_PROFILE_DIR", PROJECT_DIR / ".chrome-feedcontrol-profile")
 ).expanduser()
@@ -59,12 +67,12 @@ if not CHROME_PROFILE_DIR.is_absolute():
 CHROME_DEBUG_PORT = env_int("CHROME_DEBUG_PORT", 9222)
 
 
-
-
 def copy_profile_to_temp() -> Path:
     CHROME_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     CHROME_RUNTIME_TEMP_DIR.mkdir(parents=True, exist_ok=True)
-    runtime_profile = Path(tempfile.mkdtemp(prefix="telegram_debug_profile_", dir=CHROME_RUNTIME_TEMP_DIR))
+    runtime_profile = Path(
+        tempfile.mkdtemp(prefix="telegram_debug_profile_", dir=CHROME_RUNTIME_TEMP_DIR)
+    )
 
     ignored_names = {
         "BrowserMetrics",
@@ -98,12 +106,7 @@ def get_json(url: str, timeout=2):
 def launch_chrome(runtime_profile: Path, url: str):
     args = [
         CHROME_BIN,
-        f"--remote-debugging-port={CHROME_DEBUG_PORT}",
-        "--remote-debugging-address=127.0.0.1",
-        "--no-first-run",
-        "--no-default-browser-check",
-        f"--user-data-dir={runtime_profile}",
-        url,
+        *build_chrome_args(runtime_profile, CHROME_DEBUG_PORT, url),
     ]
     return subprocess.Popen(args)
 
@@ -121,14 +124,16 @@ def wait_for_telegram_tab() -> str:
         except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
             last_error = error
         time.sleep(1)
-    raise TimeoutError(f"Khong ket noi duoc Chrome debug port {CHROME_DEBUG_PORT}: {last_error}")
+    raise TimeoutError(f"Could not connect to Chrome debug port {CHROME_DEBUG_PORT}: {last_error}")
 
 
 def wait_for_telegram_ready(cdp: CDPClient) -> None:
     script = """
 (() => {
   const text = document.body?.innerText || '';
-  const input = document.querySelector('[contenteditable="true"], div.input-message-input, div[role="textbox"]');
+  const input = document.querySelector(
+    '[contenteditable="true"], div.input-message-input, div[role="textbox"]'
+  );
   return {
     readyState: document.readyState,
     hasInput: Boolean(input),
@@ -144,7 +149,7 @@ def wait_for_telegram_ready(cdp: CDPClient) -> None:
         if last_state.get("hasInput"):
             return
         time.sleep(2)
-    raise TimeoutError(f"Telegram Web chua san sang hoac chua dang nhap. State={last_state}")
+    raise TimeoutError(f"Telegram Web is not ready or not logged in. State={last_state}")
 
 
 def wait_for_page_loaded(cdp: CDPClient) -> None:
@@ -160,10 +165,13 @@ def wait_for_page_loaded(cdp: CDPClient) -> None:
     while time.time() < deadline:
         result = cdp.call("Runtime.evaluate", {"expression": script, "returnByValue": True})
         last_state = result.get("result", {}).get("value", {})
-        if last_state.get("readyState") == "complete" and int(last_state.get("textLength") or 0) > 20:
+        if (
+            last_state.get("readyState") == "complete"
+            and int(last_state.get("textLength") or 0) > 20
+        ):
             return
         time.sleep(1)
-    raise TimeoutError(f"Telegram Web chua load du noi dung. State={last_state}")
+    raise TimeoutError(f"Telegram Web did not finish loading content. State={last_state}")
 
 
 def send_telegram_web_message(cdp: CDPClient, command: str) -> None:
@@ -177,7 +185,11 @@ def send_telegram_web_message(cdp: CDPClient, command: str) -> None:
   ];
   const input = selectors.map(selector => document.querySelector(selector)).find(Boolean);
   if (!input) {{
-    return {{ok: false, error: 'composer not found', text: (document.body?.innerText || '').slice(0, 3000)}};
+    return {{
+      ok: false,
+      error: 'composer not found',
+      text: (document.body?.innerText || '').slice(0, 3000)
+    }};
   }}
   input.scrollIntoView({{block: 'center'}});
   const rect = input.getBoundingClientRect();
@@ -198,13 +210,25 @@ def send_telegram_web_message(cdp: CDPClient, command: str) -> None:
     x = int(payload["x"])
     y = int(payload["y"])
     cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
-    cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1})
-    cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1})
+    cdp.call(
+        "Input.dispatchMouseEvent",
+        {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
+    )
+    cdp.call(
+        "Input.dispatchMouseEvent",
+        {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
+    )
     time.sleep(0.5)
     cdp.call("Input.insertText", {"text": command})
     time.sleep(0.5)
-    cdp.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
-    cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+    cdp.call(
+        "Input.dispatchKeyEvent",
+        {"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
+    )
+    cdp.call(
+        "Input.dispatchKeyEvent",
+        {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
+    )
 
 
 def dump_page_debug(cdp: CDPClient, output_path: Path) -> None:
@@ -213,7 +237,9 @@ def dump_page_debug(cdp: CDPClient, output_path: Path) -> None:
   url: location.href,
   title: document.title,
   text: (document.body?.innerText || '').slice(0, 20000),
-  inputs: Array.from(document.querySelectorAll('[contenteditable="true"], div[role="textbox"], textarea, input'))
+  inputs: Array.from(
+    document.querySelectorAll('[contenteditable="true"], div[role="textbox"], textarea, input')
+  )
     .map((node, index) => ({
       index,
       tag: node.tagName,
@@ -226,7 +252,7 @@ def dump_page_debug(cdp: CDPClient, output_path: Path) -> None:
     result = cdp.call("Runtime.evaluate", {"expression": script, "returnByValue": True})
     payload = result.get("result", {}).get("value", {})
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"Da ghi debug: {output_path}")
+    print(f"Wrote debug dump: {output_path}")
 
 
 def capture_screenshot(cdp: CDPClient, output_path: Path) -> None:
@@ -234,21 +260,15 @@ def capture_screenshot(cdp: CDPClient, output_path: Path) -> None:
     result = cdp.call("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True})
     data = result.get("data", "")
     if not data:
-        raise RuntimeError("Chrome khong tra ve screenshot data")
+        raise RuntimeError("Chrome did not return screenshot data")
     output_path.write_bytes(base64.b64decode(data))
-    print(f"Da ghi screenshot: {output_path}")
+    print(f"Wrote screenshot: {output_path}")
 
 
 def cleanup(process, runtime_profile: Path, keep_profile: bool) -> None:
-    if process and process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
+    terminate_browser_process(process, debug_port=CHROME_DEBUG_PORT)
     if keep_profile:
-        print(f"Giữ runtime profile: {runtime_profile}")
+        print(f"Keeping runtime profile: {runtime_profile}")
         return
     try:
         shutil.rmtree(runtime_profile)
@@ -259,16 +279,32 @@ def cleanup(process, runtime_profile: Path, keep_profile: bool) -> None:
 def build_parser():
     parser = argparse.ArgumentParser(description="Debug Telegram Web automation via Chrome CDP")
     parser.add_argument("--url", default=DEFAULT_BOT_URL, help="Telegram Web chat URL")
-    parser.add_argument("--command", default="/list_links", help="Command/message to send from logged-in Telegram Web account")
-    parser.add_argument("--wait-after-send", type=int, default=8, help="Seconds to wait before dumping page debug")
-    parser.add_argument("--keep-profile", action="store_true", help="Keep copied runtime Chrome profile for inspection")
-    parser.add_argument("--dump-only", action="store_true", help="Open Telegram Web and dump debug without sending a message")
+    parser.add_argument(
+        "--command",
+        default="/list_links",
+        help="Command/message to send from logged-in Telegram Web account",
+    )
+    parser.add_argument(
+        "--wait-after-send", type=int, default=8, help="Seconds to wait before dumping page debug"
+    )
+    parser.add_argument(
+        "--keep-profile",
+        action="store_true",
+        help="Keep copied runtime Chrome profile for inspection",
+    )
+    parser.add_argument(
+        "--dump-only",
+        action="store_true",
+        help="Open Telegram Web and dump debug without sending a message",
+    )
     parser.add_argument(
         "--debug-output",
         default=str(PROJECT_DIR / "telegram_web_debug.json"),
         help="Path for dumped Telegram Web debug JSON",
     )
-    parser.add_argument("--screenshot-output", default="", help="Optional PNG screenshot output path")
+    parser.add_argument(
+        "--screenshot-output", default="", help="Optional PNG screenshot output path"
+    )
     return parser
 
 
@@ -286,7 +322,7 @@ def main() -> int:
             time.sleep(max(0, args.wait_after_send))
         else:
             wait_for_telegram_ready(cdp)
-            print(f"Gui Telegram Web command: {args.command}")
+            print(f"Sending Telegram Web command: {args.command}")
             send_telegram_web_message(cdp, args.command)
             time.sleep(max(0, args.wait_after_send))
         if args.screenshot_output:
