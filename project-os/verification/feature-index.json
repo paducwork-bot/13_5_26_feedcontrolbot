@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "features": [
+    {
+      "id": "cloud.control-plane",
+      "spec": "features/cloud.control-plane.json",
+      "summary": "Cloudflare Worker + D1 target routing, sync API, and account pool review endpoints",
+      "status": "mapped"
+    },
+    {
+      "id": "runner.crawl-pipeline",
+      "spec": "features/runner.crawl-pipeline.json",
+      "summary": "Local Python crawler collecting social media via Chrome/CDP/direct API and uploading to Telegram",
+      "status": "mapped"
+    },
+    {
+      "id": "runner.account-pools",
+      "spec": "features/runner.account-pools.json",
+      "summary": "Account pool evaluation, labeling workflow, and local operator dashboard",
+      "status": "mapped"
+    }
+  ]
+}

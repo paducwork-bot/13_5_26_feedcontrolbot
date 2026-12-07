@@ -34,8 +34,7 @@ app/feedcrawler-runner/
 │       ├── youtube.py
 │       ├── tiktok.py
 │       ├── threads.py
-│       ├── douyin.py
-│       └── douyin_captcha.py
+│       └── douyin.py
 ├── tests/                      # Characterization and unit tests
 ├── tools/                      # Local debug utilities
 ├── data/                       # Only canonical runtime media/output directory

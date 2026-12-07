@@ -8,7 +8,6 @@ import subprocess
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-
 ROOT = Path(__file__).resolve().parents[1]
 BOOTSTRAP_LIMITS = {
     "AGENTS.md": 80,
@@ -16,9 +15,21 @@ BOOTSTRAP_LIMITS = {
     "project-os/README.md": 100,
 }
 RUNTIME_EXCLUDED_PARTS = {
-    "node_modules", ".venv", ".git", "__pycache__", ".wrangler",
-    ".wrangler-config", "data", "logs", "archive", "backups", ".pyrogram",
-    ".chrome-feedcontrol-profile", ".chrome-profile-run", "reports",
+    "node_modules",
+    ".venv",
+    ".git",
+    "__pycache__",
+    ".wrangler",
+    ".wrangler-config",
+    "data",
+    "logs",
+    "archive",
+    "backups",
+    ".pyrogram",
+    ".chrome-feedcontrol-profile",
+    ".chrome-profile-run",
+    ".chrome-profile-shared",
+    "reports",
 }
 DOC_EXCLUDED_PARTS = RUNTIME_EXCLUDED_PARTS | {"_vendor"}
 LINK = re.compile(r"(?<!!)\[[^\]\n]*\]\((<[^>]+>|[^\s)]+)(?:\s+\"[^\"]*\")?\)")
@@ -57,7 +68,8 @@ def main() -> int:
 
     candidates = sorted(set(tracked + git_paths("--others", "--exclude-standard")))
     docs = [
-        ROOT / name for name in candidates
+        ROOT / name
+        for name in candidates
         if name.endswith(".md")
         and not set(Path(name).parts) & DOC_EXCLUDED_PARTS
         and (ROOT / name).is_file()

@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "id": "runner.account-pools",
+  "owner": "feedcrawler-runner",
+  "status": "mapped",
+  "context": "project-os/context.md",
+  "repairPaths": [
+    "app/feedcrawler-runner/run_account_pools.py",
+    "app/feedcrawler-runner/feedcrawler/account_pools.py",
+    "app/feedcrawler-runner/tools/dashboard_server.py"
+  ],
+  "coverage": [
+    {
+      "path": "app/feedcrawler-runner/tests/test_account_pools.py",
+      "kind": "unit"
+    },
+    {
+      "path": "app/feedcrawler-runner/tests/test_dashboard_server.py",
+      "kind": "unit"
+    }
+  ],
+  "flow": [
+    {
+      "id": "pool-runner",
+      "path": "app/feedcrawler-runner/run_account_pools.py",
+      "next": ["pool-logic"],
+      "check": "Execute account pool refresh and labeling jobs"
+    },
+    {
+      "id": "pool-logic",
+      "path": "app/feedcrawler-runner/feedcrawler/account_pools.py",
+      "next": ["operator-dashboard"],
+      "check": "Evaluate account metadata and keep account labels separate from video grades"
+    },
+    {
+      "id": "operator-dashboard",
+      "path": "app/feedcrawler-runner/tools/dashboard_server.py",
+      "next": [],
+      "check": "Serve local operator dashboard for inspecting runs and account pools"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "pool-evaluation-retry",
+      "lane": "contract",
+      "nodes": ["pool-runner", "pool-logic"],
+      "expect": "Account pool evaluation handles retries idempotently without duplicating records",
+      "test": "app/feedcrawler-runner/tests/test_account_pools.py"
+    },
+    {
+      "id": "operator-dashboard-status",
+      "lane": "contract",
+      "nodes": ["operator-dashboard"],
+      "expect": "Local operator dashboard serves current pool and run status",
+      "test": "app/feedcrawler-runner/tests/test_dashboard_server.py"
+    }
+  ],
+  "maxAttempts": 3
+}

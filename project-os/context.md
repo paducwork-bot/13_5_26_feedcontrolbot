@@ -1,6 +1,6 @@
 # Product Context
 
-Updated: 2026-11-24. This file owns product intent, not API or command reference.
+Updated: 2026-12-01. This file owns product intent, not API or command reference.
 
 ## Purpose
 
@@ -9,14 +9,32 @@ content, evaluates their meaning and usefulness, and builds a reusable account
 and video catalog. The desired outcome is searchable records with complete,
 traceable metadata and retained media on this server and Telegram.
 
+Operator clarification (2026-11-28): the warehouse is where videos are
+downloaded, retained, evaluated, graded and classified. Per-video evaluation
+and grading are required product capabilities, currently Planned. Account
+labeling/list membership and Telegram delivery alone do not fulfill this scope. A video
+quality rubric and grading scale still need definition; account topic
+consistency is not a video quality grade.
+
+Operator clarification (2026-12-01): autonomous account discovery is paused
+(kept dormant behind `ENABLE_ACCOUNT_DISCOVERY=1`, default OFF) because
+keyword-discovered accounts did not yet match the operator's mindset and style.
+Account intake is currently manual: the operator sends video or profile links,
+the runner performs a Level 2 deep check (full profile facts, full captions,
+bounded 2–3 video sampling with subtitles/ASR + keyframes/OCR, and multimodal
+LLM evaluation of creator persona, target audience, commercial intent, and
+mindset/style), and the operator approves or rejects admission. Discovery can
+be re-enabled later once evaluation quality and taste profiling mature.
+
 ## Current capability versus target
 
 | Area | Current | Target |
 | --- | --- | --- |
 | Account monitoring | Profile links mapped to Telegram topics | Stable account identities, snapshots, activity and approved labels |
 | Content collection | TikTok/YouTube/Douyin/Bilibili; local media and sidecars | Identified source posts with versioned observations and assets |
-| Evaluation | Manual metadata-only experiment | Evidence-backed account and per-post review |
-| Catalog | Routing and delivery records; local files | Queryable account/post/asset/evidence relationships |
+| Account information and lists | LLM/rule-proposed account labels from metadata, with human review and Small Topic list membership; no video classification | Stable account labels and curated lists kept separate from video records |
+| Video evaluation | No per-video classification or quality grading; spoken audio is not transcribed by the current runtime | Evidence-backed per-video classification, audio transcript review, evaluation and grading |
+| Catalog | D1 account reviews and sampled post observations; routing/delivery records and local files | Queryable account/post/asset/evidence relationships |
 | Storage | Checksum-verified local archive before delivered staging cleanup | Verified local retention plus Telegram delivery references |
 | Synchronization | Runner delivery status synced to D1 | Reconciliation of catalog, files and Telegram copies |
 
@@ -46,9 +64,9 @@ classification approval, and sent history is not a video archive.
 ## Boundaries
 
 Development resources only. No media relay through Worker or media blobs in D1.
-No production rollout, autonomous approval, new active platforms, or universal
-quality score is included in the current design task. A local operator dashboard
-exists; a separate public frontend is not planned here.
+No production rollout, autonomous account discovery, autonomous approval, new
+active platforms, or universal quality score is included in the current scope.
+A local operator dashboard exists; a separate public frontend is not planned here.
 
 ## Canonical references
 

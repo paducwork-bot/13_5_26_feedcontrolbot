@@ -16,12 +16,17 @@ app/**/.dev.vars
 !app/**/.dev.vars.example
 
 # Cloudflare and Node
+node_modules/
+.wrangler/
+.wrangler-config/
 app/**/node_modules/
 app/**/dist/
 app/**/.wrangler/
 app/**/.wrangler-config/
 
 # Python
+.venv/
+app/**/.venv/
 __pycache__/
 app/**/__pycache__/
 app/**/.pycache/
@@ -34,6 +39,7 @@ htmlcov/
 
 # Feedcrawler local runtime artifacts
 .chrome-profile-run/
+.chrome-profile-shared
 app/feedcrawler-runner/.chrome-feedcontrol-profile/
 app/feedcrawler-runner/data/
 app/feedcrawler-runner/logs/

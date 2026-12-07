@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "id": "runner.crawl-pipeline",
+  "owner": "feedcrawler-runner",
+  "status": "mapped",
+  "context": "project-os/architecture.md",
+  "repairPaths": [
+    "app/feedcrawler-runner/run_daily.py",
+    "app/feedcrawler-runner/feedcrawler/manage_crawl.py",
+    "app/feedcrawler-runner/feedcrawler/chrome.py",
+    "app/feedcrawler-runner/feedcrawler/sync_cloud.py",
+    "app/feedcrawler-runner/feedcrawler/platforms/"
+  ],
+  "coverage": [
+    {
+      "path": "app/feedcrawler-runner/tests/test_ingestion.py",
+      "kind": "unit"
+    },
+    {
+      "path": "app/feedcrawler-runner/tests/test_direct_api.py",
+      "kind": "unit"
+    },
+    {
+      "path": "app/feedcrawler-runner/tests/test_chrome.py",
+      "kind": "unit"
+    },
+    {
+      "path": "app/feedcrawler-runner/tests/test_telegram_message.py",
+      "kind": "unit"
+    }
+  ],
+  "flow": [
+    {
+      "id": "daily-entry",
+      "path": "app/feedcrawler-runner/run_daily.py",
+      "next": ["crawl-manager"],
+      "check": "Run scheduled daily crawl and coordinate targets from cloud"
+    },
+    {
+      "id": "crawl-manager",
+      "path": "app/feedcrawler-runner/feedcrawler/manage_crawl.py",
+      "next": ["chrome-cdp", "cloud-sync"],
+      "check": "Collect media and sidecars across supported platforms with deduplication"
+    },
+    {
+      "id": "chrome-cdp",
+      "path": "app/feedcrawler-runner/feedcrawler/chrome.py",
+      "next": ["cloud-sync"],
+      "check": "Manage local Chrome/CDP sessions for platform scraping"
+    },
+    {
+      "id": "cloud-sync",
+      "path": "app/feedcrawler-runner/feedcrawler/sync_cloud.py",
+      "next": [],
+      "check": "Sync Telegram delivery results back to feedcontrol-cloud D1"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "daily-ingestion-dedupe",
+      "lane": "contract",
+      "nodes": ["daily-entry", "crawl-manager"],
+      "expect": "Daily crawl collects new posts and skips previously delivered history",
+      "test": "app/feedcrawler-runner/tests/test_ingestion.py"
+    },
+    {
+      "id": "chrome-cdp-session",
+      "lane": "contract",
+      "nodes": ["chrome-cdp", "cloud-sync"],
+      "expect": "Chrome/CDP sessions capture media safely and sync delivery results to cloud",
+      "test": "app/feedcrawler-runner/tests/test_chrome.py"
+    }
+  ],
+  "maxAttempts": 3
+}

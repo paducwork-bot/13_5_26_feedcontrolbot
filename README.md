@@ -3,8 +3,10 @@
 This repository is organized for AI-agent-friendly development with application source under `app/` and canonical project context under `project-os/`.
 
 Product goal: monitor accounts, collect/evaluate videos, and retain a reusable
-catalog with media on this server and Telegram. The current runtime delivers
-posts and then cleans up sent media; durable warehouse storage is design-only.
+catalog with media on this server and Telegram. The current runtime retains
+checksum-verified local Video Warehouse bundles (`DATA_DIR/warehouse/` +
+`warehouse.sqlite3`), delivers posts directly to Telegram, and cleans up
+delivered staging media; remote Telegram replica reconciliation remains open.
 
 Active sources are TikTok, YouTube, Douyin and Bilibili, using runner-local
 direct download paths. Facebook, Instagram and Threads remain inactive. The

@@ -45,3 +45,12 @@ Production deployment, rollback, and migration procedures are intentionally not 
 - Prefer narrow file edits over broad rewrites.
 - Preserve existing behavior when reorganizing documentation.
 - Runtime artifacts, reports, logs, test outputs, temporary files, and deployment artifacts should not be added to Project OS.
+
+## Chrome Profile Safety Rules
+
+The dedicated runner Chrome profile lives at `app/feedcrawler-runner/.chrome-feedcontrol-profile/`.
+
+- Keep it in `.gitignore` and never commit or print its cookies, tokens, `Login Data`, or session secrets.
+- Always launch it with canonical flags (`--profile-directory=Default` and `--use-mock-keychain`) via `app/feedcrawler-runner/bin/open-chrome-profile.sh`, Dashboard **Open Profile**, or `feedcrawler.chrome`. Never mix real macOS Keychain and mock keychain on the same profile.
+- Always shut it down gracefully via CDP `Browser.close`, Dashboard **Close Profile**, or `Cmd+Q` so SQLite flushes `Cookies` cleanly. Never send `SIGTERM`/`SIGKILL` to Chrome `--type=*` helper processes.
+- Do not delete or reset the profile without explicit user approval (back up before any reset).

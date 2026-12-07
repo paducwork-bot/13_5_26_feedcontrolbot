@@ -3,7 +3,8 @@
 FeedControl aims to monitor social accounts, collect and evaluate content, and
 maintain an account/video catalog with media on this server and Telegram.
 Current runtime: Cloudflare Worker + D1 control plane and a Python runner that
-crawls and uploads directly to Telegram. The warehouse is design-only.
+crawls, retains checksum-verified local Video Warehouse bundles, and uploads
+directly to Telegram (remote Telegram replica reconciliation remains open).
 
 ## Start with a small context
 
@@ -41,6 +42,22 @@ and historical reports from orientation. Search a specific app or file first.
   authorization to deploy, migrate remote databases, or change retention.
 - Validate affected code using engineering rules; documentation-only work uses
   the documentation checks in the document map.
+
+## Chrome Profile Rules (Mandatory)
+
+- Only open `app/feedcrawler-runner/.chrome-feedcontrol-profile` via
+  `app/feedcrawler-runner/bin/open-chrome-profile.sh`, Dashboard **Open Profile**,
+  or `feedcrawler.chrome.build_chrome_args()` / `open_chrome()`.
+- Always keep `--profile-directory=Default` and `--use-mock-keychain` on every
+  launch path; mixing keychain modes corrupts macOS cookie/token decryption and
+  wipes login sessions.
+- Always shut Chrome down gracefully via CDP `Browser.close`
+  (`feedcrawler.chrome.terminate_browser_process()` / `close_chrome_profile()`) or
+  `Cmd+Q`. Never `SIGKILL` or send `SIGTERM` to `--type=*` helper/Network Service
+  processes.
+- When the dedicated Chrome profile is already open, attach via CDP tabs
+  (`find_running_chrome_devtools()` + `open_cdp_tab()` / `close_cdp_tab()`) and
+  leave the browser running.
 
 ## Technology
 

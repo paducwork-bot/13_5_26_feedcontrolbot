@@ -1,9 +1,8 @@
 # Content Warehouse v1
 
-Status: Active design only. Updated: 2026-11-24.
-Operator scope: finish documentation/process and settle the design before
-implementation. No migrations, catalog API, review callbacks, or archive jobs
-are implemented or authorized for rollout by this document.
+Status: Partially implemented (local Video Warehouse + automated video classification/grading implemented 2026-11-30; human per-video review callbacks & cloud projection remain Proposed). Updated: 2026-11-30.
+Implemented locally: `app/feedcrawler-runner/feedcrawler/warehouse.py` and `feedcrawler/video_classifier.py` manage a single runner-local folder (`DATA_DIR/warehouse/` or `WAREHOUSE_DIR`) with `warehouse.sqlite3`, relative-only asset paths, per-post self-contained bundles (`videos/<platform>/<post_id>/`), checksum verification/restore, lossless `audio.m4a` extraction, normalized `script.txt` generation, local Apple Silicon `mlx-whisper` ASR, 3-keyframe extraction, and multimodal LLM classification/grading against `taxonomy.json` (`auto_v1.json`).
+Remaining design scope: human per-video review callbacks, remote Telegram replica verification, and cloud catalog projection.
 
 ## Objective
 
@@ -21,7 +20,7 @@ Telegram. Collection, classification, delivery, and storage are distinct states.
 | Synced sent media is deleted | Retain verified local media before delivery/cleanup |
 | Delivery_Status is latest per post | Preserve per-destination delivery attempts |
 | delivery_results.json precedes sync/cleanup | Persist/reconcile each subsequent outcome |
-| Account labels live in a metadata-only experiment | Versioned assessments and human decisions |
+| Account labels live in a metadata-only experiment | Versioned account labels, list membership and human decisions |
 | Telegram IDs refer to messages | Verify copy availability and a restore procedure |
 
 ## Design boundary
@@ -35,6 +34,15 @@ Telegram. Collection, classification, delivery, and storage are distinct states.
   claimed byte-identical to the source.
 - Topic/language constraints remain pilot proposals for accounts; video evaluation
   rules need a separate rubric. No automatic approval based on follower counts.
+- Account labeling and video classification are separate workflows. Account labels
+  describe the creator/channel and drive approved list membership. Video labels
+  and quality grades describe one post/video and must never be copied from the
+  account or inferred from account membership.
+- When a video contains spoken audio, audio evidence is mandatory: obtain or
+  generate a transcript, record its language/source/coverage, and inspect it
+  before final classification or grading. Without a checked transcript, use
+  `pending_audio_transcript` and do not treat caption or visual evidence as a
+  final decision.
 
 ## Contract
 
@@ -53,13 +61,15 @@ Use [domain model](../../domain-model.md) as the only entity/field vocabulary.
 
 ## Intended operator flow
 
-Shared URL or candidate account -> resolve -> sample -> propose -> review.
+Shared URL or candidate account -> resolve -> sample -> propose account labels -> review -> add approved account to lists.
 Approval admits the account to curated pools; rejection leaves an auditable
 decision without activating monitoring. Existing manually configured Links
 continue to work until an explicit migration policy is accepted.
 
-For monitored content: discover post -> acquire/validate -> retain asset ->
-evaluate -> deliver according to the approved routing policy -> reconcile.
+For monitored content: discover post -> acquire/validate -> detect audio ->
+transcribe and inspect spoken audio when present -> retain evidence and asset ->
+classify and evaluate that video independently -> deliver according to the
+approved routing policy -> reconcile.
 Whether every video requires approval before delivery remains a product choice;
 account approval must not be silently treated as per-video approval.
 
@@ -91,7 +101,7 @@ choices in ADR-0006 or a successor before implementing them.
 6. Connect approved pools to planning after compatibility review of existing Links.
 7. Validate restore, bounded disk usage, retries and rollout in development.
 
-No automatic classifier, OCR/ASR, new active platform, production rollout, or
+No automatic video classifier, OCR/ASR, new active platform, production rollout, or
 automatic inactivity archival is required by this first design.
 
 ## Acceptance checks for future implementation

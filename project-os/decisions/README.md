@@ -2,7 +2,73 @@
 
 Architecture-affecting decisions are recorded here in ADR form. Read this file before changing project structure, cloud/runner responsibilities, database ownership, Telegram delivery flow, or Project OS layout.
 
+## ADR-0010 - Separated Viewer Profile (`rub-web`) vs Warehouse & Discovery Profile + Auto-Enrichment
+
+Accepted, 2026-12-06.
+
+To introduce TikTok-style personalized video recommendation on `app/rub-web` without distorting warehouse curation or blocking future multi-user authentication:
+
+- **Strict two-profile separation:**
+  - **Viewer Profile (`DATA_DIR/rub-web/rub_reco.sqlite3`)**: per-`user_id` behavioral state (watch duration, completion ratio, replays, quick-skip penalties, ❤️ likes, 🔖 saves, details views, short-term session mood, and 14-day decayed long-term feature affinities). Keeps `warehouse.sqlite3` strictly read-only and exposes an auth-agnostic `resolveUserId` hook so merging into an authenticated multi-user app requires no schema or formula changes.
+  - **Warehouse & Discovery Profile (`warehouse.sqlite3` + D1 `User_Taste_Sources` / `User_Taste_Profiles`)**: supply-side inventory and creator discovery governance. Viewer swipe signals never auto-mutate Discovery taste sources; operators inspect Supply-vs-Demand side-by-side on the local dashboard instead.
+- **Four-stage transparent formula (`rub-reco-v1`):** Combines watch/interaction reward $R \in [-1.0, +2.0]$, two-speed memory (Session Mood + Long-Term EMA with dynamic normalization across present features including creators and title/summary keywords so unclassified videos compete fairly), platform-normalized Bayesian engagement prior, freshness decay, UCB exploration, seen cooldown, 70/20/10 Exploit/Explore/Fresh mixing, and sliding-window diversity (creator gap `>= 4`, max 2 consecutive same `primary_topic`).
+- **Loopback-only admin boundary:** `rub-web` exposes `/api/internal/reco/*` strictly to direct loopback callers (rejecting any request carrying proxy/Cloudflare headers or non-loopback `Host`) for consumption by the redesigned 3-tab local dashboard (`tools/dashboard_server.py` at `127.0.0.1:8787`), keeping public `rub.mexxai.com` UI clean with only ❤️ Like and 🔖 Save added.
+- **Automatic post-ingest warehouse enrichment:** `feedcrawler.warehouse.enrich_warehouse_videos()` (`warehouse enrich`) runs missing audio extraction, local `mlx-whisper` ASR, `auto_v3` multimodal LLM assessment, and Bayesian engagement rescoring automatically after daily crawls (`run_daily.py`) and approved sample promotions (`account_pools.py`).
+
+## ADR-0009 - Self-Hosted Warehouse Video Feed Web (`app/rub-web`, `rub.mexxai.com`)
+
+Accepted, 2026-12-06.
+
+To provide a TikTok/Reels-style vertical scrolling experience directly over the local Video Warehouse (adapted from `hackvideo`), we added `app/rub-web` while preserving ADR-0002 (media stays outside the Cloudflare Worker and D1):
+
+- **Zero third-party embeds:** All YouTube IFrame API, TikTok embed, and Douyin embed providers plus PostgreSQL/Better Auth dependencies from `hackvideo` are removed. Every video plays natively through HTML5 `<video>` with strict `frame-src 'none'` CSP.
+- **Direct live Warehouse index:** Fastify 5 reads `app/feedcrawler-runner/data/warehouse/warehouse.sqlite3` read-only via Node's built-in `node:sqlite`, refreshing automatically when `warehouse.sqlite3` or its WAL changes. No duplicate database or media copy is maintained.
+- **Range media streaming & confinement:** `/api/v1/media/:platform/:postId/{video,poster,subtitles/:index}` verifies canonical path containment under `WAREHOUSE_DIR`, streams MP4 with HTTP `206 Partial Content` byte ranges (capping open-ended chunks at 4 MiB for responsive scrubbing over tunnels), serves extracted frames, and serves WebVTT (converting `.srt` on the fly when needed).
+- **Local daemon + Cloudflare Tunnel exposure:** Runs on `127.0.0.1:3220` via LaunchAgent `com.feedcontrolbot.rub-web` and is exposed at `https://rub.mexxai.com` through existing Cloudflare Tunnel `mac-m4`.
+
+## ADR-0008 - Telegram-First `/find_new` Recommendations & Durable Taste Profiles
+
+Accepted, 2026-12-04.
+
+New-account recommendations (`/find_new`, D1 migration `0008_recommendation_requests.sql`) are separated from dormant autonomous discovery (`ENABLE_ACCOUNT_DISCOVERY=0`) and manual `Intake_Jobs`:
+
+- **Single confirmation at Worker:** The Worker has no LLM binding, so `/find_new` uses deterministic constraint parsing, locks confirmation via a clarification gate (`unresolved_fields_json`) and `(request_id, draft_version)` optimistic locking, and exposes private-chat-only `rec:*` callbacks plus authenticated `/api/recommendations/*` runner routes.
+- **Method A (new external accounts only):** Claim payloads include all existing `Accounts` and `Links` as strict exclusions (enforced pre- and post-snapshot). Candidates can be promoted to manual `/intake` review via inline buttons.
+- **Durable taste profiles without relaxing hard constraints:** `User_Taste_Sources` (backfilled and maintained atomically by SQLite triggers on `Links` insert and `Account_Reviews` approval, never deleted on lifecycle `Links` cleanup) feeds `User_Taste_Profiles` via `taste_profile.py` using account-balanced weights (1.0 per account), a stable `warehouse.sqlite3` fingerprint independent of `updated_at` and ignoring `video_language` on `music_only`/`silent` rows, and conditional `built_revision` commits. Taste signals guide query flavor and ranking only; they never relax or override confirmed hard constraints.
+- **Preserved evidence & transparent verification:** Shared `search_platform_candidates()` preserves `matched_post_id`/`matched_post_url` into Level 2 snapshot inspection. Criteria lacking observed evidence (e.g., empty `region` on YouTube/Bilibili) are labeled `partial_unverified` (`unverified_fields`) and ranked strictly below `verified` candidates. Sample previews upload directly from the runner to Telegram; media stays outside the Worker and D1.
+- **Scheduled `/discovery` on the `/find_new` engine (`0010_scheduled_discovery.sql`):** Autonomous discovery runs on top of the `/find_new` recommendation pipeline via `Discovery_Schedules` and `Recommendation_Requests(max_results, request_source)` rather than waking legacy keyword-only `Discovery_Policies`. Controlled interactively via Telegram `/discovery` (on/off, daily count 1–10, 1-sentence prompt or pure taste profile, 12h–7d interval, platform toggles, immediate Run now) and triggered atomically on idle `POST /api/recommendations/claim` polls while manual `/find_new` requests keep priority. Runner ranking always favors high followers plus consistent median views and likes (penalizing 1-hit wonders), and every candidate still requires human approval (`➕ Duyệt` / `👎 Bỏ`).
+
 ## ADR-0006 - Separate Warehouse Records From Delivery Runtime
+
+Level 2 deep account evaluation and dormant discovery flag accepted 2026-12-01:
+the operator approved storing full observed channel facts (`Account_Snapshots`:
+bio, bio_link, verified, content_count, following_count, region, commercial
+flags, public demographics when declared, aggregate post stats), full post
+captions/tags/duration/saves/music plus bounded transcripts and Apple Vision
+OCR (`Post_Observations`), and structured creator persona, target audience
+(gender + broad age groups + confidence), commercial intent, and mindset/style
+summaries (`Account_Assessments`, D1 migration `0007_account_deep_profile.sql`).
+Each manual check samples up to 3 videos (`ACCOUNT_DEEP_SAMPLE_VIDEOS=3`:
+shared video, newest, highest-viewed) for subtitles/local `mlx-whisper` ASR and
+up to 6 temporary keyframes passed to the multimodal LLM (with automatic
+text-only fallback; temporary media/frames are never stored in D1 and are
+cleaned up after assessment). Autonomous keyword discovery (`/discover`,
+`/api/catalog/discovery*`, runner search) is retained dormant and CLOSED by
+default (`ENABLE_ACCOUNT_DISCOVERY=0` on both Worker and runner; dev D1
+`Discovery_Policies.enabled=0`) so it can be cleanly re-enabled later when
+evaluation accuracy and taste alignment mature; periodic lifecycle checks use
+lightweight metadata-only collection (`collect_light`).
+
+Local Video Warehouse implementation accepted 2026-11-30: the operator approved
+consolidating retained videos into a single runner-local folder
+(`app/feedcrawler-runner/data/warehouse/`, overridable via `WAREHOUSE_DIR`) with
+a local SQLite index (`warehouse.sqlite3`), relative-only asset paths, per-post
+self-contained bundles (`videos/<platform>/<post_id>/{manifest.json, media/,
+audio/, transcripts/, metadata/, assessments/}`), lossless `audio.m4a` extraction
+via `ffmpeg`, normalized `script.txt` generation, local Apple Silicon ASR via
+`mlx-whisper`, and verified sha256 migration from legacy `_archive/` and staging.
+Media, audio, transcripts, and assessments remain local to the runner; D1 stays
+the cloud control plane for accounts, pools, routing, and delivery sync.
 
 Implementation authorization updated 2026-11-25: the operator requested deletion
 of confirmed missing links and implementation of the remaining account-pool flow.
@@ -13,8 +79,9 @@ Only the latest assessment may be approved; transactional projection caps each
 Small Topic pool at 50, with a replenishment target of 30. Discovery policies
 search by platform and language only to find candidates; a pool represents
 one Small Topic; language and platform do not create separate pool variants.
-Shared links require human review. Discovery auto-approval is policy-controlled
-and requires sufficient fresh evidence; failures never imply inactivity.
+Shared links and discovery candidates require human review. Automatic pool
+admission is disabled until a validated quality rubric exists; failures never
+imply inactivity.
 Existing manual Links remain operational. Approval projects the primary topic
 to the legacy single-destination route while all small topics stay in the catalog.
 Previously authorized not-found link removal is extended to repeated explicit

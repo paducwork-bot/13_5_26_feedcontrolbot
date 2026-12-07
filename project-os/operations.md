@@ -62,8 +62,9 @@ controls change the dedicated profile's browser process.
 
 | Failure | Current action |
 | --- | --- |
-| Profile access denied/login expired | Restore the dedicated session; retry a bounded inspection |
-| Incomplete page or missing timestamp | Record coverage as incomplete; leave classification pending |
+| Profile access denied/login expired | Open `./bin/open-chrome-profile.sh` (or Dashboard Open Profile) with `--use-mock-keychain`, re-login, then leave Chrome open or quit cleanly (`Cmd+Q` / Close Profile); retry a bounded inspection |
+| Incomplete page or missing timestamp | Record coverage as incomplete; leave video classification pending |
+| Spoken audio without checked transcript | Set `pending_audio_transcript`; do not finalize video topic or quality grade |
 | Media timeout/invalid file | Keep failure evidence; inspect per-post marker before retry |
 | Telegram upload failed | Inspect partial message IDs before any resend |
 | Telegram sent but cloud sync failed | Reconcile Telegram IDs and history before resending |
@@ -100,10 +101,10 @@ cd app/feedcrawler-runner
 .venv/bin/python run_account_pools.py --max-jobs 3
 ```
 
-The worker claims shared-link and discovery jobs, stores bounded assessments as
-`pending_review`, sends Telegram review cards, and performs periodic lifecycle
-checks. Two separated `not_found` observations remove the legacy Link, catalog
-route and pool memberships. Access failures remain retryable.
+The worker claims manual shared-link intake jobs, stores bounded assessments as
+`pending_review`, sends Telegram review cards to admin private chat, and performs
+periodic lifecycle checks. Two separated `not_found` observations remove the legacy
+Link, catalog route and pool memberships. Access failures remain retryable.
 
 For the broader content warehouse design, see [design spec](specs/active/content-warehouse-v1.md).
 

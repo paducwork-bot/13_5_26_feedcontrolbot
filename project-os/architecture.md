@@ -73,13 +73,18 @@ Cloudflare Worker + D1
 - Main dependencies: OpenCV headless, Pyrogram, python-telegram-bot, TgCrypto.
 - Test runner: Python `unittest`.
 - External local tools: Chrome and required `ffprobe` for direct-provider media
-  validation; `ffmpeg` for optional subtitle conversion. The YouTube module
+  validation; `ffmpeg` for subtitle conversion and lossless warehouse audio extraction;
+  optional `mlx-whisper` on Apple Silicon macOS for local ASR transcript generation;
+  local `demucs` + `silero-vad` + `rapidfuzz` with free `shazamio`/`syncedlyrics`/LRCLIB
+  in `feedcrawler/music_lyrics.py` for vocal/instrumental music filtering and verified
+  lyrics alignment; `sqlite3` (stdlib) for the local `warehouse.sqlite3` index. The YouTube module
   uses `yt-dlp` with `youtube-dl` fallback for direct downloads.
 
-### Frontend
+### Frontend & Warehouse Web (`app/rub-web`)
 
-No frontend framework is currently used. The runner serves a local HTML
-dashboard from tools/dashboard_server.py; it is an operator tool, not a separate app.
+- Operator dashboard: the runner serves a local HTML dashboard from `tools/dashboard_server.py`.
+- Warehouse video feed (`app/rub-web`, adapted from Hackvideo): React 19 + Vite + Fastify 5 + Node built-in `node:sqlite`, serving the built SPA and `/api/v1/*` on `127.0.0.1:3220` (exposed via Cloudflare Tunnel `mac-m4` at `https://rub.mexxai.com`).
+- Reads `app/feedcrawler-runner/data/warehouse/warehouse.sqlite3` read-only and streams local `.mp4`, poster frames, and WebVTT subtitles (auto-converting `.srt`) with HTTP `206` byte-range streaming and path containment checks. No YouTube/TikTok/Douyin embeds; media stays outside the Worker and D1.
 
 ## Folder Structure
 
@@ -91,11 +96,19 @@ root
 │   ├── feedcontrol-cloud
 │   │   ├── src/index.ts
 │   │   ├── src/account-pools.ts
+│   │   ├── src/recommendations.ts
 │   │   ├── migrations
 │   │   │   ├── 0001_schema.sql
 │   │   │   ├── 0002_admin_interactions.sql
 │   │   │   ├── 0003_delivery_status.sql
-│   │   │   └── 0004_account_pool_reviews.sql
+│   │   │   ├── 0004_account_pool_reviews.sql
+│   │   │   ├── 0005_account_review_messages.sql
+│   │   │   ├── 0006_pool_capacity_guard.sql
+│   │   │   ├── 0007_account_deep_profile.sql
+│   │   │   ├── 0008_recommendation_requests.sql
+│   │   │   ├── 0009_recommendation_candidate_feedback.sql
+│   │   │   ├── 0010_scheduled_discovery.sql
+│   │   │   └── 0011_discovery_limit_range.sql
 │   │   ├── docs
 │   │   ├── package.json
 │   │   ├── package-lock.json
@@ -119,6 +132,14 @@ root
 │       ├── crawl_target.py
 │       ├── requirements.txt
 │       ├── pyproject.toml
+│       └── README.md
+│   └── rub-web
+│       ├── shared/contracts.ts
+│       ├── server/{index,server,warehouse,media,taxonomy}.ts
+│       ├── src/{screens,components,lib,providers,styles}
+│       ├── tests/{media,server}.test.ts
+│       ├── launchd/com.feedcontrolbot.rub-web.plist
+│       ├── package.json
 │       └── README.md
 └── project-os
     ├── README.md
@@ -208,9 +229,14 @@ Responsibilities:
 
 Responsibilities:
 
-- Claim bounded account-intake jobs and write assessments as `pending_review`.
-- Run keyword discovery policies and periodic account checks.
-- Send Telegram review cards; only approved assessments project into pools.
+- Claim bounded manual `shared` account-intake jobs, collect Level 2 channel
+  facts and up to 3 sampled videos (subtitles/ASR + keyframes/OCR), run
+  multimodal evaluation (`account_deep_evidence.py` + `account_pools.py`), and
+  write assessments as `pending_review`.
+- Run lightweight periodic account lifecycle checks (`collect_light`) for
+  monitored accounts; dormant keyword discovery runs only when
+  `ENABLE_ACCOUNT_DISCOVERY=1`.
+- Send Telegram review cards to admin private chat; only approved assessments project into pools.
 - Remove confirmed `not_found` routes after separated checks while retaining
   lifecycle evidence.
 
@@ -262,8 +288,17 @@ The cloud control plane uses Cloudflare D1.
 - `Delivery_Status(video_id, profile_url, topic_name, thread_id, platform, post_url, status, telegram_message_ids, error, updated_at)`: latest runner delivery status for each post.
 - `Accounts`, `Account_Snapshots`, `Account_Assessments`, `Account_Evidence`,
   `Account_Reviews`, `Pools`, `Pool_Memberships`, `Catalog_Routes`, `Intake_Jobs`,
-  `Discovery_Policies`, `Account_Checks` and `Account_Lifecycle_Events`: account
-  catalog, review, pool, discovery and lifecycle records.
+  `Account_Checks` and `Account_Lifecycle_Events`: account catalog, Level 2
+  profile/creator/audience/style evaluations, review, pool, manual intake and
+  lifecycle records (`Discovery_Policies` remains in schema, dormant unless
+  `ENABLE_ACCOUNT_DISCOVERY=1`).
+- `User_Taste_Sources`, `User_Taste_Profiles`, `Recommendation_Requests`, and
+  `Recommendation_Candidates`: durable user taste history (preserved across
+  lifecycle link cleanup via SQLite triggers), account-balanced taste profile
+  summaries (with gentle bounded negative signals from dismissed candidates),
+  version-locked `/find_new` request drafts/leases, and verified or
+  `partial_unverified` new-account recommendation candidates with per-candidate
+  `user_action` (`pending`, `enqueued`, `dismissed`) feedback.
 - `Admin_State(user_id, action, payload, updated_at)`: in-progress Telegram admin flows.
 - `Callback_Tokens(token, action, payload, created_at)`: callback button tokens for Telegram inline flows.
 
@@ -281,8 +316,12 @@ The cloud control plane uses Cloudflare D1.
 - `app/feedcontrol-cloud/migrations/0002_admin_interactions.sql`
 - `app/feedcontrol-cloud/migrations/0003_delivery_status.sql`
 - `app/feedcontrol-cloud/migrations/0004_account_pool_reviews.sql`
+- `app/feedcontrol-cloud/migrations/0005_account_review_messages.sql`
+- `app/feedcontrol-cloud/migrations/0006_pool_capacity_guard.sql`
+- `app/feedcontrol-cloud/migrations/0007_account_deep_profile.sql`
+- `app/feedcontrol-cloud/migrations/0008_recommendation_requests.sql`
 
-The runner does not use a managed database. It stores crawl output on the local filesystem under `DATA_DIR`.
+The runner does not use a managed cloud database. It stores staging crawl output under `DATA_DIR` and manages retained videos centrally in a single local Video Warehouse folder (`DATA_DIR/warehouse/` or `WAREHOUSE_DIR`) indexed by `warehouse.sqlite3` with relative asset paths, checksums, extracted audio, transcripts, metadata, and versioned assessments.
 
 ## API Overview
 
@@ -331,8 +370,12 @@ Returns successful sent-history IDs:
 
 Upserts runner delivery status after direct Telegram sends. Successful sends are also written to sent history for deduplication.
 
-The authenticated `/api/catalog/*` routes handle account intake, assessment
-review, discovery jobs, pool counts and lifecycle checks.
+The authenticated `/api/catalog/*` routes handle manual account intake, assessment
+review, pool counts and lifecycle checks.
+The authenticated `/api/recommendations/*` routes handle background taste-profile
+status/commit (`taste-profile/status`, `taste-profile/commit`), atomic
+recommendation request leasing (`claim`, `:id/heartbeat`), and candidate persistence
+plus Telegram summary notification (`:id/finish`).
 
 ```json
 {

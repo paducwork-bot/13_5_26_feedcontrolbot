@@ -49,10 +49,14 @@ jobs:
           cache-dependency-path: app/feedcrawler-runner/requirements.txt
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements.txt
+      - run: python -m pip install ruff
+      - run: ruff check . ../../tools ../../referral
+      - run: ruff format --check . ../../tools ../../referral
       - run: python -m compileall -q feedcrawler run_daily.py run_account_pools.py crawl_target.py tools
       - run: python -m unittest discover -s tests
-      - name: Check launchd shell wrapper syntax
+      - name: Check shell wrapper syntax
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq zsh
           zsh -n bin/run_daily_launchd.sh
           zsh -n bin/run_account_pools_launchd.sh
+          bash -n bin/open-chrome-profile.sh

@@ -15,7 +15,8 @@ requires the [warehouse spec](specs/active/content-warehouse-v1.md).
 | Asset | One retained file or sidecar, including renditions | asset_id; checksum identifies bytes |
 | Observation | Source facts captured at a particular time | observation_id plus subject reference |
 | Evidence | Bounded source excerpt/reference supporting a claim | evidence_id plus subject/observation reference |
-| Assessment | Versioned derived judgment about account or post | assessment_id plus version |
+| Account assessment | Versioned derived judgment about an account's themes, language and activity | assessment_id plus version |
+| Video assessment | Versioned derived judgment about one video/post's content and quality | video_assessment_id plus version |
 | Review | Operator decision on one assessment version | review_id |
 | Pool | List of approved accounts for one Small Topic | membership derived from approved topic tags |
 | Run | One collection/delivery execution | run_id |
@@ -23,7 +24,9 @@ requires the [warehouse spec](specs/active/content-warehouse-v1.md).
 | Replica | Location/state of an asset copy | asset_id plus storage location |
 
 A source post can contain several videos/photos. Do not call an album a video
-or use its asset count as the number of posts.
+or use its asset count as the number of posts. `Account` and `Video` are
+different catalog subjects: an account is the creator/channel; a video is one
+published media item owned by that account.
 
 Existing runner post_id and history_id identify posts. The D1 columns named
 video_id in Sent_History and Delivery_Status also store post history keys;
@@ -63,17 +66,48 @@ A sample of the latest observed posts does not prove full profile coverage.
 Record pagination/pinning limits and failed access. Metadata-only sampling does
 not establish spoken language, accuracy, originality, or teaching quality.
 
+## Account labels versus video classification
+
+These are separate workflows and must never share a result implicitly:
+
+- **Account labeling** records durable creator/channel themes, language and
+  activity information from profile facts and a bounded sample of posts. After
+  human approval, those labels place the account in one or more Small Topic
+  lists/pools. This is metadata about the account, not classification of each
+  video.
+- **Video classification** assigns topics and content attributes to one source
+  post/video using that video's own metadata, subtitles/transcript, audio and
+  visual evidence when available. It does not change the account's labels.
+- **Video quality grading** evaluates usefulness, accuracy, originality, audio,
+  visual and production signals according to a separate versioned rubric. An
+  account consistency score is not a video grade.
+
+Audio is a required evidence gate for video review. If media inspection shows a
+spoken-audio track, the workflow must obtain or generate a bounded transcript
+and inspect that text before assigning a final video topic or quality grade.
+Platform subtitles count as transcript evidence only when their source,
+language and coverage are recorded. Audio with no checked transcript leaves the
+video `pending_audio_transcript`; caption-only or visual-only classification is
+not final.
+
+An account can have many videos, and an account label does not prove
+that every video has that topic or quality. Reviews must identify the exact
+subject (`account_key` or `post_key`/`asset_id`) and assessment version.
+
 ## Assessments and reviews
 
-Assess account themes separately from per-post content. Each assessment records
-evidence IDs, taxonomy/rubric version, method/model version where relevant,
-proposed labels, uncertainty, and supersession of an earlier assessment.
+Assess account themes separately from per-post content. Account and video
+assessments each record evidence IDs, taxonomy/rubric version, method/model
+version where relevant, proposed labels, uncertainty, and supersession of an
+earlier assessment. They are separate records and may have different review
+states.
 
 Account proposal constraints inherited from the pilot: up to three small-topic
 IDs and two content-language codes. Big topics and pool membership are derived.
-These limits are not automatically imposed on post classification; that policy
-remains open. Taxonomy lives in the experiment until a versioned contract is
-adopted. Do not silently rename stable topic IDs.
+These limits are not automatically imposed on video classification; video topic
+cardinality and labels require a separate versioned contract. Taxonomy lives in
+the experiment until a versioned contract is adopted. Do not silently rename
+stable topic IDs.
 
 Review states: pending_review, approved, rejected. Each decision records reviewer,
 time, subject, and exact assessment version. Approval makes only that version
@@ -81,9 +115,10 @@ authoritative. New evidence produces a new pending review; old approvals remain
 auditable. Repeated callbacks return the stored decision; conflicting/stale
 callbacks must not overwrite it.
 
-Consistency, topical fit, activity, popularity, and content quality are separate
-judgments. Pilot consistency scores are manual and uncalibrated, not a general
-quality score. Missing evidence allows abstention.
+Account consistency, video topical fit, activity, popularity, and video content
+quality are separate judgments. Pilot consistency scores are manual and
+uncalibrated, not a general quality score or video grade. Missing evidence
+allows abstention.
 
 ## Independent state dimensions
 

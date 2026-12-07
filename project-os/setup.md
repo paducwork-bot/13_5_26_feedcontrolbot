@@ -39,6 +39,18 @@ access is needed. `CHROME_PROFILE_MODE=original` is the default and persists coo
 sessions in `.chrome-feedcontrol-profile`. `CHROME_PROFILE_MODE=copy` launches from a
 temporary copied profile and does not write new session changes back to the runner profile.
 
+To open the dedicated profile manually for login or inspection (matching the runner's exact
+`--profile-directory=Default` and `--use-mock-keychain` flags):
+
+```bash
+cd app/feedcrawler-runner
+./bin/open-chrome-profile.sh
+```
+
+When this Chrome window is already open, TikTok/Douyin crawlers attach to its DevTools port
+and close only their temporary tab without terminating the browser. When launched unattended,
+the runner shuts Chrome down gracefully via CDP `Browser.close` so cookies flush cleanly.
+
 ## Development Environment
 
 Run the Worker locally with Wrangler:
@@ -136,6 +148,15 @@ Logs:
 ~/Library/Application Support/FeedControlBot/logs/feedcrawler-launchd.stderr.log
 ```
 
+Account-pool intake schedule (every 30 seconds, prioritizes queued jobs before hourly maintenance):
+
+- Source plist: `app/feedcrawler-runner/launchd/com.feedcontrolbot.account-pools.plist`
+- Installed plist: `~/Library/LaunchAgents/com.feedcontrolbot.account-pools.plist`
+- Source wrapper: `app/feedcrawler-runner/bin/run_account_pools_launchd.sh`
+- Installed wrapper: `~/Library/Application Support/FeedControlBot/run_account_pools_launchd.sh`
+- Logs: `~/Library/Application Support/FeedControlBot/logs/account-pools.log` and `account-pools-error.log`
+- Check status: `launchctl print gui/$(id -u)/com.feedcontrolbot.account-pools`
+
 ## Database Setup
 
 The cloud control plane uses Cloudflare D1 through the `DB` binding in `app/feedcontrol-cloud/wrangler.toml`.
@@ -232,6 +253,11 @@ Use development-only values. Do not include secret values in this repository.
 - `PYROGRAM_SESSION_STRING`
 - `TELEGRAM_MAX_MEDIA_FILES`
 - `TELEGRAM_ITEM_TIMEOUT_SECONDS`
+- `LLM_BASE_URL` (optional OpenAI-compatible base URL for account-label proposals)
+- `LLM_API_KEY` (optional API key for account-label proposals)
+- `LLM_MODEL` (optional model ID for account-label proposals)
+- `LLM_TIMEOUT_SECONDS` (optional per-request timeout, default `90`, range `1`-`120`;
+  one retry for transport errors, timeouts, or HTTP 408/429/500/502/503/504)
 
 Platform-specific optional names observed in docs/code:
 
