@@ -11,15 +11,9 @@ structlog>=24.4,<27
 wreq>=0.13,<0.14
 httpx>=0.28,<0.29
 
-# Written-language evidence for conservative account classification.
+# Written-language evidence & lightweight fuzzy matching for classification/lyrics tests.
 langdetect==1.0.9
-
-# Local Apple Silicon ASR for Video Warehouse transcript generation (optional on non-macOS).
-mlx-whisper>=0.4.3; sys_platform == "darwin" and platform_machine == "arm64"
-
-# Free local vocal separation, song fingerprinting, and synced lyrics alignment.
-demucs>=4.1.0
-silero-vad>=6.0
-shazamio>=0.9.0
-syncedlyrics>=1.0.1
 rapidfuzz>=3.10.0
+
+# Heavy local ASR / vocal separation / lyrics fingerprinting deps live in requirements-ml.txt
+# so CI stays fast without downloading PyTorch/CUDA wheels.
