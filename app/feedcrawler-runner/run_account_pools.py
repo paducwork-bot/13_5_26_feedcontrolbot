@@ -60,6 +60,9 @@ def main():
             job_policy_id = "rec_auto_approve"
             include_scheduled_discovery = False
             effective_max_jobs = max(0, min(args.max_jobs, 10))
+            taste_check_interval_seconds = int(
+                os.environ.get("TASTE_PROFILE_CHECK_INTERVAL_SECONDS", "900") or "900"
+            )
         else:
             maintenance = args.maintenance or (
                 not args.no_maintenance
@@ -71,11 +74,13 @@ def main():
             job_policy_id = None
             include_scheduled_discovery = True
             effective_max_jobs = max(0, min(args.max_jobs, 50))
+            taste_check_interval_seconds = 0
         result = run_cycle(
             max_jobs=effective_max_jobs,
             maintenance=maintenance,
             job_policy_id=job_policy_id,
             include_scheduled_discovery=include_scheduled_discovery,
+            taste_check_interval_seconds=taste_check_interval_seconds,
         )
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         if maintenance:

@@ -203,7 +203,7 @@ class AccountPoolsTest(unittest.TestCase):
                 ("POST", "/api/catalog/jobs/telegram%3A1%3A10%3A0/finish"),
                 ("POST", "/api/catalog/notify"),
                 ("POST", "/api/catalog/jobs/claim"),
-                ("GET", "/api/recommendations/taste-profile/status?user_id=default"),
+                ("GET", "/api/recommendations/taste-profile/status?user_id=default&light=1"),
                 ("POST", "/api/recommendations/claim"),
                 ("GET", "/api/catalog/checks/due"),
                 ("POST", "/api/catalog/notify"),
@@ -231,7 +231,7 @@ class AccountPoolsTest(unittest.TestCase):
             calls,
             [
                 ("POST", "/api/catalog/jobs/claim"),
-                ("GET", "/api/recommendations/taste-profile/status?user_id=default"),
+                ("GET", "/api/recommendations/taste-profile/status?user_id=default&light=1"),
                 ("POST", "/api/recommendations/claim"),
             ],
         )
@@ -290,7 +290,7 @@ class AccountPoolsTest(unittest.TestCase):
             calls,
             [
                 ("POST", "/api/catalog/jobs/claim"),
-                ("GET", "/api/recommendations/taste-profile/status?user_id=default"),
+                ("GET", "/api/recommendations/taste-profile/status?user_id=default&light=1"),
                 ("POST", "/api/recommendations/claim"),
                 ("GET", "/api/catalog/checks/due"),
                 ("POST", "/api/catalog/checks"),
@@ -773,7 +773,7 @@ class AccountPoolsTest(unittest.TestCase):
                     "send_samples:77777",
                     "/api/catalog/jobs/telegram%3A1%3A99%3A0/finish",
                     "/api/catalog/notify",
-                    "/api/recommendations/taste-profile/status?user_id=default",
+                    "/api/recommendations/taste-profile/status?user_id=default&light=1",
                     "/api/recommendations/claim",
                 ],
             )

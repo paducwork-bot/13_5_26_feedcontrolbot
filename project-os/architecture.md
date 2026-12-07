@@ -106,7 +106,8 @@ root
 │   │   │   ├── 0008_recommendation_requests.sql
 │   │   │   ├── 0009_recommendation_candidate_feedback.sql
 │   │   │   ├── 0010_scheduled_discovery.sql
-│   │   │   └── 0011_discovery_limit_range.sql
+│   │   │   ├── 0011_discovery_limit_range.sql
+│   │   │   └── 0012_d1_read_optimization_indexes.sql
 │   │   ├── docs
 │   │   ├── package.json
 │   │   ├── package-lock.json
@@ -321,6 +322,7 @@ The cloud control plane uses Cloudflare D1.
 - `app/feedcontrol-cloud/migrations/0009_recommendation_candidate_feedback.sql`
 - `app/feedcontrol-cloud/migrations/0010_scheduled_discovery.sql`
 - `app/feedcontrol-cloud/migrations/0011_discovery_limit_range.sql`
+- `app/feedcontrol-cloud/migrations/0012_d1_read_optimization_indexes.sql`
 
 The runner does not use a managed cloud database. It stores staging crawl output under `DATA_DIR`, manages retained videos centrally in a single local Video Warehouse folder (`DATA_DIR/warehouse/` or `WAREHOUSE_DIR`) indexed by `warehouse.sqlite3` (with cached one-time schema init, 30s `busy_timeout`, read-only query mode, WAL-safe online SQLite backups under `DATA_DIR/backups/sqlite/`, and manifest replica reconciliation via `warehouse reconcile-replicas`).
 

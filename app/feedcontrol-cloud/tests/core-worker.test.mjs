@@ -39,6 +39,7 @@ function setup() {
     "0009_recommendation_candidate_feedback.sql",
     "0010_scheduled_discovery.sql",
     "0011_discovery_limit_range.sql",
+    "0012_d1_read_optimization_indexes.sql",
   ]) {
     sql.exec(readFileSync("migrations/" + file, "utf8"));
   }
@@ -306,4 +307,74 @@ test("core /webhook enforces REQUIRE_WEBHOOK_SECRET fail-closed and handles /lis
     "https://www.tiktok.com/@Demo",
   );
   assert.equal(detectSocialPlatform("https://www.facebook.com/page"), "facebook");
+});
+
+test("migration 0012 eliminates full-table scans on polled Intake_Jobs and Recommendation_Requests queries and supports light taste-profile status", async () => {
+  const { env, sql } = setup();
+
+  const intakePlan = sql
+    .prepare(
+      `EXPLAIN QUERY PLAN
+       SELECT job_id FROM Intake_Jobs
+       WHERE status IN ('queued','running')
+         AND source='shared'
+         AND policy_id='rec_auto_approve'
+         AND attempts<3
+         AND (status='queued' OR lease_until<'2026-12-07T00:00:00Z')
+       ORDER BY CASE WHEN source='shared' THEN 0 ELSE 1 END, created_at
+       LIMIT 1`,
+    )
+    .all()
+    .map((r) => String(r.detail))
+    .join(" | ");
+  assert.ok(
+    intakePlan.includes("idx_intake_jobs_active_queue"),
+    `Expected partial index idx_intake_jobs_active_queue, got: ${intakePlan}`,
+  );
+  assert.ok(!intakePlan.includes("SCAN Intake_Jobs"), `Unexpected full scan: ${intakePlan}`);
+
+  const expirePlan = sql
+    .prepare(
+      `EXPLAIN QUERY PLAN
+       UPDATE Intake_Jobs SET status='failed', error_code='lease_expired'
+       WHERE status='running' AND source='shared' AND attempts>=3 AND lease_until<'2026-12-07'`,
+    )
+    .all()
+    .map((r) => String(r.detail))
+    .join(" | ");
+  assert.ok(
+    expirePlan.includes("USING INDEX idx_intake_jobs_") && !expirePlan.includes("SCAN Intake_Jobs"),
+    `Expected indexed lookup for expire query, got: ${expirePlan}`,
+  );
+
+  const recPlan = sql
+    .prepare(
+      `EXPLAIN QUERY PLAN
+       SELECT * FROM Recommendation_Requests
+       WHERE status IN ('queued', 'running')
+         AND (status = 'queued' OR (lease_until IS NOT NULL AND lease_until < '2026-12-07'))
+         AND request_source = 'manual'
+       ORDER BY CASE WHEN request_source = 'manual' THEN 0 ELSE 1 END ASC, created_at ASC
+       LIMIT 1`,
+    )
+    .all()
+    .map((r) => String(r.detail))
+    .join(" | ");
+  assert.ok(
+    recPlan.includes("idx_recommendation_requests_active"),
+    `Expected partial index idx_recommendation_requests_active, got: ${recPlan}`,
+  );
+
+  const lightRes = await app.fetch(
+    new Request("http://worker/api/recommendations/taste-profile/status?user_id=default&light=1", {
+      headers: { "x-api-secret": "secret-abc" },
+    }),
+    env,
+  );
+  assert.equal(lightRes.status, 200);
+  const lightBody = await lightRes.json();
+  assert.equal(lightBody.light, true);
+  assert.equal(lightBody.user_id, "default");
+  assert.equal("sources" in lightBody, false);
+  assert.equal("dismissed_candidates" in lightBody, false);
 });

@@ -679,7 +679,7 @@ class ManageCrawlAndAccountPoolsIntegrationTests(unittest.TestCase):
                         {"profile_url": "https://www.tiktok.com/@blocked"},
                         {"profile_url": "https://www.youtube.com/@ok"},
                     ]
-                if path == "/api/recommendations/taste-profile/status?user_id=default":
+                if path.startswith("/api/recommendations/taste-profile/status"):
                     return {"needs_rebuild": False}
                 if path == "/api/recommendations/claim":
                     return None
@@ -716,7 +716,7 @@ class ManageCrawlAndAccountPoolsIntegrationTests(unittest.TestCase):
                     return None
                 if path == "/api/catalog/assessments":
                     return {"review_id": "rev-99"}
-                if path == "/api/recommendations/taste-profile/status?user_id=default":
+                if path.startswith("/api/recommendations/taste-profile/status"):
                     return {"needs_rebuild": False}
                 if path == "/api/recommendations/claim":
                     return None
@@ -798,7 +798,7 @@ class ManageCrawlAndAccountPoolsIntegrationTests(unittest.TestCase):
                 if path == "/api/catalog/jobs/claim":
                     claim_payloads.append(dict(payload or {}))
                     return None
-                if path == "/api/recommendations/taste-profile/status?user_id=default":
+                if path.startswith("/api/recommendations/taste-profile/status"):
                     return {"needs_rebuild": False}
                 return None
 

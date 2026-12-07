@@ -1420,6 +1420,7 @@ def run_cycle(
     include_scheduled_discovery: bool = True,
     max_recommendation_requests: int = 1,
     respect_cooldown_for_intake: bool = False,
+    taste_check_interval_seconds: int = 0,
 ):
     report = {"jobs": [], "checks": [], "discovery": []}
     data_dir = runner_data_dir()
@@ -1644,8 +1645,15 @@ def run_cycle(
 
     # Keep User_Taste_Profiles synchronized and process queued /find_new recommendation
     # requests after manual intake jobs, independent of ENABLE_ACCOUNT_DISCOVERY.
+    effective_taste_interval = (
+        0 if (maintenance or report["jobs"]) else max(0, int(taste_check_interval_seconds))
+    )
     try:
-        taste_result = sync_taste_profile_if_needed(api_request, data_dir=data_dir)
+        taste_result = sync_taste_profile_if_needed(
+            api_request,
+            data_dir=data_dir,
+            min_check_interval_seconds=effective_taste_interval,
+        )
         if isinstance(taste_result, dict) and taste_result.get("rebuilt"):
             report["taste_profile"] = taste_result
     except Exception as exc:

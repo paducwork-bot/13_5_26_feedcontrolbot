@@ -229,6 +229,10 @@ async function ensureTasteProfileRow(
   env: RecommendationEnv,
   userId = "default",
 ): Promise<TasteProfileRow> {
+  const existing = await env.DB.prepare("SELECT * FROM User_Taste_Profiles WHERE user_id = ?")
+    .bind(userId)
+    .first<TasteProfileRow>();
+  if (existing) return existing;
   await env.DB.prepare(
     "INSERT OR IGNORE INTO User_Taste_Profiles (user_id, source_revision, built_revision) VALUES (?, 1, 0)",
   )
@@ -2497,7 +2501,22 @@ recommendationApi.onError((err, c) =>
 
 recommendationApi.get("/taste-profile/status", async (c) => {
   const userId = (c.req.query("user_id") || "default").trim() || "default";
+  const lightMode = ["1", "true", "yes"].includes(
+    (c.req.query("light") || "").trim().toLowerCase(),
+  );
   const profile = await ensureTasteProfileRow(c.env, userId);
+
+  if (lightMode) {
+    return c.json({
+      user_id: profile.user_id,
+      source_revision: profile.source_revision,
+      built_revision: profile.built_revision,
+      warehouse_fingerprint: profile.warehouse_fingerprint,
+      source_account_count: profile.source_account_count,
+      updated_at: profile.updated_at,
+      light: true,
+    });
+  }
 
   const sourcesResult = await c.env.DB.prepare(
     `SELECT
@@ -2681,15 +2700,15 @@ recommendationApi.post("/claim", async (c) => {
     : 300;
   const nowIso = new Date().toISOString();
   const leaseUntil = new Date(Date.now() + leaseSeconds * 1000).toISOString();
-  const sourceClause = includeScheduled ? "" : "AND COALESCE(request_source, 'manual') = 'manual'";
+  const sourceClause = includeScheduled ? "" : "AND request_source = 'manual'";
 
   const selectNextPending = () =>
     c.env.DB.prepare(
       `SELECT * FROM Recommendation_Requests
-       WHERE (status = 'queued'
-          OR (status = 'running' AND lease_until IS NOT NULL AND lease_until < ?))
+       WHERE status IN ('queued', 'running')
+         AND (status = 'queued' OR (lease_until IS NOT NULL AND lease_until < ?))
          ${sourceClause}
-       ORDER BY CASE WHEN COALESCE(request_source, 'manual') = 'manual' THEN 0 ELSE 1 END ASC, created_at ASC
+       ORDER BY CASE WHEN request_source = 'manual' THEN 0 ELSE 1 END ASC, created_at ASC
        LIMIT 1`,
     )
       .bind(nowIso)

@@ -381,6 +381,108 @@ class TasteProfileTests(unittest.TestCase):
             self.assertNotIn("individual", summary["soft_avoid_creator_types"])
             self.assertIn("soft de-ranking only", profile_text)
 
+    def test_sync_light_mode_and_local_throttle_avoid_heavy_d1_queries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            root = warehouse.init_warehouse(warehouse_dir=data_dir / "warehouse")
+            _insert_warehouse_video(
+                root,
+                video_key="tiktok:v1",
+                post_id="v1",
+                profile_url="https://www.tiktok.com/@demo",
+                primary_topic="education-english-learning",
+                audio_type="speech",
+                video_language="en",
+            )
+            sources = [
+                {
+                    "profile_url": "https://www.tiktok.com/@demo",
+                    "account_key": "tiktok:1",
+                    "source_type": "approved",
+                    "platform": "tiktok",
+                    "latest_assessment": {
+                        "topic_ids": ["education-english-learning"],
+                        "language_codes": ["en"],
+                    },
+                }
+            ]
+            deduped = taste_profile.deduplicate_taste_sources(sources)
+            fp = taste_profile.compute_warehouse_fingerprint(
+                taste_profile.load_warehouse_videos_for_sources(deduped, warehouse_dir=root)
+            )
+            fresh_ts = datetime.now(UTC).isoformat()
+            calls = []
+            remote_rev = {"source": 4, "built": 4}
+
+            def fake_api(method, path, payload=None):
+                calls.append((method, path))
+                if "&light=1" in path:
+                    return {
+                        "user_id": "default",
+                        "source_revision": remote_rev["source"],
+                        "built_revision": remote_rev["built"],
+                        "warehouse_fingerprint": fp,
+                        "updated_at": fresh_ts,
+                        "light": True,
+                    }
+                if path == "/api/recommendations/taste-profile/status?user_id=default":
+                    return {
+                        "user_id": "default",
+                        "source_revision": remote_rev["source"],
+                        "built_revision": remote_rev["built"],
+                        "warehouse_fingerprint": fp,
+                        "updated_at": fresh_ts,
+                        "sources": sources,
+                        "dismissed_candidates": [],
+                    }
+                if path == "/api/recommendations/taste-profile/commit":
+                    remote_rev["built"] = remote_rev["source"]
+                    return {"ok": True, "source_revision": 5, "built_revision": 5, "synced": True}
+                raise AssertionError(f"Unexpected path: {path}")
+
+            # 1st call (cold cache): light check -> full fetch -> caches state (no rebuild needed)
+            r1 = taste_profile.sync_taste_profile_if_needed(
+                fake_api, warehouse_dir=root, data_dir=data_dir, min_check_interval_seconds=900
+            )
+            self.assertFalse(r1["rebuilt"])
+            self.assertEqual(len(calls), 2)
+
+            # 2nd call within 900s interval -> 0 HTTP requests (throttled locally)
+            calls.clear()
+            r2 = taste_profile.sync_taste_profile_if_needed(
+                fake_api, warehouse_dir=root, data_dir=data_dir, min_check_interval_seconds=900
+            )
+            self.assertFalse(r2["rebuilt"])
+            self.assertEqual(r2["reason"], "throttled_local")
+            self.assertEqual(calls, [])
+
+            # 3rd call when interval expires (min_check_interval_seconds=0) -> ONLY 1 light call!
+            r3 = taste_profile.sync_taste_profile_if_needed(
+                fake_api, warehouse_dir=root, data_dir=data_dir, min_check_interval_seconds=0
+            )
+            self.assertFalse(r3["rebuilt"])
+            self.assertEqual(r3["reason"], "up_to_date_light")
+            self.assertEqual(
+                calls,
+                [("GET", "/api/recommendations/taste-profile/status?user_id=default&light=1")],
+            )
+
+            # 4th call after source_revision advances -> light detects drift -> full fetch -> commit
+            calls.clear()
+            remote_rev["source"] = 5
+            r4 = taste_profile.sync_taste_profile_if_needed(
+                fake_api, warehouse_dir=root, data_dir=data_dir, min_check_interval_seconds=0
+            )
+            self.assertTrue(r4["rebuilt"])
+            self.assertEqual(
+                calls,
+                [
+                    ("GET", "/api/recommendations/taste-profile/status?user_id=default&light=1"),
+                    ("GET", "/api/recommendations/taste-profile/status?user_id=default"),
+                    ("POST", "/api/recommendations/taste-profile/commit"),
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

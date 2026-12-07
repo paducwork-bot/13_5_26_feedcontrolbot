@@ -47,19 +47,19 @@ from code. Keep this file at or below 80 lines.
 - Remote Telegram replica verification for the 790 warehouse videos without local
   delivery manifests remains open. Douyin subtitle access remains unverified.
 - Dev D1 (`database_id` `9cf0a106-9ccb-405e-8ac5-0787953690f8` in `wrangler.toml`)
-  has `0004`–`0011`; latest deployed dev Worker at
-  `https://feedcontrolbot.paduc210.workers.dev` (deploy version
-  `27459d3c-acbe-4bd5-8b56-a6b50b5c0c0f` predates today's local Worker edits).
+  has `0004`–`0012` (incl. partial indexes eliminating 30s poller full-table scans);
+  deployed dev Worker at `https://feedcontrolbot.paduc210.workers.dev` (Version ID
+  `87b4630c-77da-4a03-aca1-193842196ade`, 2026-12-07).
 
 ## Validation evidence
 
-- 2026-12-07: `feedcontrol-cloud` `typecheck`/`format:check`/42 tests; `rub-web`
-  `typecheck`/36 Vitest/`build` + live `127.0.0.1:3220` auth/401 tunnel verification;
-  `feedcrawler-runner` 258 unittest + `ruff check`/`format --check` + `compileall`
-  + shell syntax; live SQLite hot backup + manifest replica reconcile; `check_docs.py`.
+- 2026-12-07: `feedcontrol-cloud` `typecheck`/`format:check`/43 tests + remote
+  `0012` migration & deploy (`Intake_Jobs` claim 347 -> 3 rows_read; light
+  taste-profile status 1,614 -> 1 row_read + 15m runner throttle); `rub-web`
+  `typecheck`/36 Vitest/`build` + live auth/401 check; `feedcrawler-runner` 261
+  unittest + `ruff` + `compileall` + shell syntax; SQLite backup + reconcile; `check_docs.py`.
 
 ## Next
 
 1. Inspect/customize `RUB_ACCESS_TOKEN` in `app/rub-web/.env` and log in once on `https://rub.mexxai.com`.
-2. When ready to deploy dev Worker changes, set `REQUIRE_WEBHOOK_SECRET=1` + `WEBHOOK_SECRET` and run `npm run deploy`.
-3. Reconcile or publish the remaining 790 local warehouse videos lacking Telegram replicas.
+2. Reconcile or publish the remaining 790 local warehouse videos lacking Telegram replicas.

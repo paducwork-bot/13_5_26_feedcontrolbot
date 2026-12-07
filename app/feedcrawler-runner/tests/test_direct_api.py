@@ -797,6 +797,80 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_video_download_retries_next_stream_when_top_stream_has_no_audio(self):
+        client = api.DirectClient("douyin", api.ORIGINS["douyin"], None)
+        client.identity = identity()
+        media = {
+            "video": {
+                "url": "https://v9.douyinvod.com/mute_1080p.mp4",
+                "urls": ["https://v9.douyinvod.com/mute_1080p.mp4"],
+                "width": 1920,
+                "height": 1080,
+                "bitrate": 2_000_000,
+                "watermark": False,
+            },
+            "streams": [
+                {
+                    "url": "https://v9.douyinvod.com/muxed_1080p.mp4",
+                    "urls": ["https://v9.douyinvod.com/muxed_1080p.mp4"],
+                    "width": 1920,
+                    "height": 1080,
+                    "bitrate": 1_500_000,
+                    "watermark": False,
+                },
+            ],
+            "images": [],
+        }
+        content = SimpleNamespace(
+            platform=api.Platform.DOUYIN,
+            media=SimpleNamespace(model_dump=lambda **kw: dict(media)),
+            music=None,
+            raw=None,
+        )
+
+        async def fake_transfer(http, platform, ident, plan_item, dest):
+            first_url = plan_item.mirrors[0]
+            if "mute_1080p" in first_url:
+                dest.write_bytes(b"MUTE_STREAM_BYTES")
+            else:
+                dest.write_bytes(b"MUXED_AUDIO_BYTES")
+            return dest
+
+        def fake_probe(path: Path):
+            data = path.read_bytes()
+            has_audio = data == b"MUXED_AUDIO_BYTES"
+            return {
+                "width": 1920,
+                "height": 1080,
+                "short_side": 1080,
+                "long_side": 1920,
+                "video_codec": "h264",
+                "video_bitrate_kbps": 1500,
+                "audio_codec": "aac" if has_audio else None,
+                "audio_bitrate_kbps": 128 if has_audio else None,
+                "has_audio": has_audio,
+                "duration_sec": 60.0,
+                "size_bytes": len(data),
+            }
+
+        try:
+            with (
+                tempfile.TemporaryDirectory() as temp,
+                mock.patch.object(api, "transfer_file", side_effect=fake_transfer),
+                mock.patch.object(api, "probe_video_quality", side_effect=fake_probe),
+            ):
+                out_dir = Path(temp)
+                names = await client.download(content, out_dir)
+                self.assertEqual(names, ["video.mp4"])
+                self.assertEqual((out_dir / "video.mp4").read_bytes(), b"MUXED_AUDIO_BYTES")
+                self.assertTrue(client.last_video_quality["has_audio"])
+                self.assertIn(
+                    "video_only_no_audio",
+                    client.last_video_quality.get("high_quality_errors") or [],
+                )
+        finally:
+            await client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

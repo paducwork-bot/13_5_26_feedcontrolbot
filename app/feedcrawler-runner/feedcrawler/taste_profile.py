@@ -17,6 +17,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from feedcrawler.config import runner_data_dir
 from feedcrawler.urls import classify_social_url, normalize_social_url
 from feedcrawler.warehouse import warehouse_db_path, warehouse_root
 
@@ -686,6 +687,49 @@ def summarize_taste_profile(
         return det_summary, det_text
 
 
+def _warehouse_db_stat(
+    warehouse_dir: str | Path | None = None,
+    data_dir: str | Path | None = None,
+) -> tuple[int, int]:
+    root = warehouse_root(warehouse_dir=warehouse_dir, data_dir=data_dir)
+    db_path = warehouse_db_path(root)
+    try:
+        st = db_path.stat()
+    except OSError:
+        return (0, 0)
+    wal_mtime = 0
+    try:
+        wal_st = db_path.with_name(db_path.name + "-wal").stat()
+        wal_mtime = wal_st.st_mtime_ns
+    except OSError:
+        pass
+    return (max(st.st_mtime_ns, wal_mtime), st.st_size)
+
+
+def _taste_sync_state_path(data_dir: str | Path | None = None) -> Path:
+    return runner_data_dir(data_dir) / "_catalog" / "taste-sync-state.json"
+
+
+def _load_taste_sync_state(data_dir: str | Path | None = None) -> dict[str, Any]:
+    path = _taste_sync_state_path(data_dir)
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_taste_sync_state(payload: dict[str, Any], data_dir: str | Path | None = None) -> None:
+    path = _taste_sync_state_path(data_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def sync_taste_profile_if_needed(
     api_request_fn: Callable[..., Any],
     *,
@@ -693,14 +737,80 @@ def sync_taste_profile_if_needed(
     warehouse_dir: str | Path | None = None,
     data_dir: str | Path | None = None,
     llm_post: Callable[..., Any] | None = None,
+    min_check_interval_seconds: int = 0,
 ) -> dict[str, Any]:
-    """Check taste profile status and rebuild/commit when revision, warehouse, or TTL changes."""
+    """Check taste profile status (lightweight first) and rebuild/commit only when needed."""
+    now_ts = datetime.now(UTC).timestamp()
+    db_mtime_ns, db_size = _warehouse_db_stat(warehouse_dir=warehouse_dir, data_dir=data_dir)
+    cached = _load_taste_sync_state(data_dir=data_dir) if data_dir is not None else {}
+
+    if min_check_interval_seconds > 0 and cached.get("user_id") == user_id:
+        last_checked = float(cached.get("last_checked_ts") or 0)
+        cached_mtime = int(cached.get("warehouse_mtime_ns") or 0)
+        cached_size = int(cached.get("warehouse_size") or 0)
+        if (
+            last_checked > 0
+            and (now_ts - last_checked) < min_check_interval_seconds
+            and cached_mtime == db_mtime_ns
+            and cached_size == db_size
+        ):
+            return {
+                "rebuilt": False,
+                "reason": "throttled_local",
+                "source_revision": cached.get("source_revision"),
+                "built_revision": cached.get("built_revision"),
+                "warehouse_fingerprint": cached.get("warehouse_fingerprint"),
+            }
+
     status = api_request_fn(
         "GET",
-        f"/api/recommendations/taste-profile/status?user_id={user_id}",
+        f"/api/recommendations/taste-profile/status?user_id={user_id}&light=1",
     )
     if not isinstance(status, dict) or "source_revision" not in status:
         return {"rebuilt": False, "reason": "invalid_status"}
+
+    # Light mode returns only the 1-row User_Taste_Profiles header (no sources join).
+    if "sources" not in status:
+        remote_fp = str(status.get("warehouse_fingerprint") or "").strip()
+        cached_fp = str(cached.get("warehouse_fingerprint") or "").strip()
+        cached_mtime = int(cached.get("warehouse_mtime_ns") or 0)
+        cached_size = int(cached.get("warehouse_size") or 0)
+        if (
+            remote_fp
+            and cached_fp == remote_fp
+            and cached_mtime == db_mtime_ns
+            and cached_size == db_size
+        ):
+            needs_light, light_reason = should_rebuild_taste_profile(status, cached_fp)
+            if not needs_light:
+                if data_dir is not None:
+                    _save_taste_sync_state(
+                        {
+                            "user_id": user_id,
+                            "last_checked_ts": now_ts,
+                            "source_revision": status.get("source_revision"),
+                            "built_revision": status.get("built_revision"),
+                            "warehouse_fingerprint": remote_fp,
+                            "warehouse_mtime_ns": db_mtime_ns,
+                            "warehouse_size": db_size,
+                        },
+                        data_dir=data_dir,
+                    )
+                return {
+                    "rebuilt": False,
+                    "reason": f"{light_reason}_light",
+                    "source_revision": status.get("source_revision"),
+                    "built_revision": status.get("built_revision"),
+                    "warehouse_fingerprint": remote_fp,
+                }
+
+        # Need full sources to compute exact fingerprint or rebuild.
+        status = api_request_fn(
+            "GET",
+            f"/api/recommendations/taste-profile/status?user_id={user_id}",
+        )
+        if not isinstance(status, dict) or "source_revision" not in status:
+            return {"rebuilt": False, "reason": "invalid_status"}
 
     raw_sources = status.get("sources") if isinstance(status.get("sources"), list) else []
     raw_dismissed = (
@@ -717,6 +827,19 @@ def sync_taste_profile_if_needed(
     current_fp = compute_warehouse_fingerprint(videos_by_account)
     needs_rebuild, reason = should_rebuild_taste_profile(status, current_fp)
     if not needs_rebuild:
+        if data_dir is not None:
+            _save_taste_sync_state(
+                {
+                    "user_id": user_id,
+                    "last_checked_ts": now_ts,
+                    "source_revision": status.get("source_revision"),
+                    "built_revision": status.get("built_revision"),
+                    "warehouse_fingerprint": current_fp,
+                    "warehouse_mtime_ns": db_mtime_ns,
+                    "warehouse_size": db_size,
+                },
+                data_dir=data_dir,
+            )
         return {
             "rebuilt": False,
             "reason": reason,
@@ -741,6 +864,27 @@ def sync_taste_profile_if_needed(
     commit_result = api_request_fn(
         "POST", "/api/recommendations/taste-profile/commit", commit_payload
     )
+    if data_dir is not None:
+        _save_taste_sync_state(
+            {
+                "user_id": user_id,
+                "last_checked_ts": now_ts,
+                "source_revision": (
+                    commit_result.get("source_revision")
+                    if isinstance(commit_result, dict)
+                    else status.get("source_revision")
+                ),
+                "built_revision": (
+                    commit_result.get("built_revision")
+                    if isinstance(commit_result, dict)
+                    else status.get("source_revision")
+                ),
+                "warehouse_fingerprint": current_fp,
+                "warehouse_mtime_ns": db_mtime_ns,
+                "warehouse_size": db_size,
+            },
+            data_dir=data_dir,
+        )
     return {
         "rebuilt": True,
         "reason": reason,

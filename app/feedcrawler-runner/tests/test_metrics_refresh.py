@@ -369,7 +369,7 @@ class ScheduleConsolidationTests(unittest.TestCase):
 
         def fake_api(method, path, payload=None):
             payloads.append((method, path, payload))
-            if path == "/api/recommendations/taste-profile/status?user_id=default":
+            if path.startswith("/api/recommendations/taste-profile/status"):
                 return {"needs_rebuild": False}
             return None
 

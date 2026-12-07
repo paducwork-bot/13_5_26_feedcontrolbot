@@ -474,6 +474,22 @@ def select_sample_posts(
     ]
 
 
+_LIVE_SLIDE_STEM_RE = re.compile(r"^(?:image|img|photo|slide|live)[_-]?\d+$", re.IGNORECASE)
+
+
+def is_album_media_set(images: list[Path], videos: list[Path]) -> bool:
+    """Return True for photo albums or live-photo albums (images paired with live clips)."""
+    if not images:
+        return False
+    if not videos:
+        return True
+    img_stems = {p.stem.strip().lower() for p in images}
+    return all(
+        v.stem.strip().lower() in img_stems or bool(_LIVE_SLIDE_STEM_RE.match(v.stem.strip()))
+        for v in videos
+    )
+
+
 def _stage_sample_media(
     media_paths: list[Path],
     media_dir: Path | None,
@@ -495,13 +511,28 @@ def _stage_sample_media(
         for p in media_paths
         if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and p.stat().st_size > 0
     ]
-    candidates = videos[:1] if videos else images[:MAX_SAMPLE_ALBUM_FILES]
+    is_album = is_album_media_set(images, videos)
+    if is_album:
+        selected_images = images[:MAX_SAMPLE_ALBUM_FILES]
+        selected_stems = {p.stem.strip().lower() for p in selected_images}
+        paired_live_videos = [v for v in videos if v.stem.strip().lower() in selected_stems]
+        candidates = [*selected_images, *paired_live_videos]
+    else:
+        candidates = videos[:1]
     if not candidates:
         return []
     post_dir.mkdir(parents=True, exist_ok=True)
     staged: list[Path] = []
+    used_names: set[str] = set()
     for idx, src in enumerate(candidates, start=1):
-        dest = post_dir / f"{idx:02d}_{src.name}"
+        # Preserve paired slide filenames (e.g. image-01.webp + image-01.mp4) on albums
+        # so warehouse ingestion pairs each live_video clip with its exact still slide.
+        if is_album and src.name not in used_names:
+            dest_name = src.name
+        else:
+            dest_name = f"{idx:02d}_{src.name}"
+        used_names.add(dest_name)
+        dest = post_dir / dest_name
         try:
             shutil.copy2(src, dest)
             if dest.is_file() and dest.stat().st_size > 0:
@@ -509,7 +540,7 @@ def _stage_sample_media(
         except OSError:
             continue
     if staged and subtitle_dir is not None and subtitle_dir.is_dir():
-        sidecar_exts = {".vtt", ".srt"} | (set() if videos else AUDIO_EXTENSIONS)
+        sidecar_exts = {".vtt", ".srt"} | (AUDIO_EXTENSIONS if is_album else set())
         for sub in sorted(subtitle_dir.glob("*")):
             if sub.is_file() and sub.suffix.lower() in sidecar_exts and sub.stat().st_size > 0:
                 try:
@@ -634,7 +665,7 @@ def extract_video_sample_evidence(
     transcript = existing_transcript.strip()
     transcript_source = existing_source if transcript else None
 
-    if videos:
+    if videos and not is_album_media_set(images, videos):
         video_path = videos[0]
         dur = float(duration_sec) if duration_sec and duration_sec > 0 else 12.0
         t1 = round(max(0.5, min(dur * 0.15, max(0.5, dur - 0.5))), 2)

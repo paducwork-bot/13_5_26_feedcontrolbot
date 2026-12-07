@@ -839,40 +839,79 @@ class DirectClient:
         staging.mkdir(exist_ok=True)
         files = []
         high_quality_errors: list[str] = []
+        ranked_streams_all: list[dict] = list((ranking or {}).get("ranked_streams") or [])
         for item in plan.items:
-            if (
-                item.kind == "video"
-                and preferred_video_plan is not None
-                and preferred_video_plan.items
-                and fallback_video_plan is not None
-                and fallback_video_plan.items
-            ):
-                # Exhaust all >=720p mirrors (including slow mirrors) before ever
-                # falling back to a <720p stream.
-                pref_item = preferred_video_plan.items[0]
-                try:
-                    files.append(
-                        await transfer_file(
+            if item.kind == "video" and not images:
+                downloaded_video: Path | None = None
+                if (
+                    preferred_video_plan is not None
+                    and preferred_video_plan.items
+                    and fallback_video_plan is not None
+                    and fallback_video_plan.items
+                ):
+                    # Exhaust all >=720p mirrors (including slow mirrors) before ever
+                    # falling back to a <720p stream.
+                    pref_item = preferred_video_plan.items[0]
+                    try:
+                        downloaded_video = await transfer_file(
                             self.http,
                             self.platform,
                             self.identity,
                             pref_item,
                             staging / pref_item.name,
                         )
+                    except (httpx.HTTPError, CrawlError, ValueError) as error:
+                        high_quality_errors.append(safe_error(error))
+                        fall_item = fallback_video_plan.items[0]
+                        downloaded_video = await transfer_file(
+                            self.http,
+                            self.platform,
+                            self.identity,
+                            fall_item,
+                            staging / fall_item.name,
+                        )
+                else:
+                    downloaded_video = await transfer_file(
+                        self.http, self.platform, self.identity, item, staging / item.name
                     )
-                    continue
-                except (httpx.HTTPError, CrawlError, ValueError) as error:
-                    high_quality_errors.append(safe_error(error))
-                fall_item = fallback_video_plan.items[0]
-                files.append(
-                    await transfer_file(
-                        self.http,
-                        self.platform,
-                        self.identity,
-                        fall_item,
-                        staging / fall_item.name,
-                    )
-                )
+
+                # Guard against video-only DASH streams (e.g. Douyin long 1080p stream
+                # without audio): probe and try subsequent ranked streams for muxed audio.
+                cand_q = probe_video_quality(downloaded_video)
+                if (
+                    cand_q is not None
+                    and not cand_q.get("has_audio")
+                    and len(ranked_streams_all) > 1
+                ):
+                    high_quality_errors.append("video_only_no_audio")
+                    for alt_idx, alt_stream in enumerate(ranked_streams_all[1:], start=1):
+                        alt_plan = build_plan(
+                            {"video": alt_stream, "streams": [], "images": []},
+                            Platform(self.platform),
+                            max_file_bytes=maximum,
+                            include_cover=False,
+                        )
+                        if not alt_plan.items:
+                            continue
+                        alt_item = alt_plan.items[0]
+                        alt_path = staging / f"audio_retry_{alt_idx}_{alt_item.name}"
+                        try:
+                            fetched = await transfer_file(
+                                self.http, self.platform, self.identity, alt_item, alt_path
+                            )
+                        except (httpx.HTTPError, CrawlError, ValueError):
+                            alt_path.unlink(missing_ok=True)
+                            continue
+                        alt_q = probe_video_quality(fetched)
+                        if alt_q is not None and alt_q.get("has_audio"):
+                            target_path = staging / downloaded_video.name
+                            downloaded_video.unlink(missing_ok=True)
+                            fetched.replace(target_path)
+                            downloaded_video = target_path
+                            break
+                        fetched.unlink(missing_ok=True)
+
+                files.append(downloaded_video)
             else:
                 files.append(
                     await transfer_file(
@@ -909,7 +948,7 @@ class DirectClient:
                         fallback_errors=high_quality_errors,
                     )
 
-        if images and not any(item.kind == "video" for item in plan.items):
+        if images:
             music_item = _extract_album_music_item(content, self.platform, maximum)
             if music_item is not None:
                 music_staged = staging / music_item.name

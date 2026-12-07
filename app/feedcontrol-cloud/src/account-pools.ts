@@ -2818,14 +2818,14 @@ poolApi.post("/jobs/claim", async (c) => {
   filterParams.push(...excludePlatforms);
   const nowIso = iso();
   await c.env.DB.prepare(
-    `UPDATE Intake_Jobs SET status='failed',error_code='lease_expired' WHERE ${sourceFilter}${policyFilter}${excludeFilter}status='running' AND attempts>=3 AND lease_until<?`,
+    `UPDATE Intake_Jobs SET status='failed',error_code='lease_expired' WHERE status='running' AND ${sourceFilter}${policyFilter}${excludeFilter}attempts>=3 AND lease_until<?`,
   )
     .bind(...filterParams, nowIso)
     .run();
   const token = uid();
   const until = new Date(Date.now() + 15 * 60000).toISOString();
   const row = await c.env.DB.prepare(
-    `UPDATE Intake_Jobs SET status='running',claim_token=?,lease_until=?,attempts=attempts+1 WHERE job_id=(SELECT job_id FROM Intake_Jobs WHERE ${sourceFilter}${policyFilter}${excludeFilter}attempts<3 AND (status='queued' OR (status='running' AND lease_until<?)) ORDER BY CASE WHEN source='shared' THEN 0 ELSE 1 END, created_at LIMIT 1) RETURNING *`,
+    `UPDATE Intake_Jobs SET status='running',claim_token=?,lease_until=?,attempts=attempts+1 WHERE job_id=(SELECT job_id FROM Intake_Jobs WHERE status IN ('queued','running') AND ${sourceFilter}${policyFilter}${excludeFilter}attempts<3 AND (status='queued' OR lease_until<?) ORDER BY CASE WHEN source='shared' THEN 0 ELSE 1 END, created_at LIMIT 1) RETURNING *`,
   )
     .bind(token, until, ...filterParams, nowIso)
     .first();

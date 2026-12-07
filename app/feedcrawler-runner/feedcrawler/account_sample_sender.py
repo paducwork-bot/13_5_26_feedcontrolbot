@@ -14,6 +14,7 @@ from feedcrawler.account_deep_evidence import (
     IMAGE_EXTENSIONS,
     MAX_SAMPLE_ALBUM_FILES,
     VIDEO_EXTENSIONS,
+    is_album_media_set,
     sample_reason_label,
 )
 from feedcrawler.delivery import (
@@ -288,7 +289,7 @@ async def _send_single_sample_post(
     videos = [p for p in existing if p.suffix.lower() in VIDEO_EXTENSIONS]
     images = [p for p in existing if p.suffix.lower() in IMAGE_EXTENSIONS]
 
-    if videos:
+    if videos and not is_album_media_set(images, videos):
         video_path = videos[0]
         file_size = video_path.stat().st_size
         if file_size <= BOT_API_MAX_UPLOAD_BYTES:

@@ -461,3 +461,45 @@ class AccountDeepEvidenceTests(unittest.TestCase):
         self.assertIn("360×640", entry["low_quality_warning"])
         notify_mock.assert_called_once()
         self.assertEqual(notify_mock.call_args.kwargs["chat_id"], "999000")
+
+    def test_stage_sample_media_preserves_live_photo_album_and_music(self):
+        from feedcrawler.account_deep_evidence import _stage_sample_media
+        from feedcrawler.account_sample_sender import _send_single_sample_post
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            src_dir = base / "dl"
+            src_dir.mkdir()
+            img1 = src_dir / "image-01.webp"
+            live1 = src_dir / "image-01.mp4"
+            img2 = src_dir / "image-02.webp"
+            live2 = src_dir / "image-02.mp4"
+            music = src_dir / "music.mp3"
+            for f in (img1, live1, img2, live2, music):
+                f.write_bytes(b"payload-" + f.name.encode())
+
+            staged_dir = base / "staged"
+            staged = _stage_sample_media(
+                [img1, live1, img2, live2],
+                staged_dir,
+                "7715016987085576121",
+                subtitle_dir=src_dir,
+            )
+            staged_names = sorted(p.name for p in staged)
+            self.assertEqual(
+                staged_names,
+                ["image-01.mp4", "image-01.webp", "image-02.mp4", "image-02.webp"],
+            )
+            self.assertTrue((staged_dir / "7715016987085576121" / "music.mp3").is_file())
+
+            # Telegram preview must send album photos, NOT collapse to 1 silent live clip.
+            fake_bot = SimpleNamespace(
+                send_video=AsyncMock(),
+                send_media_group=AsyncMock(),
+                send_photo=AsyncMock(),
+                send_message=AsyncMock(),
+            )
+            mode = asyncio.run(_send_single_sample_post(fake_bot, "999", staged, "caption"))
+            self.assertEqual(mode, "album_bot_api")
+            fake_bot.send_video.assert_not_awaited()
+            fake_bot.send_media_group.assert_awaited_once()
