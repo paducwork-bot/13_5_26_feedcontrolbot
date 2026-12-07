@@ -894,4 +894,140 @@ describe("Static SPA Asset Serving & Rebuild Resilience", () => {
       fs.rmSync(lyrDir, { recursive: true, force: true });
     }
   });
+
+  it("enforces access token auth for non-loopback requests, allows signed cookie login, and blocks cross-origin mutations", async () => {
+    const authDir = createTestWarehouse();
+    const authStore = new WarehouseStore({
+      warehouseDir: authDir,
+      taxonomy: new TaxonomyLookup(),
+    });
+    const protectedApp = await createServer({
+      store: authStore,
+      logger: false,
+      accessToken: "super-secret-rub-passphrase",
+      publicAppUrl: "https://rub.mexxai.com",
+    });
+
+    const tunnelHeaders = {
+      host: "rub.mexxai.com",
+      "cf-connecting-ip": "203.0.113.42",
+      "x-forwarded-proto": "https",
+    };
+
+    try {
+      // Unauthenticated public request via tunnel -> 401 on feed & media
+      const unauthFeed = await protectedApp.inject({
+        method: "GET",
+        url: "/api/v1/feed",
+        headers: tunnelHeaders,
+      });
+      expect(unauthFeed.statusCode).toBe(401);
+
+      const unauthVideo = await protectedApp.inject({
+        method: "GET",
+        url: "/api/v1/media/tiktok/111/video",
+        headers: tunnelHeaders,
+      });
+      expect(unauthVideo.statusCode).toBe(401);
+
+      // Public health does not leak internal warehouse metadata before login
+      const unauthHealth = await protectedApp.inject({
+        method: "GET",
+        url: "/api/health",
+        headers: tunnelHeaders,
+      });
+      expect(unauthHealth.statusCode).toBe(200);
+      expect(unauthHealth.json()).toEqual({ status: "ok", authRequired: true });
+
+      // Direct loopback request (dashboard on 127.0.0.1) still works without cookie
+      const localFeed = await protectedApp.inject({
+        method: "GET",
+        url: "/api/v1/feed",
+        headers: { host: "127.0.0.1:3220" },
+      });
+      expect(localFeed.statusCode).toBe(200);
+
+      // Wrong password rejected with 401
+      const badLogin = await protectedApp.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        headers: { ...tunnelHeaders, origin: "https://rub.mexxai.com" },
+        payload: { token: "wrong-password" },
+      });
+      expect(badLogin.statusCode).toBe(401);
+
+      // Correct password issues HttpOnly Secure SameSite=Lax cookie
+      const goodLogin = await protectedApp.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        headers: { ...tunnelHeaders, origin: "https://rub.mexxai.com" },
+        payload: { token: "super-secret-rub-passphrase" },
+      });
+      expect(goodLogin.statusCode).toBe(200);
+      const setCookie = String(goodLogin.headers["set-cookie"] ?? "");
+      expect(setCookie).toContain("rub_session=v1.");
+      expect(setCookie).toContain("HttpOnly");
+      expect(setCookie).toContain("Secure");
+      expect(setCookie).toContain("SameSite=Lax");
+      const cookiePair = setCookie.split(";")[0] ?? "";
+
+      // Authenticated tunnel request succeeds and serves media with private Cache-Control
+      const authFeed = await protectedApp.inject({
+        method: "GET",
+        url: "/api/v1/feed",
+        headers: { ...tunnelHeaders, cookie: cookiePair },
+      });
+      expect(authFeed.statusCode).toBe(200);
+
+      const authVideo = await protectedApp.inject({
+        method: "GET",
+        url: "/api/v1/media/tiktok/111/video",
+        headers: { ...tunnelHeaders, cookie: cookiePair, range: "bytes=0-9" },
+      });
+      expect(authVideo.statusCode).toBe(206);
+      expect(authVideo.headers["cache-control"]).toBe("private, max-age=86400");
+
+      // Cross-origin sendBeacon / POST mutation is blocked with 403 even with valid cookie
+      const evilBeacon = await protectedApp.inject({
+        method: "POST",
+        url: "/api/v1/events/watch",
+        headers: {
+          ...tunnelHeaders,
+          cookie: cookiePair,
+          "content-type": "text/plain",
+          origin: "https://evil.example",
+          "sec-fetch-site": "cross-site",
+        },
+        payload: JSON.stringify({ videoKey: "tiktok:111", watchSec: 5 }),
+      });
+      expect(evilBeacon.statusCode).toBe(403);
+
+      // Same-origin mutation with valid cookie succeeds
+      const validWatch = await protectedApp.inject({
+        method: "POST",
+        url: "/api/v1/events/watch",
+        headers: {
+          ...tunnelHeaders,
+          cookie: cookiePair,
+          origin: "https://rub.mexxai.com",
+          "sec-fetch-site": "same-origin",
+        },
+        payload: { videoKey: "tiktok:111", watchSec: 12, durationSec: 15 },
+      });
+      expect(validWatch.statusCode).toBe(200);
+
+      // Logout clears cookie
+      const logoutRes = await protectedApp.inject({
+        method: "POST",
+        url: "/api/auth/logout",
+        headers: { ...tunnelHeaders, cookie: cookiePair, origin: "https://rub.mexxai.com" },
+        payload: {},
+      });
+      expect(logoutRes.statusCode).toBe(200);
+      expect(String(logoutRes.headers["set-cookie"] ?? "")).toContain("Max-Age=0");
+    } finally {
+      await protectedApp.close();
+      fs.rmSync(authDir, { recursive: true, force: true });
+    }
+  });
 });

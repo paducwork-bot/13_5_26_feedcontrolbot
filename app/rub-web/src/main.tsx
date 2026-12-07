@@ -6,6 +6,7 @@ import "@fontsource/space-grotesk/500.css";
 import "@fontsource/space-grotesk/700.css";
 import { Component, type ErrorInfo, type ReactNode, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { AuthGate } from "./components/auth-gate";
 import { FeedScreen } from "./screens/feed-screen";
 import "./styles.css";
 
@@ -57,7 +58,9 @@ if (!root) throw new Error("Missing application root");
 createRoot(root).render(
   <StrictMode>
     <AppErrorBoundary>
-      <FeedScreen />
+      <AuthGate>
+        <FeedScreen />
+      </AuthGate>
     </AppErrorBoundary>
   </StrictMode>,
 );

@@ -58,6 +58,55 @@ export function parseByteRange(
   return { kind: "partial", start, end: Math.min(fileSize - 1, requestedEnd) };
 }
 
+const warehouseRootRealpathCache = new Map<string, string>();
+
+async function resolveWarehouseRootRealpathAsync(warehouseDir: string): Promise<string | null> {
+  const resolved = path.resolve(warehouseDir);
+  const cached = warehouseRootRealpathCache.get(resolved);
+  if (cached) return cached;
+  try {
+    const real = await fs.promises.realpath(resolved);
+    warehouseRootRealpathCache.set(resolved, real);
+    return real;
+  } catch {
+    return null;
+  }
+}
+
+export interface ResolvedWarehouseFile {
+  filePath: string;
+  size: number;
+}
+
+export async function resolveWarehouseFileAsync(
+  warehouseDir: string,
+  relpath: string,
+): Promise<ResolvedWarehouseFile | null> {
+  if (!relpath || path.isAbsolute(relpath) || relpath.includes("\0")) {
+    return null;
+  }
+  const normalizedRoot = await resolveWarehouseRootRealpathAsync(warehouseDir);
+  if (!normalizedRoot) return null;
+  const candidate = path.resolve(normalizedRoot, relpath);
+  const rootPrefix = normalizedRoot.endsWith(path.sep)
+    ? normalizedRoot
+    : normalizedRoot + path.sep;
+  if (!candidate.startsWith(rootPrefix)) {
+    return null;
+  }
+  try {
+    const realCandidate = await fs.promises.realpath(candidate);
+    if (!realCandidate.startsWith(rootPrefix)) {
+      return null;
+    }
+    const stat = await fs.promises.stat(realCandidate);
+    if (!stat.isFile()) return null;
+    return { filePath: realCandidate, size: stat.size };
+  } catch {
+    return null;
+  }
+}
+
 export function resolveWarehouseFile(warehouseDir: string, relpath: string): string | null {
   if (!relpath || path.isAbsolute(relpath) || relpath.includes("\0")) {
     return null;

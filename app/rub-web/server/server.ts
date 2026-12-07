@@ -18,10 +18,19 @@ import {
   watchEventRequestSchema,
 } from "../shared/contracts.js";
 import {
+  buildClearSessionCookie,
+  buildSessionSetCookie,
+  constantTimeEqual,
+  isAuthorizedRequest,
+  isDirectLoopbackRequest,
+  isRequestSecure,
+  isSameOriginMutation,
+} from "./auth.js";
+import {
   convertSrtToVtt,
   mediaContentType,
   parseByteRange,
-  resolveWarehouseFile,
+  resolveWarehouseFileAsync,
 } from "./media.js";
 import {
   computeWatchReward,
@@ -51,43 +60,20 @@ export interface CreateServerOptions {
   resolveUserId?: (req: FastifyRequest) => string | null;
   staticDir?: string;
   logger?: boolean;
-}
-
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-const LOOPBACK_REMOTE_ADDRS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
-
-function isDirectLoopbackRequest(req: FastifyRequest): boolean {
-  const proxyHeaders = [
-    "cf-connecting-ip",
-    "cf-ray",
-    "x-forwarded-for",
-    "x-forwarded-host",
-    "forwarded",
-  ];
-  for (const header of proxyHeaders) {
-    if (req.headers[header] !== undefined) return false;
-  }
-
-  const hostRaw = String(req.headers.host ?? "").trim().toLowerCase();
-  if (!hostRaw) return false;
-  let hostName = hostRaw;
-  if (hostRaw.startsWith("[")) {
-    const close = hostRaw.indexOf("]");
-    hostName = close >= 0 ? hostRaw.slice(0, close + 1) : hostRaw;
-  } else {
-    hostName = hostRaw.split(":")[0] ?? "";
-  }
-  if (!LOOPBACK_HOSTS.has(hostName)) return false;
-
-  const remote = req.socket?.remoteAddress;
-  if (remote && !LOOPBACK_REMOTE_ADDRS.has(remote)) return false;
-  return true;
+  accessToken?: string;
+  publicAppUrl?: string;
+  bypassLoopbackAuth?: boolean;
 }
 
 export async function createServer(options: CreateServerOptions): Promise<FastifyInstance> {
   const ownsRecoStore = !options.recoStore;
   const recoStore = options.recoStore ?? new RecoStore(":memory:");
   const recoEngine = new RecommendationEngine(recoStore);
+  const accessToken = (options.accessToken ?? "").trim();
+  const authEnabled = accessToken.length > 0;
+  const bypassLoopbackAuth = options.bypassLoopbackAuth ?? true;
+  const publicAppUrl = (options.publicAppUrl ?? process.env.PUBLIC_APP_URL ?? "").trim() || undefined;
+  const mediaCacheControl = authEnabled ? "private, max-age=86400" : "public, max-age=86400";
 
   const app = Fastify({
     logger: options.logger ? { level: "warn" } : false,
@@ -127,13 +113,38 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
 
   const fail = (code: string, message: string) => ({ error: { code, message } });
 
-  app.addHook("onRequest", async (_req, reply) => {
+  app.addHook("onRequest", async (req, reply) => {
     reply
       .header("X-Content-Type-Options", "nosniff")
       .header("X-Frame-Options", "DENY")
       .header("Referrer-Policy", "strict-origin-when-cross-origin")
       .header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
       .header("Content-Security-Policy", CONTENT_SECURITY_POLICY);
+
+    const pathname = req.url.split("?", 1)[0] ?? req.url;
+    const isMutating =
+      req.method === "POST" ||
+      req.method === "PUT" ||
+      req.method === "PATCH" ||
+      req.method === "DELETE";
+
+    if (isMutating && (pathname.startsWith("/api/v1/") || pathname.startsWith("/api/auth/"))) {
+      if (!isSameOriginMutation(req, publicAppUrl)) {
+        reply.header("Cache-Control", "no-store");
+        return reply
+          .code(403)
+          .send(fail("FORBIDDEN_ORIGIN", "Yêu cầu từ nguồn không hợp lệ."));
+      }
+    }
+
+    if (authEnabled && pathname.startsWith("/api/v1/")) {
+      if (!isAuthorizedRequest(req, accessToken, bypassLoopbackAuth)) {
+        reply.header("Cache-Control", "no-store");
+        return reply
+          .code(401)
+          .send(fail("UNAUTHORIZED", "Vui lòng đăng nhập để truy cập kho video."));
+      }
+    }
   });
 
   app.setErrorHandler((error, request, reply) => {
@@ -158,11 +169,55 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       .send(fail("SERVICE_UNAVAILABLE", "Dịch vụ tạm thời gián đoạn. Vui lòng thử lại."));
   });
 
-  app.get("/api/health", async (_req, reply) => {
+  app.get("/api/auth/status", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
+    const authenticated = isAuthorizedRequest(req, accessToken, bypassLoopbackAuth);
+    return {
+      authRequired: authEnabled,
+      authenticated,
+    };
+  });
+
+  app.post(
+    "/api/auth/login",
+    { config: { rateLimit: { max: 10, timeWindow: "15 minutes" } } },
+    async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
+      if (!authEnabled) {
+        return { ok: true, authenticated: true };
+      }
+      const body = (req.body ?? {}) as { token?: unknown };
+      const supplied = typeof body.token === "string" ? body.token.trim() : "";
+      if (!supplied || !constantTimeEqual(supplied, accessToken)) {
+        return reply
+          .code(401)
+          .send(fail("INVALID_CREDENTIALS", "Mã truy cập không chính xác."));
+      }
+      const secure = isRequestSecure(req, publicAppUrl);
+      reply.header("Set-Cookie", buildSessionSetCookie(accessToken, secure));
+      return { ok: true, authenticated: true };
+    },
+  );
+
+  app.post("/api/auth/logout", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const secure = isRequestSecure(req, publicAppUrl);
+    reply.header("Set-Cookie", buildClearSessionCookie(secure));
+    return { ok: true, authenticated: false };
+  });
+
+  app.get("/api/health", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    if (authEnabled && !isAuthorizedRequest(req, accessToken, bypassLoopbackAuth)) {
+      return {
+        status: "ok",
+        authRequired: true,
+      };
+    }
     const info = options.store.health();
     return {
       status: "ok",
+      authRequired: authEnabled,
       warehouse: info,
       activeProfileId: recoStore.getActiveDefaultUserId(),
     };
@@ -528,11 +583,10 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     req: FastifyRequest,
     reply: FastifyReply,
     filePath: string,
+    fileSize: number,
     sha256: string,
     dbMediaType: string | null,
   ) => {
-    const stat = fs.statSync(filePath);
-    const fileSize = stat.size;
     const contentType = mediaContentType(filePath, dbMediaType);
     const etag = `"${sha256.slice(0, 24)}"`;
 
@@ -540,7 +594,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       .header("Accept-Ranges", "bytes")
       .header("Content-Type", contentType)
       .header("ETag", etag)
-      .header("Cache-Control", "public, max-age=86400");
+      .header("Cache-Control", mediaCacheControl);
 
     const rangeHeader = req.headers.range;
     if (!rangeHeader && req.headers["if-none-match"] === etag) {
@@ -574,6 +628,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     req: FastifyRequest,
     reply: FastifyReply,
     filePath: string,
+    fileSize: number,
     sha256: string,
     dbMediaType: string | null,
   ) => {
@@ -581,14 +636,13 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     reply
       .header("Content-Type", mediaContentType(filePath, dbMediaType))
       .header("ETag", etag)
-      .header("Cache-Control", "public, max-age=86400");
+      .header("Cache-Control", mediaCacheControl);
 
     if (req.headers["if-none-match"] === etag) {
       return reply.code(304).send();
     }
 
-    const stat = fs.statSync(filePath);
-    reply.header("Content-Length", String(stat.size));
+    reply.header("Content-Length", String(fileSize));
     if (req.method === "HEAD") return reply.send();
     return reply.send(fs.createReadStream(filePath));
   };
@@ -614,15 +668,19 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
         return reply.code(404).send(fail("NOT_FOUND", "Bài đăng này không có tệp video chính."));
       }
 
-      const filePath = resolveWarehouseFile(options.store.warehouseDir, entry.videoAssetRelpath);
-      if (!filePath) {
+      const resolved = await resolveWarehouseFileAsync(
+        options.store.warehouseDir,
+        entry.videoAssetRelpath,
+      );
+      if (!resolved) {
         return reply.code(404).send(fail("MEDIA_MISSING", "Tệp video không còn tồn tại trên đĩa."));
       }
 
       return serveRangeFile(
         req,
         reply,
-        filePath,
+        resolved.filePath,
+        resolved.size,
         entry.videoAssetSha256 ?? "video",
         entry.videoAssetMediaType,
       );
@@ -647,12 +705,15 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
         return reply.code(404).send(fail("NOT_FOUND", "Bài đăng này không có nhạc nền."));
       }
 
-      const filePath = resolveWarehouseFile(options.store.warehouseDir, entry.audioAssetRelpath);
-      if (!filePath) {
+      const resolved = await resolveWarehouseFileAsync(
+        options.store.warehouseDir,
+        entry.audioAssetRelpath,
+      );
+      if (!resolved) {
         return reply.code(404).send(fail("MEDIA_MISSING", "Tệp nhạc nền không còn tồn tại."));
       }
 
-      const audioExt = path.extname(filePath).toLowerCase() || ".mp3";
+      const audioExt = path.extname(resolved.filePath).toLowerCase() || ".mp3";
       reply.header(
         "Content-Disposition",
         `inline; filename="${platform.data}_${postId.data}_music${audioExt}"`,
@@ -661,7 +722,8 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       return serveRangeFile(
         req,
         reply,
-        filePath,
+        resolved.filePath,
+        resolved.size,
         entry.audioAssetSha256 ?? "audio",
         entry.audioAssetMediaType,
       );
@@ -688,15 +750,19 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
         return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy ảnh slide."));
       }
 
-      const filePath = resolveWarehouseFile(options.store.warehouseDir, slide.imageRelpath);
-      if (!filePath) {
+      const resolved = await resolveWarehouseFileAsync(
+        options.store.warehouseDir,
+        slide.imageRelpath,
+      );
+      if (!resolved) {
         return reply.code(404).send(fail("MEDIA_MISSING", "Tệp ảnh slide không còn tồn tại."));
       }
 
       return serveStaticMediaFile(
         req,
         reply,
-        filePath,
+        resolved.filePath,
+        resolved.size,
         slide.imageSha256 ?? `slide-${indexNum}`,
         slide.imageMediaType,
       );
@@ -723,15 +789,19 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
         return reply.code(404).send(fail("NOT_FOUND", "Slide này không có clip Live Photo."));
       }
 
-      const filePath = resolveWarehouseFile(options.store.warehouseDir, slide.videoRelpath);
-      if (!filePath) {
+      const resolved = await resolveWarehouseFileAsync(
+        options.store.warehouseDir,
+        slide.videoRelpath,
+      );
+      if (!resolved) {
         return reply.code(404).send(fail("MEDIA_MISSING", "Tệp clip Live Photo không còn tồn tại."));
       }
 
       return serveRangeFile(
         req,
         reply,
-        filePath,
+        resolved.filePath,
+        resolved.size,
         slide.videoSha256 ?? `live-${indexNum}`,
         slide.videoMediaType,
       );
@@ -752,15 +822,19 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       return reply.code(404).send(fail("NOT_FOUND", "Video chưa có ảnh đại diện."));
     }
 
-    const filePath = resolveWarehouseFile(options.store.warehouseDir, entry.posterAssetRelpath);
-    if (!filePath) {
+    const resolved = await resolveWarehouseFileAsync(
+      options.store.warehouseDir,
+      entry.posterAssetRelpath,
+    );
+    if (!resolved) {
       return reply.code(404).send(fail("NOT_FOUND", "Video chưa có ảnh đại diện."));
     }
 
     return serveStaticMediaFile(
       req,
       reply,
-      filePath,
+      resolved.filePath,
+      resolved.size,
       entry.posterAssetSha256 ?? "poster",
       entry.posterAssetMediaType,
     );
@@ -794,8 +868,8 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy phụ đề."));
     }
 
-    const filePath = resolveWarehouseFile(options.store.warehouseDir, sub.relpath);
-    if (!filePath) {
+    const resolved = await resolveWarehouseFileAsync(options.store.warehouseDir, sub.relpath);
+    if (!resolved) {
       return reply.code(404).send(fail("NOT_FOUND", "Tệp phụ đề không tồn tại."));
     }
 
@@ -803,13 +877,13 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     reply
       .header("Content-Type", "text/vtt; charset=utf-8")
       .header("ETag", etag)
-      .header("Cache-Control", "public, max-age=86400");
+      .header("Cache-Control", mediaCacheControl);
 
     if (req.headers["if-none-match"] === etag) {
       return reply.code(304).send();
     }
 
-    const raw = fs.readFileSync(filePath, "utf8");
+    const raw = await fs.promises.readFile(resolved.filePath, "utf8");
     const vtt = sub.isSrt ? convertSrtToVtt(raw) : raw.replace(/^\uFEFF/, "");
     return reply.send(vtt);
   });

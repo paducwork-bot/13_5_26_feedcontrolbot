@@ -36,6 +36,9 @@ async function request(path: string, options: RequestInit = {}) {
       : AbortSignal.timeout(15000),
   });
   if (!response.ok) {
+    if (response.status === 401 && typeof window !== "undefined" && !path.startsWith("/auth/")) {
+      window.dispatchEvent(new CustomEvent("rub:unauthorized"));
+    }
     const parsed = apiErrorSchema.safeParse(await response.json().catch(() => null));
     throw new ApiError(
       parsed.success
@@ -63,7 +66,39 @@ const byKeysResponseSchema = z.object({
   items: z.array(warehouseVideoSchema),
 });
 
+const authStatusResponseSchema = z.object({
+  authRequired: z.boolean(),
+  authenticated: z.boolean(),
+});
+
+const authActionResponseSchema = z.object({
+  ok: z.boolean(),
+  authenticated: z.boolean(),
+});
+
 export const api = {
+  async authStatus(signal?: AbortSignal) {
+    return authStatusResponseSchema.parse(await request("/auth/status", { signal }));
+  },
+
+  async login(token: string) {
+    return authActionResponseSchema.parse(
+      await request("/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ token }),
+      }),
+    );
+  },
+
+  async logout() {
+    return authActionResponseSchema.parse(
+      await request("/auth/logout", {
+        method: "POST",
+        body: JSON.stringify({}),
+      }),
+    );
+  },
+
   async topics(signal?: AbortSignal) {
     return topicsResponseSchema.parse(await request("/v1/topics", { signal }));
   },
