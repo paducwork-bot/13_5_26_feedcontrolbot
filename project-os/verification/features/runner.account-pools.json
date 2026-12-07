@@ -2,16 +2,22 @@
   "version": 1,
   "id": "runner.account-pools",
   "owner": "feedcrawler-runner",
-  "status": "mapped",
-  "context": "project-os/context.md",
+  "status": "covered",
+  "context": "project-os/specs/active/account-pools-v1.md",
   "repairPaths": [
     "app/feedcrawler-runner/run_account_pools.py",
     "app/feedcrawler-runner/feedcrawler/account_pools.py",
-    "app/feedcrawler-runner/tools/dashboard_server.py"
+    "app/feedcrawler-runner/feedcrawler/recommendations.py",
+    "app/feedcrawler-runner/tools/dashboard_server.py",
+    "app/feedcrawler-runner/tools/dashboard_views.py"
   ],
   "coverage": [
     {
       "path": "app/feedcrawler-runner/tests/test_account_pools.py",
+      "kind": "unit"
+    },
+    {
+      "path": "app/feedcrawler-runner/tests/test_recommendations.py",
       "kind": "unit"
     },
     {
@@ -24,19 +30,19 @@
       "id": "pool-runner",
       "path": "app/feedcrawler-runner/run_account_pools.py",
       "next": ["pool-logic"],
-      "check": "Execute account pool refresh and labeling jobs"
+      "check": "Execute instant and morning account pool and recommendation jobs under shared lock"
     },
     {
       "id": "pool-logic",
       "path": "app/feedcrawler-runner/feedcrawler/account_pools.py",
       "next": ["operator-dashboard"],
-      "check": "Evaluate account metadata and keep account labels separate from video grades"
+      "check": "Evaluate deep account evidence and keep account labels separate from video grades"
     },
     {
       "id": "operator-dashboard",
       "path": "app/feedcrawler-runner/tools/dashboard_server.py",
       "next": [],
-      "check": "Serve local operator dashboard for inspecting runs and account pools"
+      "check": "Serve loopback-only 3-tab Control Center for Viewer Profiles, Warehouse, and Runner Ops"
     }
   ],
   "scenarios": [
@@ -44,14 +50,14 @@
       "id": "pool-evaluation-retry",
       "lane": "contract",
       "nodes": ["pool-runner", "pool-logic"],
-      "expect": "Account pool evaluation handles retries idempotently without duplicating records",
+      "expect": "Account pool evaluation and recommendations handle retries and Method A exclusions cleanly",
       "test": "app/feedcrawler-runner/tests/test_account_pools.py"
     },
     {
       "id": "operator-dashboard-status",
       "lane": "contract",
       "nodes": ["operator-dashboard"],
-      "expect": "Local operator dashboard serves current pool and run status",
+      "expect": "Local Control Center enforces loopback host/origin/CSRF and renders Viewer + Warehouse tabs",
       "test": "app/feedcrawler-runner/tests/test_dashboard_server.py"
     }
   ],

@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "id": "runner.warehouse",
+  "owner": "feedcrawler-runner",
+  "status": "covered",
+  "context": "project-os/specs/active/content-warehouse-v1.md",
+  "repairPaths": [
+    "app/feedcrawler-runner/feedcrawler/warehouse.py",
+    "app/feedcrawler-runner/feedcrawler/warehouse_reconcile.py",
+    "app/feedcrawler-runner/feedcrawler/music_lyrics.py",
+    "app/feedcrawler-runner/feedcrawler/intelligence/"
+  ],
+  "coverage": [
+    {
+      "path": "app/feedcrawler-runner/tests/test_warehouse.py",
+      "kind": "unit"
+    },
+    {
+      "path": "app/feedcrawler-runner/tests/test_warehouse_enrich.py",
+      "kind": "unit"
+    },
+    {
+      "path": "app/feedcrawler-runner/tests/test_music_lyrics.py",
+      "kind": "unit"
+    },
+    {
+      "path": "app/feedcrawler-runner/tests/test_runtime_and_reconcile.py",
+      "kind": "unit"
+    }
+  ],
+  "flow": [
+    {
+      "id": "warehouse-index",
+      "path": "app/feedcrawler-runner/feedcrawler/warehouse.py",
+      "next": ["reconcile-backup"],
+      "check": "Manage checksum-verified bundles, cached schema init, read-only queries, and enrichment"
+    },
+    {
+      "id": "reconcile-backup",
+      "path": "app/feedcrawler-runner/feedcrawler/warehouse_reconcile.py",
+      "next": [],
+      "check": "Reconcile telegram_replicas against delivery manifests and create WAL-safe SQLite backups"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "warehouse-concurrency-and-backups",
+      "lane": "contract",
+      "nodes": ["warehouse-index", "reconcile-backup"],
+      "expect": "Schema init caches per DB, read-only queries leave WAL untouched, backups and replica reconciliation pass",
+      "test": "app/feedcrawler-runner/tests/test_runtime_and_reconcile.py"
+    }
+  ],
+  "maxAttempts": 3
+}

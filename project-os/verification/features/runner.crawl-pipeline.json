@@ -2,10 +2,11 @@
   "version": 1,
   "id": "runner.crawl-pipeline",
   "owner": "feedcrawler-runner",
-  "status": "mapped",
+  "status": "covered",
   "context": "project-os/architecture.md",
   "repairPaths": [
     "app/feedcrawler-runner/run_daily.py",
+    "app/feedcrawler-runner/feedcrawler/runtime.py",
     "app/feedcrawler-runner/feedcrawler/manage_crawl.py",
     "app/feedcrawler-runner/feedcrawler/chrome.py",
     "app/feedcrawler-runner/feedcrawler/sync_cloud.py",
@@ -25,6 +26,10 @@
       "kind": "unit"
     },
     {
+      "path": "app/feedcrawler-runner/tests/test_platform_guard.py",
+      "kind": "unit"
+    },
+    {
       "path": "app/feedcrawler-runner/tests/test_telegram_message.py",
       "kind": "unit"
     }
@@ -34,19 +39,19 @@
       "id": "daily-entry",
       "path": "app/feedcrawler-runner/run_daily.py",
       "next": ["crawl-manager"],
-      "check": "Run scheduled daily crawl and coordinate targets from cloud"
+      "check": "Run scheduled daily crawl under shared runner lock and redacted error logging"
     },
     {
       "id": "crawl-manager",
       "path": "app/feedcrawler-runner/feedcrawler/manage_crawl.py",
       "next": ["chrome-cdp", "cloud-sync"],
-      "check": "Collect media and sidecars across supported platforms with deduplication"
+      "check": "Collect media and sidecars across active platforms with deduplication and cooldowns"
     },
     {
       "id": "chrome-cdp",
       "path": "app/feedcrawler-runner/feedcrawler/chrome.py",
       "next": ["cloud-sync"],
-      "check": "Manage local Chrome/CDP sessions for platform scraping"
+      "check": "Manage local Chrome/CDP sessions with mock keychain and graceful shutdown"
     },
     {
       "id": "cloud-sync",

@@ -1,6 +1,6 @@
 # Product Context
 
-Updated: 2026-12-01. This file owns product intent, not API or command reference.
+Updated: 2026-12-07. This file owns product intent, not API or command reference.
 
 ## Purpose
 
@@ -11,10 +11,10 @@ traceable metadata and retained media on this server and Telegram.
 
 Operator clarification (2026-11-28): the warehouse is where videos are
 downloaded, retained, evaluated, graded and classified. Per-video evaluation
-and grading are required product capabilities, currently Planned. Account
-labeling/list membership and Telegram delivery alone do not fulfill this scope. A video
-quality rubric and grading scale still need definition; account topic
-consistency is not a video quality grade.
+and grading (`auto_v3`, 4 rubrics, local `mlx-whisper` ASR, Apple Vision OCR,
+and 85/15 content/engagement scoring) are now implemented in the local Video
+Warehouse (`warehouse.sqlite3`). Account labeling/list membership remains
+separate from per-video grading.
 
 Operator clarification (2026-12-01): autonomous account discovery is paused
 (kept dormant behind `ENABLE_ACCOUNT_DISCOVERY=1`, default OFF) because
@@ -32,11 +32,11 @@ be re-enabled later once evaluation quality and taste profiling mature.
 | --- | --- | --- |
 | Account monitoring | Profile links mapped to Telegram topics | Stable account identities, snapshots, activity and approved labels |
 | Content collection | TikTok/YouTube/Douyin/Bilibili; local media and sidecars | Identified source posts with versioned observations and assets |
-| Account information and lists | LLM/rule-proposed account labels from metadata, with human review and Small Topic list membership; no video classification | Stable account labels and curated lists kept separate from video records |
-| Video evaluation | No per-video classification or quality grading; spoken audio is not transcribed by the current runtime | Evidence-backed per-video classification, audio transcript review, evaluation and grading |
-| Catalog | D1 account reviews and sampled post observations; routing/delivery records and local files | Queryable account/post/asset/evidence relationships |
-| Storage | Checksum-verified local archive before delivered staging cleanup | Verified local retention plus Telegram delivery references |
-| Synchronization | Runner delivery status synced to D1 | Reconciliation of catalog, files and Telegram copies |
+| Account information and lists | Level 2 deep account profiles + multimodal LLM/rule proposals, human review, Small Topic list membership, and `/find_new` + `/discovery` recommendations | Stable account labels and curated lists kept separate from video records |
+| Video evaluation | Local `mlx-whisper` ASR, OCR, `auto_v3` multimodal classification & quality grading (98.85% of warehouse classified), plus music vocal/instrumental lyrics sync | Evidence-backed per-video classification, audio transcript review, evaluation and grading |
+| Catalog | D1 account reviews/recommendations + local `warehouse.sqlite3` catalog and `app/rub-web` self-hosted viewer feed (`rub-reco-v1`) | Queryable account/post/asset/evidence relationships |
+| Storage | Checksum-verified local Video Warehouse bundles (`warehouse.sqlite3`) + WAL-safe online SQLite backups + manifest-reconciled `telegram_replicas` | Verified local retention plus fully reconciled Telegram delivery references |
+| Synchronization | Runner delivery status synced to D1 + local manifest replica reconciliation (`warehouse reconcile-replicas`) | Full reconciliation of catalog, local bundles, and remote Telegram copies |
 
 The target column is design-only. The existing pipeline does not wait for
 classification approval, and sent history is not a video archive.
@@ -64,9 +64,11 @@ classification approval, and sent history is not a video archive.
 ## Boundaries
 
 Development resources only. No media relay through Worker or media blobs in D1.
-No production rollout, autonomous account discovery, autonomous approval, new
-active platforms, or universal quality score is included in the current scope.
-A local operator dashboard exists; a separate public frontend is not planned here.
+No production multi-user rollout, autonomous pool auto-approval, or new active
+platforms (Facebook/Instagram/Threads remain retained in-tree as inactive modules
+for future development). Both the local operator Control Center (`127.0.0.1:8787`)
+and the private self-hosted warehouse viewer (`app/rub-web`, protected by
+access-token session auth on Cloudflare Tunnel) are supported.
 
 ## Canonical references
 

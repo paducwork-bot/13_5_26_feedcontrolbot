@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "id": "cloud.recommendations",
+  "owner": "feedcontrol-cloud",
+  "status": "covered",
+  "context": "project-os/decisions/README.md",
+  "repairPaths": [
+    "app/feedcontrol-cloud/src/recommendations.ts",
+    "app/feedcontrol-cloud/src/recommendations-parser.ts",
+    "app/feedcontrol-cloud/migrations/"
+  ],
+  "coverage": [
+    {
+      "path": "app/feedcontrol-cloud/tests/recommendations.test.mjs",
+      "kind": "unit"
+    }
+  ],
+  "flow": [
+    {
+      "id": "query-parser",
+      "path": "app/feedcontrol-cloud/src/recommendations-parser.ts",
+      "next": ["recommendation-api"],
+      "check": "Deterministically parse constraints, exclusions, unresolved fields, and platforms"
+    },
+    {
+      "id": "recommendation-api",
+      "path": "app/feedcontrol-cloud/src/recommendations.ts",
+      "next": [],
+      "check": "Manage /find_new, /discovery schedules, /profile, and atomic runner leasing"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "find-new-and-discovery",
+      "lane": "contract",
+      "nodes": ["query-parser", "recommendation-api"],
+      "expect": "Clarification gate, optimistic draft locking, taste revision safety, and scheduled discovery work",
+      "test": "app/feedcontrol-cloud/tests/recommendations.test.mjs"
+    }
+  ],
+  "maxAttempts": 3
+}

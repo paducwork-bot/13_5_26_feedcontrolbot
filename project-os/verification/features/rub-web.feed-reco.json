@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "id": "rub-web.feed-reco",
+  "owner": "rub-web",
+  "status": "covered",
+  "context": "project-os/specs/active/rub-web-recommendation-v1.md",
+  "repairPaths": [
+    "app/rub-web/server/server.ts",
+    "app/rub-web/server/auth.ts",
+    "app/rub-web/server/media.ts",
+    "app/rub-web/server/warehouse.ts",
+    "app/rub-web/server/reco.ts",
+    "app/rub-web/server/reco-store.ts"
+  ],
+  "coverage": [
+    {
+      "path": "app/rub-web/tests/server.test.ts",
+      "kind": "unit"
+    },
+    {
+      "path": "app/rub-web/tests/media.test.ts",
+      "kind": "unit"
+    },
+    {
+      "path": "app/rub-web/tests/reco.test.ts",
+      "kind": "unit"
+    }
+  ],
+  "flow": [
+    {
+      "id": "auth-and-server",
+      "path": "app/rub-web/server/server.ts",
+      "next": ["media-stream", "reco-engine"],
+      "check": "Enforce access-token session cookie, Same-Origin CSRF guard, and loopback-only internal APIs"
+    },
+    {
+      "id": "media-stream",
+      "path": "app/rub-web/server/media.ts",
+      "next": [],
+      "check": "Stream HTTP 206 local MP4/audio/posters/VTT with async realpath containment"
+    },
+    {
+      "id": "reco-engine",
+      "path": "app/rub-web/server/reco.ts",
+      "next": [],
+      "check": "Rank vertical feed with rub-reco-v1 separated Viewer Profile in rub_reco.sqlite3"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "auth-csrf-and-streaming",
+      "lane": "contract",
+      "nodes": ["auth-and-server", "media-stream"],
+      "expect": "External tunnel requests require signed session cookie, cross-origin mutations return 403, and HTTP 206 streams cleanly",
+      "test": "app/rub-web/tests/server.test.ts"
+    }
+  ],
+  "maxAttempts": 3
+}

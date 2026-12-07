@@ -27,6 +27,8 @@ full application is not deployed and has its own Python-version constraints.
 cd app/feedcrawler-runner
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
+# Optional local Apple Silicon ASR / vocal separation / lyrics fingerprinting stack:
+.venv/bin/python -m pip install -r requirements-ml.txt
 test -f .env || cp .env.example .env
 .venv/bin/python -m unittest discover -s tests
 ```
@@ -113,13 +115,7 @@ verify the installed job separately:
 ~/Library/Application Support/FeedControlBot/run_daily_launchd.sh
 ```
 
-The source wrapper is app/feedcrawler-runner/bin/run_daily_launchd.sh. It uses
-~/Library/Application Support/FeedControlBot/logs/feedcrawler-runner.lock (with
-a `pid` file for stale-lock recovery shared with `run_account_pools.py`), then
-runs the runner-local .venv/bin/python. The repository wrapper and plist
-contain host-specific absolute paths; review them before installing on another
-host. Direct manual execution of `run_daily.py` does not acquire this wrapper
-lock.
+The source wrapper is `app/feedcrawler-runner/bin/run_daily_launchd.sh`. It checks volume readiness, acquires `~/Library/Application Support/FeedControlBot/logs/feedcrawler-runner.lock` (with stale-PID and missing-PID recovery shared with `run_account_pools.py` and `run_daily.py` via `feedcrawler/runtime.py`), sets `FEEDCONTROL_LOCK_HELD=1`, and runs the runner-local `.venv/bin/python`. Direct manual execution of `run_daily.py` also acquires this lock automatically via `feedcrawler.runtime.runner_lock()`.
 
 Check scheduler status:
 
@@ -156,6 +152,13 @@ Account-pool intake schedule (every 30 seconds, prioritizes queued jobs before h
 - Installed wrapper: `~/Library/Application Support/FeedControlBot/run_account_pools_launchd.sh`
 - Logs: `~/Library/Application Support/FeedControlBot/logs/account-pools.log` and `account-pools-error.log`
 - Check status: `launchctl print gui/$(id -u)/com.feedcontrolbot.account-pools`
+
+Self-hosted Warehouse Web (`app/rub-web`, `127.0.0.1:3220` -> `https://rub.mexxai.com`):
+
+- Source plist: `app/rub-web/launchd/com.feedcontrolbot.rub-web.plist`
+- Installed plist: `~/Library/LaunchAgents/com.feedcontrolbot.rub-web.plist`
+- Local secret config: `app/rub-web/.env` (git-ignored, `chmod 600`) with `RUB_ACCESS_TOKEN` to protect non-loopback Cloudflare Tunnel access.
+- Build & restart: `cd app/rub-web && npm run build && launchctl kickstart -k gui/$(id -u)/com.feedcontrolbot.rub-web`
 
 ## Database Setup
 
@@ -194,9 +197,12 @@ No email setup is currently defined.
 ## Storage Setup
 
 - Cloud: D1 stores control data and delivery metadata only.
-- Runner: DATA_DIR holds staging output, metadata, sidecars, debug artifacts, and
-  the checksum-verified local archive (`MEDIA_ARCHIVE_DIR` or `DATA_DIR/_archive`).
-  Sent staging media is copied to the local archive before cloud sync and staging cleanup.
+- Runner: `DATA_DIR` holds staging output, metadata, sidecars, debug artifacts, the
+  checksum-verified local Video Warehouse (`WAREHOUSE_DIR` or `DATA_DIR/warehouse/`,
+  indexed by `warehouse.sqlite3`), the separated `rub-web` viewer profile DB
+  (`DATA_DIR/rub-web/rub_reco.sqlite3`), and WAL-safe online SQLite hot backups
+  (`DATA_DIR/backups/sqlite/`, rotated via `warehouse backup` and daily runs).
+  Sent staging media is retained in the local warehouse before cloud sync and staging cleanup.
 - Do not store runner media in Cloudflare D1.
 - Do not route runner media through the Worker.
 
@@ -228,7 +234,12 @@ Use development-only values. Do not include secret values in this repository.
 - `ADMIN_USER_ID`
 - `GROUP_CHAT_ID`
 - `INTERNAL_API_SECRET`
-- `WEBHOOK_SECRET` (optional; when set, `POST /webhook` enforces `X-Telegram-Bot-Api-Secret-Token`)
+- `WEBHOOK_SECRET` (recommended; enforces `X-Telegram-Bot-Api-Secret-Token` on `POST /webhook`)
+- `REQUIRE_WEBHOOK_SECRET` (set to `1` on deployed Workers to fail closed when `WEBHOOK_SECRET` is unset)
+
+### `app/rub-web/.env`
+
+- `RUB_ACCESS_TOKEN` (protects non-loopback Cloudflare Tunnel access with signed `HttpOnly` session cookies; loopback `127.0.0.1` bypasses login for local dashboard)
 
 ### `app/feedcrawler-runner/.env`
 

@@ -2,15 +2,22 @@
   "version": 1,
   "id": "cloud.control-plane",
   "owner": "feedcontrol-cloud",
-  "status": "mapped",
+  "status": "covered",
   "context": "project-os/architecture.md",
   "repairPaths": [
     "app/feedcontrol-cloud/src/index.ts",
+    "app/feedcontrol-cloud/src/auth.ts",
+    "app/feedcontrol-cloud/src/telegram.ts",
+    "app/feedcontrol-cloud/src/urls.ts",
     "app/feedcontrol-cloud/src/account-pools.ts",
     "app/feedcontrol-cloud/src/taxonomy.json",
     "app/feedcontrol-cloud/migrations/"
   ],
   "coverage": [
+    {
+      "path": "app/feedcontrol-cloud/tests/core-worker.test.mjs",
+      "kind": "unit"
+    },
     {
       "path": "app/feedcontrol-cloud/tests/account-pools.test.mjs",
       "kind": "unit"
@@ -21,7 +28,7 @@
       "id": "worker-entry",
       "path": "app/feedcontrol-cloud/src/index.ts",
       "next": ["account-pools"],
-      "check": "Handle Telegram admin commands, /api/targets, /api/history, and /api/sync"
+      "check": "Handle Telegram admin commands, /api/targets, paginated /api/history, and chunked /api/sync"
     },
     {
       "id": "account-pools",
@@ -35,8 +42,8 @@
       "id": "cloud-routing-sync",
       "lane": "contract",
       "nodes": ["worker-entry"],
-      "expect": "Runner fetches monitored targets/history and posts idempotent delivery sync to D1",
-      "test": "app/feedcontrol-cloud/tests/account-pools.test.mjs"
+      "expect": "Runner fetches monitored targets/history and posts chunked idempotent delivery sync to D1",
+      "test": "app/feedcontrol-cloud/tests/core-worker.test.mjs"
     },
     {
       "id": "account-pool-review",

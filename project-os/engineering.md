@@ -7,7 +7,7 @@
 - Use TypeScript strict settings.
 - Use ES module syntax.
 - Follow Prettier config: double quotes, semicolons, trailing commas where applicable, print width 100.
-- Keep Hono route definitions and Worker helpers in `app/feedcontrol-cloud/src/index.ts` unless an extraction clearly reduces real complexity.
+- Keep Hono route definitions in `app/feedcontrol-cloud/src/index.ts`, domain modules in `account-pools.ts` / `recommendations.ts` / `recommendations-parser.ts`, and shared Worker utilities in `auth.ts`, `telegram.ts`, and `urls.ts`.
 
 ### Python
 
@@ -61,9 +61,8 @@
 
 ## Frontend Rules
 
-The runner has a local HTML dashboard in tools/dashboard_server.py, without a
-separate frontend application/framework. Preserve local-only binding and keep
-secrets/browser session contents out of its UI.
+- Local Control Center (`tools/dashboard_server.py` + `tools/dashboard_views.py`): preserve loopback-only binding, CSRF token checks, and keep `.env` secrets and browser cookies out of its UI.
+- Self-hosted Warehouse Feed (`app/rub-web`, React 19 + Vite + Fastify 5): zero third-party embed iframes (`frame-src 'none'`), keep `warehouse.sqlite3` strictly read-only, protect non-loopback access via `RUB_ACCESS_TOKEN` signed `HttpOnly` cookie (`server/auth.ts`), enforce Same-Origin CSRF checks on all mutating `/api/v1/*` and `/api/auth/*` POST routes, and keep `/api/internal/reco/*` strictly loopback-only.
 
 ## Database Rules
 
@@ -87,14 +86,31 @@ Cloud validation:
 cd app/feedcontrol-cloud
 npm run typecheck
 npm run format:check
+npm test
+```
+
+Rub-Web validation:
+
+```bash
+cd app/rub-web
+npm run typecheck
+npm test
+npm run build
 ```
 
 Runner validation:
 
 ```bash
 cd app/feedcrawler-runner
-python3 -m unittest discover -s tests
+.venv/bin/ruff check . ../../tools ../../referral
+.venv/bin/ruff format --check . ../../tools ../../referral
+.venv/bin/python -m unittest discover -s tests
 ```
+
+Heavy optional ML/audio dependencies (`mlx-whisper`, `demucs`, `silero-vad`,
+`shazamio`, `syncedlyrics`) live in `app/feedcrawler-runner/requirements-ml.txt`
+so CI (`requirements.txt`) stays lightweight and fast on Linux runners. Unit tests
+must never load local `.env` secrets into `os.environ`.
 
 Current runner coverage focuses on:
 

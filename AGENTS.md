@@ -63,7 +63,7 @@ and historical reports from orientation. Search a specific app or file first.
 
 - Cloud: TypeScript, Hono, Cloudflare Worker/D1, Wrangler, npm.
 - Runner: Python 3.12+, unittest, Chrome/CDP, Telegram Bot API or MTProto.
-- UI: local runner dashboard; no separate frontend application.
+- UI: local Control Center (`tools/dashboard_server.py`) and self-hosted warehouse feed (`app/rub-web`, React 19 + Fastify 5).
 
 ## AI Persona & Code Review Rules
 

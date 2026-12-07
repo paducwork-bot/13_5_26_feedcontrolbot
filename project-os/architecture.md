@@ -52,7 +52,7 @@ Cloudflare Worker + D1
 
 - Structure: split application under `/app` plus Project OS under `/project-os`.
 - Root package manager: none currently defined.
-- Root CI: GitHub Actions workflow in `.github/workflows/ci.yml` (docs check, cloud typecheck/format/tests, runner compile/tests/shell syntax).
+- Root CI: GitHub Actions workflow in `.github/workflows/ci.yml` (docs check, cloud typecheck/format/tests, `rub-web` typecheck/tests/build, runner ruff/compile/tests/shell syntax).
 
 ### `app/feedcontrol-cloud`
 
@@ -68,7 +68,7 @@ Cloudflare Worker + D1
 
 - Runtime: Python 3.
 - Orchestration: plain Python functions.
-- Dependency file: `requirements.txt`.
+- Dependency files: `requirements.txt` (core/CI) and `requirements-ml.txt` (optional local ASR/vocal-separation/lyrics ML packages).
 - Tool config: `pyproject.toml` for Black and Ruff settings.
 - Main dependencies: OpenCV headless, Pyrogram, python-telegram-bot, TgCrypto.
 - Test runner: Python `unittest`.
@@ -82,9 +82,9 @@ Cloudflare Worker + D1
 
 ### Frontend & Warehouse Web (`app/rub-web`)
 
-- Operator dashboard: the runner serves a local HTML dashboard from `tools/dashboard_server.py`.
+- Operator dashboard: the runner serves a local HTML Control Center from `tools/dashboard_server.py` + `tools/dashboard_views.py` (`127.0.0.1:8787`).
 - Warehouse video feed (`app/rub-web`, adapted from Hackvideo): React 19 + Vite + Fastify 5 + Node built-in `node:sqlite`, serving the built SPA and `/api/v1/*` on `127.0.0.1:3220` (exposed via Cloudflare Tunnel `mac-m4` at `https://rub.mexxai.com`).
-- Reads `app/feedcrawler-runner/data/warehouse/warehouse.sqlite3` read-only and streams local `.mp4`, poster frames, and WebVTT subtitles (auto-converting `.srt`) with HTTP `206` byte-range streaming and path containment checks. No YouTube/TikTok/Douyin embeds; media stays outside the Worker and D1.
+- Reads `app/feedcrawler-runner/data/warehouse/warehouse.sqlite3` read-only and streams local `.mp4`, poster frames, and WebVTT subtitles (auto-converting `.srt`) with async path containment checks (`fs.promises.realpath`), HTTP `206` byte-range streaming, signed `HttpOnly` session auth (`RUB_ACCESS_TOKEN`, loopback bypassed for local dashboard), and Same-Origin CSRF checks on all mutating POST routes. No YouTube/TikTok/Douyin embeds; media stays outside the Worker and D1.
 
 ## Folder Structure
 
@@ -94,9 +94,7 @@ root
 ├── AGENTS.md
 ├── app
 │   ├── feedcontrol-cloud
-│   │   ├── src/index.ts
-│   │   ├── src/account-pools.ts
-│   │   ├── src/recommendations.ts
+│   │   ├── src/{index,auth,telegram,urls,account-pools,recommendations,recommendations-parser}.ts
 │   │   ├── migrations
 │   │   │   ├── 0001_schema.sql
 │   │   │   ├── 0002_admin_interactions.sql
@@ -135,7 +133,7 @@ root
 │       └── README.md
 │   └── rub-web
 │       ├── shared/contracts.ts
-│       ├── server/{index,server,warehouse,media,taxonomy}.ts
+│       ├── server/{index,server,auth,warehouse,media,reco,reco-store,taxonomy}.ts
 │       ├── src/{screens,components,lib,providers,styles}
 │       ├── tests/{media,server}.test.ts
 │       ├── launchd/com.feedcontrolbot.rub-web.plist
@@ -320,8 +318,11 @@ The cloud control plane uses Cloudflare D1.
 - `app/feedcontrol-cloud/migrations/0006_pool_capacity_guard.sql`
 - `app/feedcontrol-cloud/migrations/0007_account_deep_profile.sql`
 - `app/feedcontrol-cloud/migrations/0008_recommendation_requests.sql`
+- `app/feedcontrol-cloud/migrations/0009_recommendation_candidate_feedback.sql`
+- `app/feedcontrol-cloud/migrations/0010_scheduled_discovery.sql`
+- `app/feedcontrol-cloud/migrations/0011_discovery_limit_range.sql`
 
-The runner does not use a managed cloud database. It stores staging crawl output under `DATA_DIR` and manages retained videos centrally in a single local Video Warehouse folder (`DATA_DIR/warehouse/` or `WAREHOUSE_DIR`) indexed by `warehouse.sqlite3` with relative asset paths, checksums, extracted audio, transcripts, metadata, and versioned assessments.
+The runner does not use a managed cloud database. It stores staging crawl output under `DATA_DIR`, manages retained videos centrally in a single local Video Warehouse folder (`DATA_DIR/warehouse/` or `WAREHOUSE_DIR`) indexed by `warehouse.sqlite3` (with cached one-time schema init, 30s `busy_timeout`, read-only query mode, WAL-safe online SQLite backups under `DATA_DIR/backups/sqlite/`, and manifest replica reconciliation via `warehouse reconcile-replicas`).
 
 ## API Overview
 
@@ -358,7 +359,7 @@ Returns active crawl targets:
 
 #### `GET /api/history`
 
-Returns successful sent-history IDs:
+Returns successful sent-history IDs (supports optional `?limit=<1..50000>&offset=<n>&since=<iso>` pagination/windowing; omitting parameters returns all rows for backwards compatibility):
 
 ```json
 [
@@ -368,7 +369,7 @@ Returns successful sent-history IDs:
 
 #### `POST /api/sync`
 
-Upserts runner delivery status after direct Telegram sends. Successful sends are also written to sent history for deduplication.
+Upserts runner delivery status after direct Telegram sends (chunking D1 batches into 50 statements per batch). Successful sends are also written to sent history for deduplication.
 
 The authenticated `/api/catalog/*` routes handle manual account intake, assessment
 review, pool counts and lifecycle checks.
@@ -420,7 +421,8 @@ Response:
 
 When `WEBHOOK_SECRET` is configured, `POST /webhook` verifies the
 `X-Telegram-Bot-Api-Secret-Token` header using constant-time comparison and
-returns `401` on mismatch.
+returns `401` on mismatch. Set `REQUIRE_WEBHOOK_SECRET=1` on deployed Workers
+to fail closed if `WEBHOOK_SECRET` is omitted.
 
 Admin commands are accepted only when:
 
@@ -445,7 +447,9 @@ If the expected secret is missing or does not match, the Worker returns an unaut
 
 The runner sends Telegram messages using development-only Telegram credentials from environment variables. It supports Bot API sending and Pyrogram/MTProto sending depending on `TELEGRAM_UPLOAD_BACKEND` and Pyrogram variables.
 
-No general user authentication flow is currently implemented.
+### Self-Hosted Warehouse Web Auth (`app/rub-web`)
+
+When `RUB_ACCESS_TOKEN` is set in `app/rub-web/.env`, all non-loopback requests to `/api/v1/*` (including media streaming and viewer telemetry) require a valid HMAC-SHA256 signed `HttpOnly; SameSite=Lax; Secure` cookie (`rub_session`, 30-day TTL via rate-limited `POST /api/auth/login`) or `X-Rub-Token` / `Authorization: Bearer` header, and media responses use `Cache-Control: private, max-age=86400`. Direct loopback requests (`127.0.0.1`) bypass login for the local dashboard; `/api/internal/reco/*` remains strictly loopback-only. All mutating `/api/v1/*` and `/api/auth/*` POST routes enforce Same-Origin (`Origin`/`Referer`/`Sec-Fetch-Site`) CSRF checks.
 
 ## Integration Map
 

@@ -18,6 +18,10 @@ npm start
 Local address: `http://127.0.0.1:3220` (public Cloudflare Tunnel hostname: `https://rub.mexxai.com`).
 Inspect viewer profiles and formula score breakdowns on the local FeedControl Control Center (`http://127.0.0.1:8787`).
 
+## Access Protection
+
+Configure `RUB_ACCESS_TOKEN` in git-ignored `app/rub-web/.env` (`chmod 600`) to require login on non-loopback Cloudflare Tunnel traffic (30-day HMAC-SHA256 signed `HttpOnly; SameSite=Lax; Secure` cookie via rate-limited `POST /api/auth/login` and `Cache-Control: private` media headers). Direct `127.0.0.1` callers (local dashboard) remain allowed without login; `/api/internal/reco/*` is strictly loopback-only; all mutating `/api/v1/*` and `/api/auth/*` POST routes enforce Same-Origin CSRF validation.
+
 ## Architecture & policy
 
 See canonical Project OS docs:

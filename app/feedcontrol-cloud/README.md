@@ -107,10 +107,12 @@ Deploy to the development server only:
 npm run deploy
 ```
 
-Set the Telegram webhook:
+Set the Telegram webhook (passing `secret_token` matching `WEBHOOK_SECRET`, and set `REQUIRE_WEBHOOK_SECRET=1` on deployed Workers):
 
 ```bash
-curl "https://api.telegram.org/bot$BOT_TOKEN/setWebhook?url=https://<worker-domain>/webhook"
+curl -X POST "https://api.telegram.org/bot$BOT_TOKEN/setWebhook" \
+  -H "content-type: application/json" \
+  -d "{\"url\":\"https://<worker-domain>/webhook\",\"secret_token\":\"$WEBHOOK_SECRET\"}"
 ```
 
 For topic permission failures, see the
@@ -120,11 +122,10 @@ For topic permission failures, see the
 
 ```text
 .
-├── src/index.ts
-├── migrations/0001_schema.sql
-├── migrations/0002_admin_interactions.sql
-├── migrations/0003_delivery_status.sql
-├── migrations/0004_account_pool_reviews.sql
+├── src/{index,auth,telegram,urls,account-pools,recommendations,recommendations-parser}.ts
+├── src/taxonomy.json
+├── migrations/0001_schema.sql .. 0011_discovery_limit_range.sql
+├── tests/{account-pools,core-worker,recommendations}.test.mjs
 ├── wrangler.toml
 ├── package.json
 └── tsconfig.json
