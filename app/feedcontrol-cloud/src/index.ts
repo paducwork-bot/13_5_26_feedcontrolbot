@@ -1,4 +1,13 @@
 import { Hono } from "hono";
+import { assertInternalAuth, assertWebhookAuth } from "./auth";
+import { callTelegramApi } from "./telegram";
+import {
+  type ParsedLink,
+  detectSocialPlatform,
+  isActiveSocialPlatform,
+  normalizeSupportedSocialUrl,
+  normalizeUrl,
+} from "./urls";
 import {
   poolApi,
   handlePoolMessage,
@@ -24,6 +33,7 @@ type Bindings = {
   GENERAL_THREAD_ID?: string;
   INTERNAL_API_SECRET: string;
   WEBHOOK_SECRET?: string;
+  REQUIRE_WEBHOOK_SECRET?: string;
   ENABLE_ACCOUNT_DISCOVERY?: string;
 };
 
@@ -58,15 +68,6 @@ type TelegramBotCommand = {
   description: string;
 };
 
-type SocialPlatform =
-  | "facebook"
-  | "youtube"
-  | "tiktok"
-  | "instagram"
-  | "threads"
-  | "douyin"
-  | "bilibili";
-
 type TopicRow = {
   topic_name: string;
   thread_id: number;
@@ -75,11 +76,6 @@ type TopicRow = {
 type LinkRow = {
   profile_url: string;
   topic_name: string;
-};
-
-type ParsedLink = {
-  profileUrl: string;
-  platform: SocialPlatform;
 };
 
 type AdminState = {
@@ -104,18 +100,13 @@ type SyncItem = {
 };
 
 const app = new Hono<{ Bindings: Bindings }>();
-const SUPPORTED_SOCIAL_LABEL = "TikTok, Douyin, YouTube, Bilibili";
-const ACTIVE_SOCIAL_PLATFORMS = new Set<SocialPlatform>([
-  "tiktok",
-  "douyin",
-  "youtube",
-  "bilibili",
-]);
 const CALLBACK_PREFIX = "tok:";
 const FLOW_CANCEL_CALLBACK = "flow:cancel";
 const DELETE_LINK_PAGE_PREFIX = "page:del_link:";
 const DELETE_TOPIC_PAGE_PREFIX = "page:del_topic:";
 const DELETE_PAGE_SIZE = 5;
+const D1_BATCH_CHUNK_SIZE = 50;
+const HISTORY_MAX_LIMIT = 50_000;
 export const BOT_COMMANDS: TelegramBotCommand[] = [
   { command: "list_links", description: "List saved links" },
   { command: "find_new", description: "Find new accounts by need & taste" },
@@ -127,36 +118,6 @@ export const BOT_COMMANDS: TelegramBotCommand[] = [
   { command: "pool_status", description: "Show intake queue status" },
   { command: "cancel", description: "Cancel the current flow" },
 ];
-const TRACKING_QUERY_KEYS = new Set([
-  "_r",
-  "_t",
-  "__cft__",
-  "__tn__",
-  "fbclid",
-  "feature",
-  "gclid",
-  "igsh",
-  "igshid",
-  "is_from_webapp",
-  "locale",
-  "mibextid",
-  "refer",
-  "referer",
-  "s",
-  "sender_device",
-  "share_app_id",
-  "share_iid",
-  "share_link_id",
-  "si",
-  "source",
-  "timestamp",
-  "utm_campaign",
-  "utm_content",
-  "utm_medium",
-  "utm_source",
-  "utm_term",
-  "web_id",
-]);
 
 function jsonError(message: string, status = 400) {
   return new Response(JSON.stringify({ ok: false, error: message }), {
@@ -167,99 +128,6 @@ function jsonError(message: string, status = 400) {
 
 function normalizeTopicName(value: string) {
   return value.trim().replace(/\s+/g, " ");
-}
-
-function hostMatches(host: string, domains: string[]) {
-  const normalized = host.toLowerCase().replace(/^\.+/, "");
-  return domains.some((domain) => normalized === domain || normalized.endsWith(`.${domain}`));
-}
-
-function stripSocialUrlNoise(url: URL) {
-  for (const key of Array.from(url.searchParams.keys())) {
-    const lowerKey = key.toLowerCase();
-    if (lowerKey.startsWith("utm_") || TRACKING_QUERY_KEYS.has(lowerKey)) {
-      url.searchParams.delete(key);
-    }
-  }
-
-  const host = url.hostname;
-  if (hostMatches(host, ["youtube.com", "youtu.be"])) {
-    for (const key of Array.from(url.searchParams.keys()))
-      if (key !== "v") url.searchParams.delete(key);
-    return;
-  }
-  if (
-    hostMatches(host, [
-      "instagram.com",
-      "threads.com",
-      "threads.net",
-      "douyin.com",
-      "iesdouyin.com",
-      "tiktok.com",
-      "youtube-nocookie.com",
-    ])
-  ) {
-    url.search = "";
-    return;
-  }
-
-  if (hostMatches(host, ["facebook.com", "fb.com", "fb.watch"])) {
-    const path = url.pathname.toLowerCase();
-    const profileId = path === "/profile.php" ? url.searchParams.get("id") || "" : "";
-    url.search = "";
-    if (profileId) url.searchParams.set("id", profileId);
-  }
-}
-
-function normalizeUrl(value: string) {
-  const raw = value.trim();
-  if (!raw) return "";
-  const url = new URL(raw.match(/^https?:\/\//i) ? raw : `https://${raw}`);
-  url.hash = "";
-  url.pathname = url.pathname.replace(/\/+/g, "/").replace(/\/$/, "");
-  url.hostname = url.hostname.toLowerCase();
-  stripSocialUrlNoise(url);
-  return url.toString();
-}
-
-function detectSocialPlatform(value: string): SocialPlatform | "" {
-  try {
-    const url = new URL(normalizeUrl(value));
-    const host = url.hostname;
-    if (hostMatches(host, ["facebook.com", "fb.com", "fb.watch"])) return "facebook";
-    if (hostMatches(host, ["youtube.com", "youtu.be", "youtube-nocookie.com"])) return "youtube";
-    if (hostMatches(host, ["tiktok.com"])) return "tiktok";
-    if (hostMatches(host, ["instagram.com"])) return "instagram";
-    if (hostMatches(host, ["threads.com", "threads.net"])) return "threads";
-    if (hostMatches(host, ["bilibili.com", "b23.tv"])) return "bilibili";
-    if (hostMatches(host, ["douyin.com", "iesdouyin.com"])) return "douyin";
-    return "";
-  } catch (_error) {
-    return "";
-  }
-}
-
-function isActiveSocialPlatform(platform: string): platform is SocialPlatform {
-  return ACTIVE_SOCIAL_PLATFORMS.has(platform as SocialPlatform);
-}
-
-function normalizeSupportedSocialUrl(value: string) {
-  let profileUrl = "";
-  try {
-    profileUrl = normalizeUrl(value);
-  } catch (_error) {
-    throw new Error("Invalid link.");
-  }
-  const platform = detectSocialPlatform(profileUrl);
-  if (!platform) {
-    throw new Error(`Unsupported link. Supported platforms: ${SUPPORTED_SOCIAL_LABEL}.`);
-  }
-  if (!isActiveSocialPlatform(platform)) {
-    throw new Error(
-      `This source is temporarily disabled. Active source: ${SUPPORTED_SOCIAL_LABEL}.`,
-    );
-  }
-  return { profileUrl, platform };
 }
 
 function uuid() {
@@ -363,16 +231,7 @@ function adminUserId(message: TelegramMessage | TelegramCallbackQuery, env: Bind
 }
 
 async function telegram(env: Bindings, method: string, payload: Record<string, unknown>) {
-  const response = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = await response.json<any>();
-  if (!data.ok) {
-    throw new Error(data.description || `Telegram ${method} failed`);
-  }
-  return data.result;
+  return callTelegramApi(env, method, payload);
 }
 
 async function sendText(
@@ -930,32 +789,10 @@ async function deleteTopicsFromText(
   return sendText(env, chatId, truncateLines(lines));
 }
 
-function constantTimeEqual(left: string, right: string) {
-  const encoder = new TextEncoder();
-  const a = encoder.encode(left);
-  const b = encoder.encode(right);
-  const maxLen = Math.max(a.length, b.length);
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < maxLen; i++) {
-    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+async function runChunkedBatch(db: D1Database, statements: D1PreparedStatement[]) {
+  for (let i = 0; i < statements.length; i += D1_BATCH_CHUNK_SIZE) {
+    await db.batch(statements.slice(i, i + D1_BATCH_CHUNK_SIZE));
   }
-  return maxLen > 0 && diff === 0;
-}
-
-function assertInternalAuth(request: Request, env: Bindings) {
-  const expected = env.INTERNAL_API_SECRET || "";
-  if (!expected) return false;
-  const headerSecret = request.headers.get("x-api-secret") || "";
-  const auth = request.headers.get("authorization") || "";
-  const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
-  return constantTimeEqual(headerSecret, expected) || constantTimeEqual(bearer, expected);
-}
-
-function assertWebhookAuth(request: Request, env: Bindings) {
-  const expected = (env.WEBHOOK_SECRET || "").trim();
-  if (!expected) return true;
-  const supplied = request.headers.get("x-telegram-bot-api-secret-token") || "";
-  return constantTimeEqual(supplied, expected);
 }
 
 function syncValue(value: unknown) {
@@ -1286,18 +1123,32 @@ async function handleAdminCallback(env: Bindings, query: TelegramCallbackQuery) 
   }
 }
 
+function scheduleBotCommandSync(c: { env: Bindings; executionCtx?: ExecutionContext }) {
+  if (botCommandsSynced) return;
+  try {
+    const ctx = c.executionCtx;
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(syncBotCommandMenu(c.env));
+      return;
+    }
+  } catch {
+    // No Cloudflare ExecutionContext in unit test runtime
+  }
+  void syncBotCommandMenu(c.env);
+}
+
 app.post("/webhook", async (c) => {
   if (!assertWebhookAuth(c.req.raw, c.env)) return jsonError("unauthorized", 401);
   const update = await c.req.json<any>();
   try {
     const message = update.message as TelegramMessage | undefined;
     if (message && isAdminPrivate(message, c.env)) {
-      await syncBotCommandMenu(c.env);
+      scheduleBotCommandSync(c);
       await handleAdminCommand(c.env, message);
     }
     const callbackQuery = update.callback_query as TelegramCallbackQuery | undefined;
     if (callbackQuery && isAdminAuthorizedCallback(callbackQuery, c.env)) {
-      await syncBotCommandMenu(c.env);
+      scheduleBotCommandSync(c);
       await handleAdminCallback(c.env, callbackQuery);
     }
   } catch (error) {
@@ -1323,9 +1174,34 @@ app.get("/api/targets", async (c) => {
 
 app.get("/api/history", async (c) => {
   if (!assertInternalAuth(c.req.raw, c.env)) return jsonError("unauthorized", 401);
-  const { results } = await c.env.DB.prepare(
-    "SELECT video_id FROM Sent_History ORDER BY timestamp DESC",
-  ).all<{
+  const rawLimit = c.req.query("limit");
+  const rawOffset = c.req.query("offset");
+  const since = (c.req.query("since") || "").trim();
+
+  const clauses: string[] = [];
+  const binds: unknown[] = [];
+  if (since) {
+    clauses.push("timestamp >= ?");
+    binds.push(since);
+  }
+
+  let sql = "SELECT video_id FROM Sent_History";
+  if (clauses.length) sql += ` WHERE ${clauses.join(" AND ")}`;
+  sql += " ORDER BY timestamp DESC";
+
+  if (rawLimit !== undefined && rawLimit !== "") {
+    const parsedLimit = Number.parseInt(rawLimit, 10);
+    if (!Number.isFinite(parsedLimit) || parsedLimit < 1) {
+      return jsonError("invalid_limit", 400);
+    }
+    const clampedLimit = Math.min(HISTORY_MAX_LIMIT, parsedLimit);
+    const parsedOffset = rawOffset ? Math.max(0, Number.parseInt(rawOffset, 10) || 0) : 0;
+    sql += " LIMIT ? OFFSET ?";
+    binds.push(clampedLimit, parsedOffset);
+  }
+
+  const stmt = c.env.DB.prepare(sql);
+  const { results } = await (binds.length ? stmt.bind(...binds) : stmt).all<{
     video_id: string;
   }>();
   return c.json(results.map((row) => row.video_id));
@@ -1351,7 +1227,7 @@ app.post("/api/sync", async (c) => {
     statements.push(deliveryStatusStatement(c.env, item, "failed"));
   }
 
-  if (statements.length) await c.env.DB.batch(statements);
+  if (statements.length) await runChunkedBatch(c.env.DB, statements);
   return c.json({
     ok: true,
     sent_synced: sent.filter((item) => item.video_id).length,

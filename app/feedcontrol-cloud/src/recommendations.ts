@@ -1,4 +1,6 @@
 import { Hono } from "hono";
+import { internalApiAuthMiddleware } from "./auth";
+import { callTelegramApi } from "./telegram";
 import {
   decide,
   enqueue,
@@ -305,18 +307,6 @@ function foldText(value: string): string {
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function constantTimeEqual(left: string, right: string) {
-  const encoder = new TextEncoder();
-  const a = encoder.encode(left);
-  const b = encoder.encode(right);
-  const maxLen = Math.max(a.length, b.length);
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < maxLen; i++) {
-    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
-  }
-  return maxLen > 0 && diff === 0;
 }
 
 function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
@@ -772,14 +762,7 @@ export function parseRecommendationQuery(rawQuery: string): ParseRecommendationR
 }
 
 async function telegram(env: RecommendationEnv, method: string, payload: object) {
-  const response = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = await response.json<any>();
-  if (!data.ok) throw new Error(data.description || `telegram_${method}_failed`);
-  return data.result;
+  return callTelegramApi(env, method, payload);
 }
 
 async function sendMessage(
@@ -3101,15 +3084,7 @@ async function loadAndRenderRequestSummary(
 
 export const recommendationApi = new Hono<{ Bindings: RecommendationEnv }>();
 
-recommendationApi.use("*", async (c, next) => {
-  const expected = c.env.INTERNAL_API_SECRET || "";
-  const supplied =
-    c.req.header("x-api-secret") || c.req.header("authorization")?.replace(/^Bearer /i, "") || "";
-  if (!expected || !constantTimeEqual(supplied, expected)) {
-    return c.json({ error: "unauthorized" }, 401);
-  }
-  await next();
-});
+recommendationApi.use("*", internalApiAuthMiddleware);
 
 recommendationApi.onError((err, c) =>
   c.json(

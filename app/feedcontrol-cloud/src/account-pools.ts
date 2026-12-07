@@ -1,4 +1,6 @@
 import { Hono } from "hono";
+import { internalApiAuthMiddleware } from "./auth";
+import { callTelegramApi } from "./telegram";
 import taxonomy from "./taxonomy.json";
 
 export type PoolEnv = {
@@ -225,14 +227,7 @@ export function sourceUrl(value: unknown) {
   return { url: u.toString(), platform };
 }
 async function telegram(env: PoolEnv, method: string, payload: object) {
-  const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const d = await r.json<any>();
-  if (!d.ok) throw new Error("telegram_request_failed");
-  return d.result;
+  return callTelegramApi(env, method, payload, "telegram_request_failed");
 }
 async function say(env: PoolEnv, chatId: number | string, message: string, keyboard?: object) {
   return telegram(env, "sendMessage", {
@@ -2688,26 +2683,8 @@ async function handlePoolStatusCallback(env: PoolEnv, q: any) {
 
   await answerPoolCallback(env, q.id, "Invalid button.");
 }
-function constantTimeEqual(left: string, right: string) {
-  const encoder = new TextEncoder();
-  const a = encoder.encode(left);
-  const b = encoder.encode(right);
-  const maxLen = Math.max(a.length, b.length);
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < maxLen; i++) {
-    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
-  }
-  return maxLen > 0 && diff === 0;
-}
 export const poolApi = new Hono<{ Bindings: PoolEnv }>();
-poolApi.use("*", async (c, next) => {
-  const expected = c.env.INTERNAL_API_SECRET || "";
-  const supplied =
-    c.req.header("x-api-secret") || c.req.header("authorization")?.replace(/^Bearer /i, "") || "";
-  if (!expected || !constantTimeEqual(supplied, expected))
-    return c.json({ error: "unauthorized" }, 401);
-  await next();
-});
+poolApi.use("*", internalApiAuthMiddleware);
 poolApi.onError((err, c) =>
   c.json({ error: err.message.startsWith("D1_") ? "catalog_database_error" : err.message }, 400),
 );

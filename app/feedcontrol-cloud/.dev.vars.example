@@ -2,6 +2,8 @@ BOT_TOKEN=replace_with_your_bot_token
 ADMIN_USER_ID=replace_with_development_admin_user_id
 GROUP_CHAT_ID=replace_with_development_group_chat_id
 INTERNAL_API_SECRET=replace_with_internal_api_secret
-WEBHOOK_SECRET=replace_with_optional_telegram_webhook_secret
+WEBHOOK_SECRET=replace_with_telegram_webhook_secret
+# Set to 1 on deployed workers so POST /webhook fails closed if WEBHOOK_SECRET is missing.
+REQUIRE_WEBHOOK_SECRET=0
 # Set to 1 only if you explicitly want to re-enable autonomous keyword discovery (default: 0 / paused).
 ENABLE_ACCOUNT_DISCOVERY=0
