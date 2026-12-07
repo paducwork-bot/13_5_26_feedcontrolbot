@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+  <title>Rub</title>
+  <rect width="40" height="40" rx="12" fill="#16181c" />
+  <rect x="1" y="1" width="38" height="38" rx="11" fill="none" stroke="rgba(255,255,255,0.14)" />
+  <path d="M12 10h10.5c4.2 0 7 2.5 7 6.3 0 2.7-1.5 4.8-4 5.7l4.7 8h-5.6l-4.1-7.2H17V30h-5V10zm5 8.8h5c1.7 0 2.7-1 2.7-2.4S23.7 14 22 14h-5v4.8z" fill="#25f4ee" transform="translate(-1,-0.8)" />
+  <path d="M12 10h10.5c4.2 0 7 2.5 7 6.3 0 2.7-1.5 4.8-4 5.7l4.7 8h-5.6l-4.1-7.2H17V30h-5V10zm5 8.8h5c1.7 0 2.7-1 2.7-2.4S23.7 14 22 14h-5v4.8z" fill="#fe2c55" transform="translate(1,0.8)" />
+  <path d="M12 10h10.5c4.2 0 7 2.5 7 6.3 0 2.7-1.5 4.8-4 5.7l4.7 8h-5.6l-4.1-7.2H17V30h-5V10zm5 8.8h5c1.7 0 2.7-1 2.7-2.4S23.7 14 22 14h-5v4.8z" fill="#f5f6f8" />
+</svg>

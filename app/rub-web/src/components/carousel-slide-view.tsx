@@ -1,0 +1,169 @@
+import { useEffect, useRef, useState } from "react";
+import type { MediaSlide } from "../../shared/contracts";
+
+export function CarouselSlideView({
+  slide,
+  title,
+  isCurrent,
+  isNearby,
+  active,
+  liveMotionActive,
+  muted,
+  loopLive,
+  onReady,
+  onIntrinsicSize,
+  onLiveProgress,
+  onLiveEnded,
+}: {
+  slide: MediaSlide;
+  title: string;
+  isCurrent: boolean;
+  isNearby: boolean;
+  active: boolean;
+  liveMotionActive: boolean;
+  muted: boolean;
+  loopLive: boolean;
+  onReady?: () => void;
+  onIntrinsicSize?: (width: number, height: number) => void;
+  onLiveProgress?: (ratio: number) => void;
+  onLiveEnded?: () => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [liveReady, setLiveReady] = useState(false);
+  const [liveError, setLiveError] = useState(false);
+
+  const hasLiveClip = Boolean(slide.videoUrl);
+  const shouldMountVideo = hasLiveClip && isNearby;
+  const shouldPlayVideo = hasLiveClip && isCurrent && active && liveMotionActive && !liveError;
+
+  useEffect(() => {
+    setLiveReady(false);
+    setLiveError(false);
+  }, [slide.videoUrl]);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    return () => {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+
+    if (!shouldPlayVideo) {
+      el.pause();
+      if (!isCurrent) {
+        try {
+          el.currentTime = 0;
+        } catch {
+          // Ignore seek errors before metadata loads
+        }
+      }
+      return;
+    }
+
+    el.muted = muted;
+    if (el.ended) {
+      el.currentTime = 0;
+    }
+    void el.play().catch(() => {
+      // Autoplay fallback: still photo remains cleanly visible
+    });
+  }, [isCurrent, muted, shouldPlayVideo]);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || !shouldPlayVideo) return;
+    el.muted = muted;
+  }, [muted, shouldPlayVideo]);
+
+  const showLiveLayer = shouldPlayVideo && (liveReady || !slide.imageUrl);
+
+  return (
+    <div className="carousel-slide-item" data-slide-kind={slide.kind}>
+      {slide.imageUrl && isNearby && (
+        <img
+          className="carousel-backdrop"
+          src={slide.imageUrl}
+          alt=""
+          aria-hidden="true"
+          decoding="async"
+          draggable={false}
+        />
+      )}
+
+      <div className="carousel-media-stage">
+        {slide.imageUrl && isNearby && (
+          <img
+            className="carousel-photo"
+            src={slide.imageUrl}
+            alt={`${title} — slide ${slide.index + 1}`}
+            decoding="async"
+            loading={isCurrent ? "eager" : "lazy"}
+            draggable={false}
+            onLoad={(event) => {
+              const img = event.currentTarget;
+              if (isCurrent && img.naturalWidth > 0 && img.naturalHeight > 0) {
+                onIntrinsicSize?.(img.naturalWidth, img.naturalHeight);
+              }
+              if (isCurrent) onReady?.();
+            }}
+            onError={() => {
+              if (isCurrent) onReady?.();
+            }}
+          />
+        )}
+
+        {shouldMountVideo && slide.videoUrl && (
+          <video
+            ref={videoRef}
+            className={`carousel-live-video ${showLiveLayer ? "is-visible" : ""}`}
+            src={slide.videoUrl}
+            poster={slide.imageUrl ?? undefined}
+            playsInline
+            preload={isCurrent ? "auto" : "metadata"}
+            loop={loopLive}
+            muted={!shouldPlayVideo || muted}
+            onLoadedMetadata={(event) => {
+              const el = event.currentTarget;
+              if (isCurrent && !slide.imageUrl && el.videoWidth > 0 && el.videoHeight > 0) {
+                onIntrinsicSize?.(el.videoWidth, el.videoHeight);
+              }
+              if (isCurrent) onReady?.();
+            }}
+            onCanPlay={() => {
+              setLiveReady(true);
+              if (isCurrent) onReady?.();
+            }}
+            onPlaying={() => {
+              setLiveReady(true);
+              if (isCurrent) onReady?.();
+            }}
+            onTimeUpdate={(event) => {
+              if (!isCurrent || !shouldPlayVideo) return;
+              const el = event.currentTarget;
+              if (Number.isFinite(el.duration) && el.duration > 0) {
+                onLiveProgress?.(Math.min(1, el.currentTime / el.duration));
+              }
+            }}
+            onEnded={() => {
+              if (isCurrent && shouldPlayVideo) {
+                onLiveProgress?.(1);
+                onLiveEnded?.();
+              }
+            }}
+            onError={() => {
+              setLiveError(true);
+              if (isCurrent) onReady?.();
+            }}
+          />
+        )}
+      </div>
+    </div>
+  );
+}

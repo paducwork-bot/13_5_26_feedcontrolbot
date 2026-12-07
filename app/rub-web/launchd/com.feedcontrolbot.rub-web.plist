@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.feedcontrolbot.rub-web</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/node</string>
+		<string>/Volumes/WD_BLACK/Documents/SoftwareFactory/projects/automation/feedcontrolbot/app/rub-web/dist/server/server/index.js</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/Volumes/WD_BLACK/Documents/SoftwareFactory/projects/automation/feedcontrolbot/app/rub-web</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>RUB_HOST</key>
+		<string>127.0.0.1</string>
+		<key>RUB_PORT</key>
+		<string>3220</string>
+		<key>PUBLIC_APP_URL</key>
+		<string>https://rub.mexxai.com</string>
+		<key>WAREHOUSE_DIR</key>
+		<string>/Volumes/WD_BLACK/Documents/SoftwareFactory/projects/automation/feedcontrolbot/app/feedcrawler-runner/data/warehouse</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>StandardOutPath</key>
+	<string>/Users/sever/Library/Logs/feedcontrolbot/rub-web.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/sever/Library/Logs/feedcontrolbot/rub-web.err.log</string>
+</dict>
+</plist>

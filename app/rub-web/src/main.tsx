@@ -1,0 +1,63 @@
+import "@fontsource/be-vietnam-pro/400.css";
+import "@fontsource/be-vietnam-pro/500.css";
+import "@fontsource/be-vietnam-pro/600.css";
+import "@fontsource/be-vietnam-pro/700.css";
+import "@fontsource/space-grotesk/500.css";
+import "@fontsource/space-grotesk/700.css";
+import { Component, type ErrorInfo, type ReactNode, StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { FeedScreen } from "./screens/feed-screen";
+import "./styles.css";
+
+interface ErrorBoundaryState {
+  errorMessage: string | null;
+}
+
+class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { errorMessage: null };
+
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    return {
+      errorMessage:
+        error instanceof Error && error.message
+          ? error.message
+          : "Ứng dụng gặp lỗi hiển thị ngoài ý muốn.",
+    };
+  }
+
+  componentDidCatch(error: unknown, info: ErrorInfo) {
+    console.error("[rub-web] Uncaught render error:", error, info.componentStack);
+  }
+
+  render() {
+    if (this.state.errorMessage) {
+      return (
+        <main className="app-shell">
+          <div className="empty-state" role="alert">
+            <h1>Không thể hiển thị giao diện.</h1>
+            <p>{this.state.errorMessage}</p>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => window.location.reload()}
+            >
+              Tải lại trang
+            </button>
+          </div>
+        </main>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const root = document.getElementById("root");
+if (!root) throw new Error("Missing application root");
+
+createRoot(root).render(
+  <StrictMode>
+    <AppErrorBoundary>
+      <FeedScreen />
+    </AppErrorBoundary>
+  </StrictMode>,
+);
