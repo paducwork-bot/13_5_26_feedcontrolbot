@@ -742,6 +742,7 @@ class ManageCrawlAndAccountPoolsIntegrationTests(unittest.TestCase):
                 "coverage": "bounded",
             }
             with (
+                mock.patch.dict(os.environ, {"LLM_API_KEY": "", "LLM_BASE_URL": ""}),
                 mock.patch.object(account_pools, "runner_data_dir", return_value=Path(temp)),
                 mock.patch.object(account_pools, "api_request", side_effect=fake_api_manual),
                 mock.patch.object(account_pools, "bounded", return_value=manual_snapshot),

@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable
@@ -60,6 +61,8 @@ MUSIC_RUBRIC_MAXIMA = {
 
 
 def load_runner_env(env_path: Path | None = None) -> None:
+    if env_path is None and "unittest" in sys.modules:
+        return
     target = env_path or (RUNNER_ROOT / ".env")
     if not target.is_file():
         return

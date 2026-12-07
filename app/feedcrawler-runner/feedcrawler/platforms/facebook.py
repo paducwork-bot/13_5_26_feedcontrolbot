@@ -7,6 +7,7 @@ import mimetypes
 import os
 import re
 import shutil
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -110,7 +111,8 @@ def project_path(path):
     return os.path.abspath(os.path.join(SCRIPT_DIR, path))
 
 
-load_env_file(os.path.join(SCRIPT_DIR, ".env"))
+if "unittest" not in sys.modules:
+    load_env_file(os.path.join(SCRIPT_DIR, ".env"))
 
 PROFILE_DIR = os.environ.get("CHROME_PROFILE_DIR", PROFILE_DIR)
 FACEBOOK_URL = os.environ.get("FACEBOOK_URL", FACEBOOK_URL)

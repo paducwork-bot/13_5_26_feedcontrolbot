@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,25 +13,12 @@ from pathlib import Path
 from feedcrawler import account_pools, delivery, manage_crawl, metrics_refresh, sync_cloud
 from feedcrawler.config import RUNNER_ROOT, runner_data_dir
 from feedcrawler.platform_guard import shared_chrome_session
+from feedcrawler.runtime import load_env_file, runner_lock, safe_error_summary
 
 PROJECT_DIR = RUNNER_ROOT
 
-
-def load_env_file(path: Path) -> None:
-    if not path.exists():
-        return
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip("\"'")
-        if key and key not in os.environ:
-            os.environ[key] = value
-
-
-load_env_file(PROJECT_DIR / ".env")
+if "unittest" not in sys.modules:
+    load_env_file(PROJECT_DIR / ".env")
 
 DATA_DIR = runner_data_dir(os.environ.get("DATA_DIR"))
 LOG_PATH = Path(
@@ -156,7 +144,7 @@ def report_healthy_crawl_checks(
         return summary
     except Exception as error:
         logger.warning(
-            "Failed reporting daily crawl accessibility checks (%s)", type(error).__name__
+            "Failed reporting daily crawl accessibility checks (%s)", safe_error_summary(error)
         )
         return {"reported": 0, "failed": 0, "skipped": 0}
 
@@ -181,8 +169,8 @@ def drain_urgent_find_new(logger: logging.Logger) -> dict | None:
             )
         return result
     except Exception as error:
-        logger.warning("Urgent /find_new drain failed (%s)", type(error).__name__)
-        return {"error": type(error).__name__}
+        logger.warning("Urgent /find_new drain failed (%s)", safe_error_summary(error))
+        return {"error": safe_error_summary(error)}
 
 
 def run_morning_account_pools(logger: logging.Logger) -> dict | None:
@@ -220,8 +208,8 @@ def run_morning_account_pools(logger: logging.Logger) -> dict | None:
         )
         return result
     except Exception as error:
-        logger.warning("Morning account pools stage failed (%s)", type(error).__name__)
-        return {"error": type(error).__name__}
+        logger.warning("Morning account pools stage failed (%s)", safe_error_summary(error))
+        return {"error": safe_error_summary(error)}
 
 
 def run_morning_metrics_refresh(logger: logging.Logger) -> dict | None:
@@ -242,8 +230,8 @@ def run_morning_metrics_refresh(logger: logging.Logger) -> dict | None:
         )
         return summary
     except Exception as error:
-        logger.warning("Morning metrics refresh stage failed (%s)", type(error).__name__)
-        return {"error": type(error).__name__}
+        logger.warning("Morning metrics refresh stage failed (%s)", safe_error_summary(error))
+        return {"error": safe_error_summary(error)}
 
 
 def run_morning_warehouse_enrich(logger: logging.Logger) -> dict | None:
@@ -271,8 +259,8 @@ def run_morning_warehouse_enrich(logger: logging.Logger) -> dict | None:
         )
         return summary
     except Exception as error:
-        logger.warning("Morning warehouse enrich stage failed (%s)", type(error).__name__)
-        return {"error": type(error).__name__}
+        logger.warning("Morning warehouse enrich stage failed (%s)", safe_error_summary(error))
+        return {"error": safe_error_summary(error)}
 
 
 def run_morning_lyrics_sync(logger: logging.Logger) -> dict | None:
@@ -302,57 +290,86 @@ def run_morning_lyrics_sync(logger: logging.Logger) -> dict | None:
         )
         return summary
     except Exception as error:
-        logger.warning("Morning lyrics sync stage failed (%s)", type(error).__name__)
-        return {"error": type(error).__name__}
+        logger.warning("Morning lyrics sync stage failed (%s)", safe_error_summary(error))
+        return {"error": safe_error_summary(error)}
+
+
+def run_morning_sqlite_backup(logger: logging.Logger) -> dict | None:
+    if not _env_bool("DAILY_RUN_SQLITE_BACKUP", True):
+        return None
+    keep_last = _env_int("DAILY_SQLITE_BACKUP_KEEP", 7, minimum=1, maximum=30)
+    try:
+        from feedcrawler.warehouse_reconcile import backup_sqlite_databases
+
+        summary = backup_sqlite_databases(data_dir=DATA_DIR, keep_last=keep_last)
+        logger.info(
+            "Morning SQLite backup completed: %s db(s), retained=%s",
+            len(summary.get("databases") or []),
+            summary.get("retained_snapshots", 0),
+        )
+        return summary
+    except Exception as error:
+        logger.warning("Morning SQLite backup stage failed (%s)", safe_error_summary(error))
+        return {"error": safe_error_summary(error)}
 
 
 def daily_crawl() -> dict:
     logger = configure_file_logging()
-    run_id = sync_cloud.create_run_id()
-    run_dir = sync_cloud.run_dir_for(run_id, DATA_DIR)
+    with runner_lock() as acquired:
+        if not acquired:
+            logger.info("Another runner process holds the lock; skipping daily crawl.")
+            return {"skipped": "lock_busy"}
 
-    # Keep one canonical Chrome window open across all morning stages
-    # (Daily Crawl -> Manual/Intake & Discovery & Maintenance -> 24h/7d Metrics Refresh).
-    chrome_ctx = (
-        shared_chrome_session("tiktok") if _env_bool("DAILY_SHARED_CHROME", True) else nullcontext()
-    )
-    with chrome_ctx:
-        cloud_snapshot = fetch_and_write_cloud_snapshot(run_id, run_dir, logger)
-        crawl_plan = build_and_write_crawl_plan(cloud_snapshot, run_dir, logger)
-        crawl_results = execute_and_write_crawl_results(
-            crawl_plan,
-            cloud_snapshot["history_ids"],
-            run_dir,
-            logger,
+        run_id = sync_cloud.create_run_id()
+        run_dir = sync_cloud.run_dir_for(run_id, DATA_DIR)
+
+        # Keep one canonical Chrome window open across all morning stages
+        # (Daily Crawl -> Manual/Intake & Discovery & Maintenance -> 24h/7d Metrics Refresh).
+        chrome_ctx = (
+            shared_chrome_session("tiktok")
+            if _env_bool("DAILY_SHARED_CHROME", True)
+            else nullcontext()
         )
-        delivery_result = deliver_and_write_results(crawl_results, run_dir, logger)
-        sync_result = sync_and_cleanup(delivery_result, logger)
-        health_checks = report_healthy_crawl_checks(crawl_results, run_id, logger)
-        urgent_find_new = drain_urgent_find_new(logger)
-        morning_pools = run_morning_account_pools(logger)
-        morning_metrics = run_morning_metrics_refresh(logger)
+        with chrome_ctx:
+            cloud_snapshot = fetch_and_write_cloud_snapshot(run_id, run_dir, logger)
+            crawl_plan = build_and_write_crawl_plan(cloud_snapshot, run_dir, logger)
+            crawl_results = execute_and_write_crawl_results(
+                crawl_plan,
+                cloud_snapshot["history_ids"],
+                run_dir,
+                logger,
+            )
+            delivery_result = deliver_and_write_results(crawl_results, run_dir, logger)
+            sync_result = sync_and_cleanup(delivery_result, logger)
+            health_checks = report_healthy_crawl_checks(crawl_results, run_id, logger)
+            urgent_find_new = drain_urgent_find_new(logger)
+            morning_pools = run_morning_account_pools(logger)
+            morning_metrics = run_morning_metrics_refresh(logger)
 
-    # Enrich newly retained/promoted videos with local ASR + auto_v3 LLM after closing Chrome
-    morning_enrich = run_morning_warehouse_enrich(logger)
-    # Incrementally filter vocal/instrumental music videos & sync verified lyrics (gentle daily cap)
-    morning_lyrics = run_morning_lyrics_sync(logger)
+        # Enrich newly retained/promoted videos with local ASR + auto_v3 LLM after closing Chrome
+        morning_enrich = run_morning_warehouse_enrich(logger)
+        # Incrementally filter vocal/instrumental music videos & sync verified lyrics (daily cap)
+        morning_lyrics = run_morning_lyrics_sync(logger)
+        # Take WAL-safe online backups of warehouse.sqlite3 and rub_reco.sqlite3
+        morning_backup = run_morning_sqlite_backup(logger)
 
-    try:
-        sync_cloud.write_json(
-            run_dir / "morning_extras.json",
-            {
-                "run_id": run_id,
-                "health_checks": health_checks,
-                "urgent_find_new": urgent_find_new,
-                "account_pools": morning_pools,
-                "metrics_refresh": morning_metrics,
-                "warehouse_enrich": morning_enrich,
-                "lyrics_sync": morning_lyrics,
-            },
-        )
-    except Exception as error:
-        logger.warning("Failed writing morning_extras.json (%s)", type(error).__name__)
-    return sync_result
+        try:
+            sync_cloud.write_json(
+                run_dir / "morning_extras.json",
+                {
+                    "run_id": run_id,
+                    "health_checks": health_checks,
+                    "urgent_find_new": urgent_find_new,
+                    "account_pools": morning_pools,
+                    "metrics_refresh": morning_metrics,
+                    "warehouse_enrich": morning_enrich,
+                    "lyrics_sync": morning_lyrics,
+                    "sqlite_backup": morning_backup,
+                },
+            )
+        except Exception as error:
+            logger.warning("Failed writing morning_extras.json (%s)", safe_error_summary(error))
+        return sync_result
 
 
 if __name__ == "__main__":

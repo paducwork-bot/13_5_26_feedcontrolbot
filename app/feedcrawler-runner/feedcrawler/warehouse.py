@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -322,20 +323,58 @@ def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
     conn.executescript(VIEWS_SQL)
 
 
+_SCHEMA_INIT_LOCK = threading.Lock()
+_INITIALIZED_DB_KEYS: set[tuple[str, int, int]] = set()
+DEFAULT_SQLITE_TIMEOUT_SECONDS = 30.0
+
+
+def _db_file_identity(db_path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = db_path.stat()
+    except OSError:
+        return None
+    return (str(db_path.resolve()), st.st_dev, st.st_ino)
+
+
 @contextmanager
-def connect_db(root: Path):
+def connect_db(root: Path, *, timeout: float = DEFAULT_SQLITE_TIMEOUT_SECONDS):
     root.mkdir(parents=True, exist_ok=True)
     (root / "videos").mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(warehouse_db_path(root)))
+    db_path = warehouse_db_path(root)
+    conn = sqlite3.connect(str(db_path), timeout=timeout)
     conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+    conn.execute("PRAGMA foreign_keys = ON")
     try:
-        conn.executescript(SCHEMA_SQL)
-        _ensure_schema_migrations(conn)
+        ident = _db_file_identity(db_path)
+        if ident is None or ident not in _INITIALIZED_DB_KEYS:
+            with _SCHEMA_INIT_LOCK:
+                ident = _db_file_identity(db_path)
+                if ident is None or ident not in _INITIALIZED_DB_KEYS:
+                    conn.executescript(SCHEMA_SQL)
+                    _ensure_schema_migrations(conn)
+                    conn.commit()
+                    new_ident = _db_file_identity(db_path)
+                    if new_ident is not None:
+                        _INITIALIZED_DB_KEYS.add(new_ident)
         yield conn
         conn.commit()
     except Exception:
         conn.rollback()
         raise
+    finally:
+        conn.close()
+
+
+@contextmanager
+def connect_db_readonly(root: Path, *, timeout: float = DEFAULT_SQLITE_TIMEOUT_SECONDS):
+    """Open warehouse.sqlite3 strictly read-only without running DDL or touching the WAL."""
+    db_path = warehouse_db_path(root)
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+    try:
+        yield conn
     finally:
         conn.close()
 
@@ -2571,8 +2610,11 @@ def warehouse_status(
     warehouse_dir: str | Path | None = None,
     data_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    root = init_warehouse(warehouse_dir=warehouse_dir, data_dir=data_dir)
-    with connect_db(root) as conn:
+    root = warehouse_root(warehouse_dir=warehouse_dir, data_dir=data_dir)
+    db_path = warehouse_db_path(root)
+    if not db_path.is_file():
+        root = init_warehouse(warehouse_dir=warehouse_dir, data_dir=data_dir)
+    with connect_db_readonly(root) as conn:
         total = conn.execute("SELECT COUNT(*) FROM videos").fetchone()[0]
         by_platform = dict(
             conn.execute(
@@ -2943,6 +2985,19 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("verify", help="Verify sha256 checksums for all warehouse assets.")
 
+    rec = sub.add_parser(
+        "reconcile-replicas",
+        help="Reconcile warehouse telegram_replicas against local delivery manifests.",
+    )
+    rec.add_argument("--dry-run", action="store_true", help="Report changes without modifying DB.")
+
+    bkp = sub.add_parser(
+        "backup",
+        help="Create WAL-safe online SQLite backups of warehouse.sqlite3 and rub_reco.sqlite3.",
+    )
+    bkp.add_argument("--backup-dir", default=None)
+    bkp.add_argument("--keep-last", type=int, default=7)
+
     res = sub.add_parser("restore", help="Restore verified media for a video_key.")
     res.add_argument("video_key")
     res.add_argument("destination")
@@ -3216,6 +3271,23 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.command == "verify":
         out = verify_warehouse(warehouse_dir=args.warehouse_dir, data_dir=args.data_dir)
+    elif args.command == "reconcile-replicas":
+        from feedcrawler.warehouse_reconcile import reconcile_telegram_replicas
+
+        out = reconcile_telegram_replicas(
+            warehouse_dir=args.warehouse_dir,
+            data_dir=args.data_dir,
+            dry_run=args.dry_run,
+        )
+    elif args.command == "backup":
+        from feedcrawler.warehouse_reconcile import backup_sqlite_databases
+
+        out = backup_sqlite_databases(
+            data_dir=args.data_dir,
+            warehouse_dir=args.warehouse_dir,
+            backup_dir=args.backup_dir,
+            keep_last=args.keep_last,
+        )
     elif args.command == "restore":
         paths = restore_video(
             args.video_key,

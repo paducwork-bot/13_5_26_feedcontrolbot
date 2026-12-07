@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import signal
+import sys
 import tempfile
 
 from feedcrawler.config import (
@@ -71,7 +72,8 @@ def refresh_config_from_env():
     CHROME_RUNTIME_TEMP_DIR = os.environ.get("CHROME_RUNTIME_TEMP_DIR", CHROME_RUNTIME_TEMP_DIR)
 
 
-load_env_file(os.path.join(SCRIPT_DIR, ".env"))
+if "unittest" not in sys.modules:
+    load_env_file(os.path.join(SCRIPT_DIR, ".env"))
 refresh_config_from_env()
 
 

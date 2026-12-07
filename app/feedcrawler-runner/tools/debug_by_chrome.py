@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -54,7 +55,8 @@ def env_int(name: str, default: int) -> int:
         return default
 
 
-load_env_file(PROJECT_DIR / ".env")
+if "unittest" not in sys.modules:
+    load_env_file(PROJECT_DIR / ".env")
 
 CHROME_BIN = os.environ.get(
     "CHROME_BIN", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"

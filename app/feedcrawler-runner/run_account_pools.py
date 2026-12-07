@@ -6,90 +6,25 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import time
 from datetime import UTC, datetime
-from pathlib import Path
 
 from feedcrawler.config import RUNNER_ROOT, runner_data_dir
-
-DEFAULT_LOCK_PATH = (
-    Path.home() / "Library/Application Support/FeedControlBot/logs/feedcrawler-runner.lock"
+from feedcrawler.runtime import (
+    DEFAULT_LOCK_PATH,
+    acquire_lock,
+    load_env_file,
+    pid_is_alive,
+    release_lock,
 )
 
-
-def load_env_file(path: Path) -> None:
-    if not path.exists():
-        return
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        if "=" in raw and not raw.lstrip().startswith("#"):
-            key, value = raw.split("=", 1)
-            os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
-
-
-def pid_is_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def acquire_lock(lock_dir: Path, stale_without_pid_seconds: int = 60) -> bool:
-    lock_dir.parent.mkdir(parents=True, exist_ok=True)
-    pid_file = lock_dir / "pid"
-    try:
-        lock_dir.mkdir()
-        pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
-        return True
-    except FileExistsError:
-        pass
-
-    stale = False
-    if pid_file.exists():
-        try:
-            holder_pid = int(pid_file.read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            holder_pid = 0
-        if not pid_is_alive(holder_pid):
-            stale = True
-    else:
-        try:
-            age = time.time() - lock_dir.stat().st_mtime
-            if age >= stale_without_pid_seconds:
-                stale = True
-        except OSError:
-            stale = False
-
-    if not stale:
-        return False
-
-    try:
-        pid_file.unlink(missing_ok=True)
-        lock_dir.rmdir()
-    except OSError:
-        return False
-
-    try:
-        lock_dir.mkdir()
-        pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
-        return True
-    except FileExistsError:
-        return False
-
-
-def release_lock(lock_dir: Path) -> None:
-    try:
-        (lock_dir / "pid").unlink(missing_ok=True)
-    except OSError:
-        pass
-    try:
-        lock_dir.rmdir()
-    except OSError:
-        pass
+__all__ = [
+    "DEFAULT_LOCK_PATH",
+    "acquire_lock",
+    "load_env_file",
+    "main",
+    "pid_is_alive",
+    "release_lock",
+]
 
 
 def main():

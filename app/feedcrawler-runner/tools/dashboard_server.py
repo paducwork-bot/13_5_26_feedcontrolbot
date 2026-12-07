@@ -39,6 +39,7 @@ from feedcrawler.chrome import (  # noqa: E402
     close_chrome_profile as _close_chrome_profile,
 )
 from feedcrawler.config import runner_chrome_profile_dir, runner_data_dir  # noqa: E402
+from feedcrawler.runtime import load_env_file  # noqa: E402
 from feedcrawler.warehouse import warehouse_db_path, warehouse_root  # noqa: E402
 
 DEFAULT_HOST = "127.0.0.1"
@@ -81,21 +82,8 @@ def parse_form_body(body: bytes) -> dict[str, str]:
     return {key: (values[0] if values else "") for key, values in parsed.items()}
 
 
-def load_env_file(path: Path) -> None:
-    if not path.exists():
-        return
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip("\"'")
-        if key and key not in os.environ:
-            os.environ[key] = value
-
-
-load_env_file(RUNNER_ROOT / ".env")
+if "unittest" not in sys.modules:
+    load_env_file(RUNNER_ROOT / ".env")
 
 
 def rub_web_base_url() -> str:
