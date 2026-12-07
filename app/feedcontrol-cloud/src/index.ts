@@ -1,13 +1,30 @@
 import { Hono } from "hono";
-import { poolApi, handlePoolMessage, handlePoolCallback } from "./account-pools";
+import {
+  poolApi,
+  handlePoolMessage,
+  handlePoolStateMessage,
+  handlePoolCallback,
+} from "./account-pools";
+import {
+  recommendationApi,
+  handleFindNewCommand,
+  handleDiscoveryCommand,
+  handleDiscoveryCallback,
+  handleProfileCommand,
+  handleProfileCallback,
+  handleRecommendationStateMessage,
+  handleRecommendationCallback,
+} from "./recommendations";
 
 type Bindings = {
   DB: D1Database;
   BOT_TOKEN: string;
   ADMIN_USER_ID: string;
   GROUP_CHAT_ID: string;
+  GENERAL_THREAD_ID?: string;
   INTERNAL_API_SECRET: string;
   WEBHOOK_SECRET?: string;
+  ENABLE_ACCOUNT_DISCOVERY?: string;
 };
 
 type TelegramMessage = {
@@ -99,17 +116,14 @@ const FLOW_CANCEL_CALLBACK = "flow:cancel";
 const DELETE_LINK_PAGE_PREFIX = "page:del_link:";
 const DELETE_TOPIC_PAGE_PREFIX = "page:del_topic:";
 const DELETE_PAGE_SIZE = 5;
-const BOT_COMMANDS: TelegramBotCommand[] = [
-  { command: "add_topic", description: "Create one or more topics" },
-  { command: "del_topic", description: "Delete a topic" },
-  { command: "add_link", description: "Add links to a topic" },
-  { command: "del_link", description: "Delete a link" },
+export const BOT_COMMANDS: TelegramBotCommand[] = [
   { command: "list_links", description: "List saved links" },
+  { command: "find_new", description: "Find new accounts by need & taste" },
+  { command: "discovery", description: "Configure daily auto account discovery" },
+  { command: "profile", description: "View your taste profile from saved videos" },
   { command: "review_accounts", description: "Review pending accounts" },
   { command: "pools", description: "Show account pools" },
-  { command: "intake", description: "Evaluate a shared link" },
-  { command: "discover", description: "Configure keyword discovery" },
-  { command: "label", description: "Correct review labels" },
+  { command: "intake", description: "Queue or recheck account links" },
   { command: "pool_status", description: "Show intake queue status" },
   { command: "cancel", description: "Cancel the current flow" },
 ];
@@ -412,9 +426,21 @@ async function syncBotCommandMenu(env: Bindings) {
       commands: BOT_COMMANDS,
       scope: { type: "default" },
     });
+    await telegram(env, "setMyCommands", {
+      commands: BOT_COMMANDS,
+      scope: { type: "all_private_chats" },
+    });
+    if (env.ADMIN_USER_ID) {
+      const adminChatId = /^\d+$/.test(env.ADMIN_USER_ID)
+        ? Number(env.ADMIN_USER_ID)
+        : env.ADMIN_USER_ID;
+      await telegram(env, "deleteMyCommands", {
+        scope: { type: "chat", chat_id: adminChatId },
+      });
+    }
     botCommandsSynced = true;
-  } catch (_error) {
-    // Command menu sync is best-effort; admin actions should still continue.
+  } catch (error) {
+    console.error("sync_bot_commands_failed", error);
   }
 }
 
@@ -995,6 +1021,14 @@ async function handleAdminCommand(env: Bindings, message: TelegramMessage) {
         return deleteTopicsFromText(env, chatId, userId, message.text || "");
       }
 
+      if (await handleRecommendationStateMessage(env, message, state)) {
+        return;
+      }
+
+      if (await handlePoolStateMessage(env, message, state)) {
+        return;
+      }
+
       return;
     }
 
@@ -1048,6 +1082,18 @@ async function handleAdminCommand(env: Bindings, message: TelegramMessage) {
       return sendText(env, chatId, text);
     }
 
+    if (command === "/find_new") {
+      return handleFindNewCommand(env, message, args);
+    }
+
+    if (command === "/discovery") {
+      return handleDiscoveryCommand(env, message, args);
+    }
+
+    if (command === "/profile" || command === "/taste_profile") {
+      return handleProfileCommand(env, message);
+    }
+
     if (
       ["/review_accounts", "/pools", "/discover", "/intake", "/label", "/pool_status"].includes(
         command,
@@ -1072,7 +1118,45 @@ async function handleAdminCallback(env: Bindings, query: TelegramCallbackQuery) 
   if (!chatId || !messageId || !data) return answerCallback(env, query.id);
 
   try {
-    if (data.startsWith("review:")) return handlePoolCallback(env, query);
+    if (data.startsWith("rec:")) {
+      if (
+        query.message?.chat?.type !== "private" ||
+        String(query.from?.id || "") !== String(env.ADMIN_USER_ID || "")
+      ) {
+        await answerCallback(env, query.id, "Unauthorized.");
+        return;
+      }
+      return handleRecommendationCallback(env, query);
+    }
+    if (data.startsWith("disc:")) {
+      if (
+        query.message?.chat?.type !== "private" ||
+        String(query.from?.id || "") !== String(env.ADMIN_USER_ID || "")
+      ) {
+        await answerCallback(env, query.id, "Unauthorized.");
+        return;
+      }
+      return handleDiscoveryCallback(env, query);
+    }
+    if (data.startsWith("prof:")) {
+      if (
+        query.message?.chat?.type !== "private" ||
+        String(query.from?.id || "") !== String(env.ADMIN_USER_ID || "")
+      ) {
+        await answerCallback(env, query.id, "Unauthorized.");
+        return;
+      }
+      return handleProfileCallback(env, query);
+    }
+    if (
+      data.startsWith("review:") ||
+      data.startsWith("intake:") ||
+      data.startsWith("label:") ||
+      data.startsWith("pools:") ||
+      data.startsWith("pstatus:")
+    ) {
+      return handlePoolCallback(env, query);
+    }
     if (data === FLOW_CANCEL_CALLBACK) {
       await clearAdminState(env, userId);
       await answerCallback(env, query.id, "Canceled.");
@@ -1205,20 +1289,25 @@ async function handleAdminCallback(env: Bindings, query: TelegramCallbackQuery) 
 app.post("/webhook", async (c) => {
   if (!assertWebhookAuth(c.req.raw, c.env)) return jsonError("unauthorized", 401);
   const update = await c.req.json<any>();
-  const message = update.message as TelegramMessage | undefined;
-  if (message && isAdminPrivate(message, c.env)) {
-    await syncBotCommandMenu(c.env);
-    await handleAdminCommand(c.env, message);
-  }
-  const callbackQuery = update.callback_query as TelegramCallbackQuery | undefined;
-  if (callbackQuery && isAdminAuthorizedCallback(callbackQuery, c.env)) {
-    await syncBotCommandMenu(c.env);
-    await handleAdminCallback(c.env, callbackQuery);
+  try {
+    const message = update.message as TelegramMessage | undefined;
+    if (message && isAdminPrivate(message, c.env)) {
+      await syncBotCommandMenu(c.env);
+      await handleAdminCommand(c.env, message);
+    }
+    const callbackQuery = update.callback_query as TelegramCallbackQuery | undefined;
+    if (callbackQuery && isAdminAuthorizedCallback(callbackQuery, c.env)) {
+      await syncBotCommandMenu(c.env);
+      await handleAdminCallback(c.env, callbackQuery);
+    }
+  } catch (error) {
+    console.error("telegram_webhook_error", error);
   }
   return c.json({ ok: true });
 });
 
 app.route("/api/catalog", poolApi);
+app.route("/api/recommendations", recommendationApi);
 
 app.get("/api/targets", async (c) => {
   if (!assertInternalAuth(c.req.raw, c.env)) return jsonError("unauthorized", 401);

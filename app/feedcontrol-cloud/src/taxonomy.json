@@ -3,1578 +3,1263 @@
   "topics": {
     "education-english-learning": {
       "big_topic": "Education and languages",
-      "label": "English learning",
-      "label_vi": "Học tiếng Anh"
+      "label": "English learning"
     },
     "education-chinese-learning": {
       "big_topic": "Education and languages",
-      "label": "Chinese learning",
-      "label_vi": "Học tiếng Trung"
+      "label": "Chinese learning"
     },
     "education-japanese-learning": {
       "big_topic": "Education and languages",
-      "label": "Japanese learning",
-      "label_vi": "Học tiếng Nhật"
+      "label": "Japanese learning"
     },
     "education-korean-learning": {
       "big_topic": "Education and languages",
-      "label": "Korean learning",
-      "label_vi": "Học tiếng Hàn"
+      "label": "Korean learning"
     },
     "education-vietnamese-learning": {
       "big_topic": "Education and languages",
-      "label": "Vietnamese learning",
-      "label_vi": "Học tiếng Việt"
+      "label": "Vietnamese learning"
     },
     "education-other-language-learning": {
       "big_topic": "Education and languages",
-      "label": "Other language learning",
-      "label_vi": "Học ngôn ngữ khác"
+      "label": "Other language learning"
     },
     "education-pronunciation": {
       "big_topic": "Education and languages",
-      "label": "Pronunciation",
-      "label_vi": "Phát âm"
+      "label": "Pronunciation"
     },
     "education-vocabulary": {
       "big_topic": "Education and languages",
-      "label": "Vocabulary",
-      "label_vi": "Từ vựng"
+      "label": "Vocabulary"
     },
     "education-grammar": {
       "big_topic": "Education and languages",
-      "label": "Grammar",
-      "label_vi": "Ngữ pháp"
+      "label": "Grammar"
     },
     "education-translation": {
       "big_topic": "Education and languages",
-      "label": "Translation",
-      "label_vi": "Dịch thuật"
+      "label": "Translation"
     },
     "education-study-methods": {
       "big_topic": "Education and languages",
-      "label": "Study methods",
-      "label_vi": "Phương pháp học"
+      "label": "Study methods"
     },
     "education-exam-preparation": {
       "big_topic": "Education and languages",
-      "label": "Exam preparation",
-      "label_vi": "Luyện thi"
+      "label": "Exam preparation"
     },
     "education-school-subjects": {
       "big_topic": "Education and languages",
-      "label": "School subjects",
-      "label_vi": "Môn học phổ thông"
+      "label": "School subjects"
     },
     "education-university": {
       "big_topic": "Education and languages",
-      "label": "University",
-      "label_vi": "Đại học"
+      "label": "University"
     },
     "education-science-education": {
       "big_topic": "Education and languages",
-      "label": "Science education",
-      "label_vi": "Giáo dục khoa học"
+      "label": "Science education"
     },
     "education-special-needs-education": {
       "big_topic": "Education and languages",
-      "label": "Special-needs education",
-      "label_vi": "Giáo dục đặc biệt"
+      "label": "Special-needs education"
     },
     "technology-ai-tools": {
       "big_topic": "Technology and AI",
-      "label": "AI tools",
-      "label_vi": "Công cụ AI"
+      "label": "AI tools"
     },
     "technology-ai-news": {
       "big_topic": "Technology and AI",
-      "label": "AI news",
-      "label_vi": "Tin tức AI"
+      "label": "AI news"
     },
     "technology-ai-tutorials": {
       "big_topic": "Technology and AI",
-      "label": "AI tutorials",
-      "label_vi": "Hướng dẫn AI"
+      "label": "AI tutorials"
     },
     "technology-generative-ai": {
       "big_topic": "Technology and AI",
-      "label": "Generative AI",
-      "label_vi": "AI tạo sinh"
+      "label": "Generative AI"
     },
     "technology-machine-learning": {
       "big_topic": "Technology and AI",
-      "label": "Machine learning",
-      "label_vi": "Machine learning"
+      "label": "Machine learning"
     },
     "technology-programming": {
       "big_topic": "Technology and AI",
-      "label": "Programming",
-      "label_vi": "Lập trình"
+      "label": "Programming"
     },
     "technology-web-development": {
       "big_topic": "Technology and AI",
-      "label": "Web development",
-      "label_vi": "Phát triển web"
+      "label": "Web development"
     },
     "technology-mobile-development": {
       "big_topic": "Technology and AI",
-      "label": "Mobile development",
-      "label_vi": "Phát triển ứng dụng"
+      "label": "Mobile development"
     },
     "technology-data": {
       "big_topic": "Technology and AI",
-      "label": "Data and analytics",
-      "label_vi": "Dữ liệu và phân tích"
+      "label": "Data and analytics"
     },
     "technology-cybersecurity": {
       "big_topic": "Technology and AI",
-      "label": "Cybersecurity",
-      "label_vi": "An ninh mạng"
+      "label": "Cybersecurity"
     },
     "technology-cloud-devops": {
       "big_topic": "Technology and AI",
-      "label": "Cloud and DevOps",
-      "label_vi": "Cloud và DevOps"
+      "label": "Cloud and DevOps"
     },
     "technology-automation": {
       "big_topic": "Technology and AI",
-      "label": "Automation",
-      "label_vi": "Tự động hóa"
+      "label": "Automation"
     },
     "technology-no-code": {
       "big_topic": "Technology and AI",
-      "label": "No-code and low-code",
-      "label_vi": "No-code và low-code"
+      "label": "No-code and low-code"
     },
     "technology-gadgets": {
       "big_topic": "Technology and AI",
-      "label": "Gadgets",
-      "label_vi": "Thiết bị công nghệ"
+      "label": "Gadgets"
     },
     "technology-smart-home": {
       "big_topic": "Technology and AI",
-      "label": "Smart home",
-      "label_vi": "Nhà thông minh"
+      "label": "Smart home"
     },
     "technology-software-reviews": {
       "big_topic": "Technology and AI",
-      "label": "Software reviews",
-      "label_vi": "Đánh giá phần mềm"
+      "label": "Software reviews"
     },
     "technology-hardware-reviews": {
       "big_topic": "Technology and AI",
-      "label": "Hardware reviews",
-      "label_vi": "Đánh giá phần cứng"
+      "label": "Hardware reviews"
     },
     "business-startups": {
       "big_topic": "Business and marketing",
-      "label": "Startups",
-      "label_vi": "Khởi nghiệp"
+      "label": "Startups"
     },
     "business-small-business": {
       "big_topic": "Business and marketing",
-      "label": "Small business",
-      "label_vi": "Kinh doanh nhỏ"
+      "label": "Small business"
     },
     "business-business-strategy": {
       "big_topic": "Business and marketing",
-      "label": "Business strategy",
-      "label_vi": "Chiến lược kinh doanh"
+      "label": "Business strategy"
     },
     "business-sales": {
       "big_topic": "Business and marketing",
-      "label": "Sales",
-      "label_vi": "Bán hàng"
+      "label": "Sales"
     },
     "business-marketing": {
       "big_topic": "Business and marketing",
-      "label": "Marketing",
-      "label_vi": "Marketing"
+      "label": "Marketing"
     },
     "business-content-marketing": {
       "big_topic": "Business and marketing",
-      "label": "Content marketing",
-      "label_vi": "Content marketing"
+      "label": "Content marketing"
     },
     "business-social-media-marketing": {
       "big_topic": "Business and marketing",
-      "label": "Social media marketing",
-      "label_vi": "Marketing mạng xã hội"
+      "label": "Social media marketing"
     },
     "business-branding": {
       "big_topic": "Business and marketing",
-      "label": "Branding",
-      "label_vi": "Xây dựng thương hiệu"
+      "label": "Branding"
     },
     "business-copywriting": {
       "big_topic": "Business and marketing",
-      "label": "Copywriting",
-      "label_vi": "Viết quảng cáo"
+      "label": "Copywriting"
     },
     "business-ecommerce": {
       "big_topic": "Business and marketing",
-      "label": "E-commerce",
-      "label_vi": "Thương mại điện tử"
+      "label": "E-commerce"
     },
     "business-affiliate": {
       "big_topic": "Business and marketing",
-      "label": "Affiliate marketing",
-      "label_vi": "Affiliate marketing"
+      "label": "Affiliate marketing"
     },
     "business-creator-business": {
       "big_topic": "Business and marketing",
-      "label": "Creator business",
-      "label_vi": "Kinh doanh nội dung"
+      "label": "Creator business"
     },
     "business-freelancing": {
       "big_topic": "Business and marketing",
-      "label": "Freelancing",
-      "label_vi": "Làm việc tự do"
+      "label": "Freelancing"
     },
     "business-operations": {
       "big_topic": "Business and marketing",
-      "label": "Business operations",
-      "label_vi": "Vận hành doanh nghiệp"
+      "label": "Business operations"
     },
     "business-leadership": {
       "big_topic": "Business and marketing",
-      "label": "Leadership",
-      "label_vi": "Lãnh đạo"
+      "label": "Leadership"
     },
     "business-human-resources": {
       "big_topic": "Business and marketing",
-      "label": "Human resources",
-      "label_vi": "Nhân sự"
+      "label": "Human resources"
     },
     "business-logistics": {
       "big_topic": "Business and marketing",
-      "label": "Logistics",
-      "label_vi": "Logistics"
+      "label": "Logistics"
     },
     "business-real-estate": {
       "big_topic": "Business and marketing",
-      "label": "Real estate",
-      "label_vi": "Bất động sản"
+      "label": "Real estate"
     },
     "business-agriculture-business": {
       "big_topic": "Business and marketing",
-      "label": "Agribusiness",
-      "label_vi": "Kinh doanh nông nghiệp"
+      "label": "Agribusiness"
     },
     "finance-personal-finance": {
       "big_topic": "Finance and investment",
-      "label": "Personal finance",
-      "label_vi": "Tài chính cá nhân"
+      "label": "Personal finance"
     },
     "finance-budgeting": {
       "big_topic": "Finance and investment",
-      "label": "Budgeting",
-      "label_vi": "Lập ngân sách"
+      "label": "Budgeting"
     },
     "finance-saving": {
       "big_topic": "Finance and investment",
-      "label": "Saving",
-      "label_vi": "Tiết kiệm"
+      "label": "Saving"
     },
     "finance-debt": {
       "big_topic": "Finance and investment",
-      "label": "Debt management",
-      "label_vi": "Quản lý nợ"
+      "label": "Debt management"
     },
     "finance-insurance": {
       "big_topic": "Finance and investment",
-      "label": "Insurance",
-      "label_vi": "Bảo hiểm"
+      "label": "Insurance"
     },
     "finance-investing": {
       "big_topic": "Finance and investment",
-      "label": "Investing",
-      "label_vi": "Đầu tư"
+      "label": "Investing"
     },
     "finance-stocks": {
       "big_topic": "Finance and investment",
-      "label": "Stocks",
-      "label_vi": "Chứng khoán"
+      "label": "Stocks"
     },
     "finance-funds-etf": {
       "big_topic": "Finance and investment",
-      "label": "Funds and ETFs",
-      "label_vi": "Quỹ và ETF"
+      "label": "Funds and ETFs"
     },
     "finance-bonds": {
       "big_topic": "Finance and investment",
-      "label": "Bonds",
-      "label_vi": "Trái phiếu"
+      "label": "Bonds"
     },
     "finance-crypto": {
       "big_topic": "Finance and investment",
-      "label": "Cryptocurrency",
-      "label_vi": "Crypto"
+      "label": "Cryptocurrency"
     },
     "finance-trading": {
       "big_topic": "Finance and investment",
-      "label": "Trading",
-      "label_vi": "Giao dịch"
+      "label": "Trading"
     },
     "finance-macro-economy": {
       "big_topic": "Finance and investment",
-      "label": "Macroeconomics",
-      "label_vi": "Kinh tế vĩ mô"
+      "label": "Macroeconomics"
     },
     "finance-tax": {
       "big_topic": "Finance and investment",
-      "label": "Tax",
-      "label_vi": "Thuế"
+      "label": "Tax"
     },
     "finance-accounting": {
       "big_topic": "Finance and investment",
-      "label": "Accounting",
-      "label_vi": "Kế toán"
+      "label": "Accounting"
     },
     "finance-financial-literacy": {
       "big_topic": "Finance and investment",
-      "label": "Financial literacy",
-      "label_vi": "Kiến thức tài chính"
+      "label": "Financial literacy"
     },
     "career-job-search": {
       "big_topic": "Career and productivity",
-      "label": "Job search",
-      "label_vi": "Tìm việc"
+      "label": "Job search"
     },
     "career-resume-interview": {
       "big_topic": "Career and productivity",
-      "label": "Resume and interviews",
-      "label_vi": "CV và phỏng vấn"
+      "label": "Resume and interviews"
     },
     "career-career-advice": {
       "big_topic": "Career and productivity",
-      "label": "Career advice",
-      "label_vi": "Định hướng nghề nghiệp"
+      "label": "Career advice"
     },
     "career-workplace": {
       "big_topic": "Career and productivity",
-      "label": "Workplace",
-      "label_vi": "Đời sống công sở"
+      "label": "Workplace"
     },
     "career-management": {
       "big_topic": "Career and productivity",
-      "label": "Career management",
-      "label_vi": "Quản lý sự nghiệp"
+      "label": "Career management"
     },
     "career-remote-work": {
       "big_topic": "Career and productivity",
-      "label": "Remote work",
-      "label_vi": "Làm việc từ xa"
+      "label": "Remote work"
     },
     "career-productivity": {
       "big_topic": "Career and productivity",
-      "label": "Productivity",
-      "label_vi": "Năng suất cá nhân"
+      "label": "Productivity"
     },
     "career-time-management": {
       "big_topic": "Career and productivity",
-      "label": "Time management",
-      "label_vi": "Quản lý thời gian"
+      "label": "Time management"
     },
     "career-habits": {
       "big_topic": "Career and productivity",
-      "label": "Habits",
-      "label_vi": "Thói quen"
+      "label": "Habits"
     },
     "career-goals": {
       "big_topic": "Career and productivity",
-      "label": "Goals",
-      "label_vi": "Mục tiêu cá nhân"
+      "label": "Goals"
     },
     "career-public-speaking": {
       "big_topic": "Career and productivity",
-      "label": "Public speaking",
-      "label_vi": "Thuyết trình"
+      "label": "Public speaking"
     },
     "career-communication": {
       "big_topic": "Career and productivity",
-      "label": "Communication skills",
-      "label_vi": "Kỹ năng giao tiếp"
+      "label": "Communication skills"
     },
     "career-negotiation": {
       "big_topic": "Career and productivity",
-      "label": "Negotiation",
-      "label_vi": "Đàm phán"
+      "label": "Negotiation"
     },
     "relationship-love": {
       "big_topic": "Relationships and psychology",
-      "label": "Love",
-      "label_vi": "Tình yêu"
+      "label": "Love"
     },
     "relationship-dating": {
       "big_topic": "Relationships and psychology",
-      "label": "Dating",
-      "label_vi": "Hẹn hò"
+      "label": "Dating"
     },
     "relationship-breakup": {
       "big_topic": "Relationships and psychology",
-      "label": "Breakups",
-      "label_vi": "Chia tay"
+      "label": "Breakups"
     },
     "relationship-marriage": {
       "big_topic": "Relationships and psychology",
-      "label": "Marriage",
-      "label_vi": "Hôn nhân"
+      "label": "Marriage"
     },
     "relationship-friendship": {
       "big_topic": "Relationships and psychology",
-      "label": "Friendship",
-      "label_vi": "Tình bạn"
+      "label": "Friendship"
     },
     "relationship-family-relations": {
       "big_topic": "Relationships and psychology",
-      "label": "Family relationships",
-      "label_vi": "Quan hệ gia đình"
+      "label": "Family relationships"
     },
     "relationship-communication": {
       "big_topic": "Relationships and psychology",
-      "label": "Relationship communication",
-      "label_vi": "Giao tiếp trong quan hệ"
+      "label": "Relationship communication"
     },
     "psychology-general": {
       "big_topic": "Relationships and psychology",
-      "label": "Psychology",
-      "label_vi": "Tâm lý"
+      "label": "Psychology"
     },
     "psychology-self-understanding": {
       "big_topic": "Relationships and psychology",
-      "label": "Self-understanding",
-      "label_vi": "Hiểu bản thân"
+      "label": "Self-understanding"
     },
     "psychology-emotional-wellbeing": {
       "big_topic": "Relationships and psychology",
-      "label": "Emotional wellbeing",
-      "label_vi": "Cảm xúc và tinh thần"
+      "label": "Emotional wellbeing"
     },
     "psychology-trauma": {
       "big_topic": "Relationships and psychology",
-      "label": "Trauma",
-      "label_vi": "Sang chấn tâm lý"
+      "label": "Trauma"
     },
     "psychology-personality": {
       "big_topic": "Relationships and psychology",
-      "label": "Personality",
-      "label_vi": "Tính cách"
+      "label": "Personality"
     },
     "psychology-social-behavior": {
       "big_topic": "Relationships and psychology",
-      "label": "Social behavior",
-      "label_vi": "Hành vi xã hội"
+      "label": "Social behavior"
     },
     "family-pregnancy": {
       "big_topic": "Family and parenting",
-      "label": "Pregnancy",
-      "label_vi": "Thai kỳ"
+      "label": "Pregnancy"
     },
     "family-baby-care": {
       "big_topic": "Family and parenting",
-      "label": "Baby care",
-      "label_vi": "Chăm sóc em bé"
+      "label": "Baby care"
     },
     "family-parenting": {
       "big_topic": "Family and parenting",
-      "label": "Parenting",
-      "label_vi": "Nuôi dạy con"
+      "label": "Parenting"
     },
     "family-early-childhood": {
       "big_topic": "Family and parenting",
-      "label": "Early childhood",
-      "label_vi": "Giáo dục mầm non"
+      "label": "Early childhood"
     },
     "family-teenagers": {
       "big_topic": "Family and parenting",
-      "label": "Teenagers",
-      "label_vi": "Nuôi dạy tuổi teen"
+      "label": "Teenagers"
     },
     "family-parenting-special-needs": {
       "big_topic": "Family and parenting",
-      "label": "Special-needs parenting",
-      "label_vi": "Con có nhu cầu đặc biệt"
+      "label": "Special-needs parenting"
     },
     "family-family-life": {
       "big_topic": "Family and parenting",
-      "label": "Family life",
-      "label_vi": "Đời sống gia đình"
+      "label": "Family life"
     },
     "health-general": {
       "big_topic": "Health and fitness",
-      "label": "General health",
-      "label_vi": "Kiến thức sức khỏe"
+      "label": "General health"
     },
     "health-mental-health": {
       "big_topic": "Health and fitness",
-      "label": "Mental health",
-      "label_vi": "Sức khỏe tinh thần"
+      "label": "Mental health"
     },
     "health-nutrition": {
       "big_topic": "Health and fitness",
-      "label": "Nutrition",
-      "label_vi": "Dinh dưỡng"
+      "label": "Nutrition"
     },
     "health-weight-management": {
       "big_topic": "Health and fitness",
-      "label": "Weight management",
-      "label_vi": "Quản lý cân nặng"
+      "label": "Weight management"
     },
     "health-fitness": {
       "big_topic": "Health and fitness",
-      "label": "Fitness",
-      "label_vi": "Tập luyện thể chất"
+      "label": "Fitness"
     },
     "health-strength-training": {
       "big_topic": "Health and fitness",
-      "label": "Strength training",
-      "label_vi": "Tập sức mạnh"
+      "label": "Strength training"
     },
     "health-running": {
       "big_topic": "Health and fitness",
-      "label": "Running",
-      "label_vi": "Chạy bộ"
+      "label": "Running"
     },
     "health-yoga": {
       "big_topic": "Health and fitness",
-      "label": "Yoga",
-      "label_vi": "Yoga"
+      "label": "Yoga"
     },
     "health-mobility": {
       "big_topic": "Health and fitness",
-      "label": "Mobility",
-      "label_vi": "Độ linh hoạt và vận động"
+      "label": "Mobility"
     },
     "health-sports-training": {
       "big_topic": "Health and fitness",
-      "label": "Sports training",
-      "label_vi": "Huấn luyện thể thao"
+      "label": "Sports training"
     },
     "health-sleep": {
       "big_topic": "Health and fitness",
-      "label": "Sleep",
-      "label_vi": "Giấc ngủ"
+      "label": "Sleep"
     },
     "health-womens-health": {
       "big_topic": "Health and fitness",
-      "label": "Women's health",
-      "label_vi": "Sức khỏe phụ nữ"
+      "label": "Women's health"
     },
     "health-mens-health": {
       "big_topic": "Health and fitness",
-      "label": "Men's health",
-      "label_vi": "Sức khỏe nam giới"
+      "label": "Men's health"
     },
     "health-skincare-health": {
       "big_topic": "Health and fitness",
-      "label": "Skin health",
-      "label_vi": "Da liễu và chăm sóc da"
+      "label": "Skin health"
     },
     "health-medical-education": {
       "big_topic": "Health and fitness",
-      "label": "Medical education",
-      "label_vi": "Kiến thức y khoa"
+      "label": "Medical education"
     },
     "health-rehabilitation": {
       "big_topic": "Health and fitness",
-      "label": "Rehabilitation",
-      "label_vi": "Phục hồi chức năng"
+      "label": "Rehabilitation"
     },
     "beauty-skincare": {
       "big_topic": "Beauty and fashion",
-      "label": "Skincare",
-      "label_vi": "Chăm sóc da"
+      "label": "Skincare"
     },
     "beauty-makeup": {
       "big_topic": "Beauty and fashion",
-      "label": "Makeup",
-      "label_vi": "Trang điểm"
+      "label": "Makeup"
     },
     "beauty-hair": {
       "big_topic": "Beauty and fashion",
-      "label": "Hair",
-      "label_vi": "Tóc"
+      "label": "Hair"
     },
     "beauty-nails": {
       "big_topic": "Beauty and fashion",
-      "label": "Nails",
-      "label_vi": "Móng"
+      "label": "Nails"
     },
     "beauty-fragrance": {
       "big_topic": "Beauty and fashion",
-      "label": "Fragrance",
-      "label_vi": "Nước hoa"
+      "label": "Fragrance"
     },
     "fashion-outfits": {
       "big_topic": "Beauty and fashion",
-      "label": "Outfit styling",
-      "label_vi": "Phối đồ"
+      "label": "Outfit styling"
     },
     "fashion-streetwear": {
       "big_topic": "Beauty and fashion",
-      "label": "Streetwear",
-      "label_vi": "Streetwear"
+      "label": "Streetwear"
     },
     "fashion-luxury": {
       "big_topic": "Beauty and fashion",
-      "label": "Luxury fashion",
-      "label_vi": "Thời trang cao cấp"
+      "label": "Luxury fashion"
     },
     "fashion-modest": {
       "big_topic": "Beauty and fashion",
-      "label": "Modest fashion",
-      "label_vi": "Thời trang kín đáo"
+      "label": "Modest fashion"
     },
     "fashion-menswear": {
       "big_topic": "Beauty and fashion",
-      "label": "Menswear",
-      "label_vi": "Thời trang nam"
+      "label": "Menswear"
     },
     "fashion-womenswear": {
       "big_topic": "Beauty and fashion",
-      "label": "Womenswear",
-      "label_vi": "Thời trang nữ"
+      "label": "Womenswear"
     },
     "fashion-accessories": {
       "big_topic": "Beauty and fashion",
-      "label": "Accessories",
-      "label_vi": "Phụ kiện"
+      "label": "Accessories"
     },
     "fashion-sustainable": {
       "big_topic": "Beauty and fashion",
-      "label": "Sustainable fashion",
-      "label_vi": "Thời trang bền vững"
+      "label": "Sustainable fashion"
     },
     "food-home-cooking": {
       "big_topic": "Food and cooking",
-      "label": "Home cooking",
-      "label_vi": "Nấu ăn gia đình"
+      "label": "Home cooking"
     },
     "food-recipes": {
       "big_topic": "Food and cooking",
-      "label": "Recipes",
-      "label_vi": "Công thức món ăn"
+      "label": "Recipes"
     },
     "food-baking": {
       "big_topic": "Food and cooking",
-      "label": "Baking",
-      "label_vi": "Làm bánh"
+      "label": "Baking"
     },
     "food-desserts": {
       "big_topic": "Food and cooking",
-      "label": "Desserts",
-      "label_vi": "Món tráng miệng"
+      "label": "Desserts"
     },
     "food-vegetarian": {
       "big_topic": "Food and cooking",
-      "label": "Vegetarian food",
-      "label_vi": "Ăn chay"
+      "label": "Vegetarian food"
     },
     "food-healthy-food": {
       "big_topic": "Food and cooking",
-      "label": "Healthy food",
-      "label_vi": "Ăn uống lành mạnh"
+      "label": "Healthy food"
     },
     "food-street-food": {
       "big_topic": "Food and cooking",
-      "label": "Street food",
-      "label_vi": "Ẩm thực đường phố"
+      "label": "Street food"
     },
     "food-restaurant-reviews": {
       "big_topic": "Food and cooking",
-      "label": "Restaurant reviews",
-      "label_vi": "Review nhà hàng"
+      "label": "Restaurant reviews"
     },
     "food-local-cuisine": {
       "big_topic": "Food and cooking",
-      "label": "Local cuisine",
-      "label_vi": "Ẩm thực địa phương"
+      "label": "Local cuisine"
     },
     "food-international-cuisine": {
       "big_topic": "Food and cooking",
-      "label": "International cuisine",
-      "label_vi": "Ẩm thực quốc tế"
+      "label": "International cuisine"
     },
     "food-coffee": {
       "big_topic": "Food and cooking",
-      "label": "Coffee",
-      "label_vi": "Cà phê"
+      "label": "Coffee"
     },
     "food-drinks": {
       "big_topic": "Food and cooking",
-      "label": "Drinks",
-      "label_vi": "Đồ uống"
+      "label": "Drinks"
     },
     "travel-travel-guide": {
       "big_topic": "Travel and culture",
-      "label": "Travel guides",
-      "label_vi": "Hướng dẫn du lịch"
+      "label": "Travel guides"
     },
     "travel-budget-travel": {
       "big_topic": "Travel and culture",
-      "label": "Budget travel",
-      "label_vi": "Du lịch tiết kiệm"
+      "label": "Budget travel"
     },
     "travel-luxury-travel": {
       "big_topic": "Travel and culture",
-      "label": "Luxury travel",
-      "label_vi": "Du lịch cao cấp"
+      "label": "Luxury travel"
     },
     "travel-backpacking": {
       "big_topic": "Travel and culture",
-      "label": "Backpacking",
-      "label_vi": "Du lịch bụi"
+      "label": "Backpacking"
     },
     "travel-family-travel": {
       "big_topic": "Travel and culture",
-      "label": "Family travel",
-      "label_vi": "Du lịch gia đình"
+      "label": "Family travel"
     },
     "travel-food-travel": {
       "big_topic": "Travel and culture",
-      "label": "Food travel",
-      "label_vi": "Du lịch ẩm thực"
+      "label": "Food travel"
     },
     "travel-hotels": {
       "big_topic": "Travel and culture",
-      "label": "Hotels and accommodation",
-      "label_vi": "Khách sạn và lưu trú"
+      "label": "Hotels and accommodation"
     },
     "travel-flights": {
       "big_topic": "Travel and culture",
-      "label": "Flights",
-      "label_vi": "Máy bay và chuyến bay"
+      "label": "Flights"
     },
     "travel-local-exploration": {
       "big_topic": "Travel and culture",
-      "label": "Local exploration",
-      "label_vi": "Khám phá địa phương"
+      "label": "Local exploration"
     },
     "culture-local-culture": {
       "big_topic": "Travel and culture",
-      "label": "Local culture",
-      "label_vi": "Văn hóa địa phương"
+      "label": "Local culture"
     },
     "culture-history": {
       "big_topic": "Travel and culture",
-      "label": "History",
-      "label_vi": "Lịch sử"
+      "label": "History"
     },
     "culture-traditions": {
       "big_topic": "Travel and culture",
-      "label": "Traditions",
-      "label_vi": "Phong tục và truyền thống"
+      "label": "Traditions"
     },
     "culture-language-culture": {
       "big_topic": "Travel and culture",
-      "label": "Language and culture",
-      "label_vi": "Ngôn ngữ và văn hóa"
+      "label": "Language and culture"
     },
     "lifestyle-daily-life": {
       "big_topic": "Home and lifestyle",
-      "label": "Daily life",
-      "label_vi": "Đời sống thường ngày"
+      "label": "Daily life"
     },
     "lifestyle-minimalism": {
       "big_topic": "Home and lifestyle",
-      "label": "Minimalism",
-      "label_vi": "Tối giản"
+      "label": "Minimalism"
     },
     "lifestyle-luxury-life": {
       "big_topic": "Home and lifestyle",
-      "label": "Luxury lifestyle",
-      "label_vi": "Lối sống cao cấp"
+      "label": "Luxury lifestyle"
     },
     "lifestyle-self-care": {
       "big_topic": "Home and lifestyle",
-      "label": "Self-care",
-      "label_vi": "Chăm sóc bản thân"
+      "label": "Self-care"
     },
     "lifestyle-motivation": {
       "big_topic": "Home and lifestyle",
-      "label": "Motivation",
-      "label_vi": "Động lực sống"
+      "label": "Motivation"
     },
     "lifestyle-home-organization": {
       "big_topic": "Home and lifestyle",
-      "label": "Home organization",
-      "label_vi": "Sắp xếp nhà cửa"
+      "label": "Home organization"
     },
     "home-interior": {
       "big_topic": "Home and lifestyle",
-      "label": "Interior design",
-      "label_vi": "Nội thất"
+      "label": "Interior design"
     },
     "home-decoration": {
       "big_topic": "Home and lifestyle",
-      "label": "Home decoration",
-      "label_vi": "Trang trí nhà"
+      "label": "Home decoration"
     },
     "home-diy": {
       "big_topic": "Home and lifestyle",
-      "label": "DIY",
-      "label_vi": "Tự làm đồ"
+      "label": "DIY"
     },
     "home-gardening": {
       "big_topic": "Home and lifestyle",
-      "label": "Gardening",
-      "label_vi": "Làm vườn"
+      "label": "Gardening"
     },
     "home-renting": {
       "big_topic": "Home and lifestyle",
-      "label": "Renting",
-      "label_vi": "Thuê nhà"
+      "label": "Renting"
     },
     "home-home-buying": {
       "big_topic": "Home and lifestyle",
-      "label": "Home buying",
-      "label_vi": "Mua nhà"
+      "label": "Home buying"
     },
     "home-renovation": {
       "big_topic": "Home and lifestyle",
-      "label": "Renovation",
-      "label_vi": "Cải tạo nhà"
+      "label": "Renovation"
     },
     "personal-daily-life": {
       "big_topic": "Personal content",
-      "label": "Personal life",
-      "label_vi": "Đời sống cá nhân"
+      "label": "Personal life"
     },
     "personal-vlog": {
       "big_topic": "Personal content",
-      "label": "Personal vlog",
-      "label_vi": "Vlog cá nhân"
+      "label": "Personal vlog"
     },
     "personal-mixed-content": {
       "big_topic": "Personal content",
-      "label": "Mixed personal content",
-      "label_vi": "Nội dung cá nhân đa dạng"
+      "label": "Mixed personal content"
     },
     "personal-fashion-life": {
       "big_topic": "Personal content",
-      "label": "Personal style",
-      "label_vi": "Phong cách cá nhân"
+      "label": "Personal style"
     },
     "auto-cars": {
       "big_topic": "Automotive and mobility",
-      "label": "Cars",
-      "label_vi": "Ô tô"
+      "label": "Cars"
     },
     "auto-motorcycles": {
       "big_topic": "Automotive and mobility",
-      "label": "Motorcycles",
-      "label_vi": "Xe máy"
+      "label": "Motorcycles"
     },
     "auto-electric-vehicles": {
       "big_topic": "Automotive and mobility",
-      "label": "Electric vehicles",
-      "label_vi": "Xe điện"
+      "label": "Electric vehicles"
     },
     "auto-car-reviews": {
       "big_topic": "Automotive and mobility",
-      "label": "Car reviews",
-      "label_vi": "Review ô tô"
+      "label": "Car reviews"
     },
     "auto-motorcycle-reviews": {
       "big_topic": "Automotive and mobility",
-      "label": "Motorcycle reviews",
-      "label_vi": "Review xe máy"
+      "label": "Motorcycle reviews"
     },
     "auto-maintenance": {
       "big_topic": "Automotive and mobility",
-      "label": "Vehicle maintenance",
-      "label_vi": "Bảo dưỡng xe"
+      "label": "Vehicle maintenance"
     },
     "auto-driving-skills": {
       "big_topic": "Automotive and mobility",
-      "label": "Driving skills",
-      "label_vi": "Kỹ năng lái xe"
+      "label": "Driving skills"
     },
     "auto-motorsport": {
       "big_topic": "Automotive and mobility",
-      "label": "Motorsport",
-      "label_vi": "Đua xe"
+      "label": "Motorsport"
     },
     "mobility-public-transport": {
       "big_topic": "Automotive and mobility",
-      "label": "Public transport",
-      "label_vi": "Giao thông công cộng"
+      "label": "Public transport"
     },
     "mobility-cycling": {
       "big_topic": "Automotive and mobility",
-      "label": "Cycling",
-      "label_vi": "Xe đạp"
+      "label": "Cycling"
     },
     "science-general": {
       "big_topic": "Science and knowledge",
-      "label": "Science",
-      "label_vi": "Khoa học"
+      "label": "Science"
     },
     "science-physics": {
       "big_topic": "Science and knowledge",
-      "label": "Physics",
-      "label_vi": "Vật lý"
+      "label": "Physics"
     },
     "science-chemistry": {
       "big_topic": "Science and knowledge",
-      "label": "Chemistry",
-      "label_vi": "Hóa học"
+      "label": "Chemistry"
     },
     "science-biology": {
       "big_topic": "Science and knowledge",
-      "label": "Biology",
-      "label_vi": "Sinh học"
+      "label": "Biology"
     },
     "science-space": {
       "big_topic": "Science and knowledge",
-      "label": "Space",
-      "label_vi": "Vũ trụ"
+      "label": "Space"
     },
     "science-environment": {
       "big_topic": "Science and knowledge",
-      "label": "Environment",
-      "label_vi": "Môi trường"
+      "label": "Environment"
     },
     "science-climate": {
       "big_topic": "Science and knowledge",
-      "label": "Climate",
-      "label_vi": "Khí hậu"
+      "label": "Climate"
     },
     "science-psychology": {
       "big_topic": "Science and knowledge",
-      "label": "Psychology science",
-      "label_vi": "Khoa học tâm lý"
+      "label": "Psychology science"
     },
     "science-history-research": {
       "big_topic": "Science and knowledge",
-      "label": "History research",
-      "label_vi": "Nghiên cứu lịch sử"
+      "label": "History research"
     },
     "knowledge-facts": {
       "big_topic": "Science and knowledge",
-      "label": "General knowledge",
-      "label_vi": "Kiến thức tổng hợp"
+      "label": "General knowledge"
     },
     "knowledge-explainers": {
       "big_topic": "Science and knowledge",
-      "label": "Explainers",
-      "label_vi": "Giải thích vấn đề"
+      "label": "Explainers"
     },
     "knowledge-books": {
       "big_topic": "Science and knowledge",
-      "label": "Books and reading",
-      "label_vi": "Sách và đọc sách"
+      "label": "Books and reading"
     },
     "news-local-news": {
       "big_topic": "News and society",
-      "label": "Local news",
-      "label_vi": "Tin địa phương"
+      "label": "Local news"
     },
     "news-national-news": {
       "big_topic": "News and society",
-      "label": "National news",
-      "label_vi": "Tin trong nước"
+      "label": "National news"
     },
     "news-international-news": {
       "big_topic": "News and society",
-      "label": "International news",
-      "label_vi": "Tin quốc tế"
+      "label": "International news"
     },
     "news-politics": {
       "big_topic": "News and society",
-      "label": "Politics",
-      "label_vi": "Chính trị"
+      "label": "Politics"
     },
     "news-economy": {
       "big_topic": "News and society",
-      "label": "Economy and society",
-      "label_vi": "Kinh tế và xã hội"
+      "label": "Economy and society"
     },
     "news-technology-news": {
       "big_topic": "News and society",
-      "label": "Technology news",
-      "label_vi": "Tin công nghệ"
+      "label": "Technology news"
     },
     "news-entertainment-news": {
       "big_topic": "News and society",
-      "label": "Entertainment news",
-      "label_vi": "Tin giải trí"
+      "label": "Entertainment news"
     },
     "society-social-issues": {
       "big_topic": "News and society",
-      "label": "Social issues",
-      "label_vi": "Vấn đề xã hội"
+      "label": "Social issues"
     },
     "society-law": {
       "big_topic": "News and society",
-      "label": "Law",
-      "label_vi": "Pháp luật"
+      "label": "Law"
     },
     "society-public-services": {
       "big_topic": "News and society",
-      "label": "Public services",
-      "label_vi": "Dịch vụ công"
+      "label": "Public services"
     },
     "society-consumer-rights": {
       "big_topic": "News and society",
-      "label": "Consumer rights",
-      "label_vi": "Quyền lợi người tiêu dùng"
+      "label": "Consumer rights"
     },
     "society-religion": {
       "big_topic": "News and society",
-      "label": "Religion",
-      "label_vi": "Tôn giáo"
+      "label": "Religion"
     },
     "society-spirituality": {
       "big_topic": "News and society",
-      "label": "Spirituality",
-      "label_vi": "Tâm linh"
+      "label": "Spirituality"
     },
     "entertainment-movies": {
       "big_topic": "Entertainment and pop culture",
-      "label": "Movies",
-      "label_vi": "Phim ảnh"
+      "label": "Movies"
     },
     "entertainment-tv-series": {
       "big_topic": "Entertainment and pop culture",
-      "label": "TV series",
-      "label_vi": "Phim truyền hình và series"
+      "label": "TV series"
     },
     "entertainment-anime": {
       "big_topic": "Entertainment and pop culture",
-      "label": "Anime",
-      "label_vi": "Anime"
+      "label": "Anime"
     },
     "entertainment-manga-comics": {
       "big_topic": "Entertainment and pop culture",
-      "label": "Manga and comics",
-      "label_vi": "Manga và truyện tranh"
+      "label": "Manga and comics"
     },
     "entertainment-celebrities": {
       "big_topic": "Entertainment and pop culture",
-      "label": "Celebrities",
-      "label_vi": "Người nổi tiếng"
+      "label": "Celebrities"
     },
     "entertainment-pop-culture": {
       "big_topic": "Entertainment and pop culture",
-      "label": "Pop culture",
-      "label_vi": "Văn hóa đại chúng"
+      "label": "Pop culture"
     },
     "entertainment-reactions": {
       "big_topic": "Entertainment and pop culture",
-      "label": "Reactions",
-      "label_vi": "Reaction"
+      "label": "Reactions"
     },
     "entertainment-comedy": {
       "big_topic": "Entertainment and pop culture",
-      "label": "Comedy",
-      "label_vi": "Hài hước"
+      "label": "Comedy"
     },
     "entertainment-skits": {
       "big_topic": "Entertainment and pop culture",
-      "label": "Skits",
-      "label_vi": "Tiểu phẩm"
+      "label": "Skits"
     },
     "entertainment-music": {
       "big_topic": "Entertainment and pop culture",
-      "label": "Music",
-      "label_vi": "Âm nhạc"
+      "label": "Music"
     },
     "entertainment-music-news": {
       "big_topic": "Entertainment and pop culture",
-      "label": "Music news",
-      "label_vi": "Tin âm nhạc"
+      "label": "Music news"
     },
     "entertainment-music-performance": {
       "big_topic": "Entertainment and pop culture",
-      "label": "Music performance",
-      "label_vi": "Biểu diễn âm nhạc"
+      "label": "Music performance"
     },
     "entertainment-dance": {
       "big_topic": "Entertainment and pop culture",
-      "label": "Dance",
-      "label_vi": "Nhảy"
+      "label": "Dance"
     },
     "gaming-gameplay": {
       "big_topic": "Gaming and esports",
-      "label": "Gameplay",
-      "label_vi": "Gameplay"
+      "label": "Gameplay"
     },
     "gaming-game-reviews": {
       "big_topic": "Gaming and esports",
-      "label": "Game reviews",
-      "label_vi": "Review game"
+      "label": "Game reviews"
     },
     "gaming-game-guides": {
       "big_topic": "Gaming and esports",
-      "label": "Game guides",
-      "label_vi": "Hướng dẫn chơi game"
+      "label": "Game guides"
     },
     "gaming-mobile-games": {
       "big_topic": "Gaming and esports",
-      "label": "Mobile games",
-      "label_vi": "Game mobile"
+      "label": "Mobile games"
     },
     "gaming-pc-games": {
       "big_topic": "Gaming and esports",
-      "label": "PC games",
-      "label_vi": "Game PC"
+      "label": "PC games"
     },
     "gaming-console-games": {
       "big_topic": "Gaming and esports",
-      "label": "Console games",
-      "label_vi": "Game console"
+      "label": "Console games"
     },
     "gaming-indie-games": {
       "big_topic": "Gaming and esports",
-      "label": "Indie games",
-      "label_vi": "Game indie"
+      "label": "Indie games"
     },
     "gaming-esports": {
       "big_topic": "Gaming and esports",
-      "label": "Esports",
-      "label_vi": "Esports"
+      "label": "Esports"
     },
     "gaming-streamers": {
       "big_topic": "Gaming and esports",
-      "label": "Gaming streamers",
-      "label_vi": "Streamer game"
+      "label": "Gaming streamers"
     },
     "gaming-game-news": {
       "big_topic": "Gaming and esports",
-      "label": "Game news",
-      "label_vi": "Tin tức game"
+      "label": "Game news"
     },
     "gaming-game-development": {
       "big_topic": "Gaming and esports",
-      "label": "Game development",
-      "label_vi": "Phát triển game"
+      "label": "Game development"
     },
     "sports-football": {
       "big_topic": "Sports",
-      "label": "Football",
-      "label_vi": "Bóng đá"
+      "label": "Football"
     },
     "sports-basketball": {
       "big_topic": "Sports",
-      "label": "Basketball",
-      "label_vi": "Bóng rổ"
+      "label": "Basketball"
     },
     "sports-volleyball": {
       "big_topic": "Sports",
-      "label": "Volleyball",
-      "label_vi": "Bóng chuyền"
+      "label": "Volleyball"
     },
     "sports-tennis": {
       "big_topic": "Sports",
-      "label": "Tennis",
-      "label_vi": "Tennis"
+      "label": "Tennis"
     },
     "sports-badminton": {
       "big_topic": "Sports",
-      "label": "Badminton",
-      "label_vi": "Cầu lông"
+      "label": "Badminton"
     },
     "sports-table-tennis": {
       "big_topic": "Sports",
-      "label": "Table tennis",
-      "label_vi": "Bóng bàn"
+      "label": "Table tennis"
     },
     "sports-boxing": {
       "big_topic": "Sports",
-      "label": "Boxing",
-      "label_vi": "Quyền anh"
+      "label": "Boxing"
     },
     "sports-martial-arts": {
       "big_topic": "Sports",
-      "label": "Martial arts",
-      "label_vi": "Võ thuật"
+      "label": "Martial arts"
     },
     "sports-swimming": {
       "big_topic": "Sports",
-      "label": "Swimming",
-      "label_vi": "Bơi lội"
+      "label": "Swimming"
     },
     "sports-cycling": {
       "big_topic": "Sports",
-      "label": "Sports cycling",
-      "label_vi": "Đạp xe thể thao"
+      "label": "Sports cycling"
     },
     "sports-running": {
       "big_topic": "Sports",
-      "label": "Running sports",
-      "label_vi": "Chạy bộ thể thao"
+      "label": "Running sports"
     },
     "sports-golf": {
       "big_topic": "Sports",
-      "label": "Golf",
-      "label_vi": "Golf"
+      "label": "Golf"
     },
     "sports-fitness-sports": {
       "big_topic": "Sports",
-      "label": "Fitness sports",
-      "label_vi": "Thể thao thể hình"
+      "label": "Fitness sports"
     },
     "sports-sports-news": {
       "big_topic": "Sports",
-      "label": "Sports news",
-      "label_vi": "Tin thể thao"
+      "label": "Sports news"
     },
     "sports-coaching": {
       "big_topic": "Sports",
-      "label": "Sports coaching",
-      "label_vi": "Huấn luyện thể thao"
+      "label": "Sports coaching"
     },
     "creative-photography": {
       "big_topic": "Arts and creative work",
-      "label": "Photography",
-      "label_vi": "Nhiếp ảnh"
+      "label": "Photography"
     },
     "creative-videography": {
       "big_topic": "Arts and creative work",
-      "label": "Videography",
-      "label_vi": "Quay video"
+      "label": "Videography"
     },
     "creative-video-editing": {
       "big_topic": "Arts and creative work",
-      "label": "Video editing",
-      "label_vi": "Dựng video"
+      "label": "Video editing"
     },
     "creative-film-making": {
       "big_topic": "Arts and creative work",
-      "label": "Filmmaking",
-      "label_vi": "Làm phim"
+      "label": "Filmmaking"
     },
     "creative-design": {
       "big_topic": "Arts and creative work",
-      "label": "Design",
-      "label_vi": "Thiết kế"
+      "label": "Design"
     },
     "creative-graphic-design": {
       "big_topic": "Arts and creative work",
-      "label": "Graphic design",
-      "label_vi": "Thiết kế đồ họa"
+      "label": "Graphic design"
     },
     "creative-ux-ui": {
       "big_topic": "Arts and creative work",
-      "label": "UX/UI",
-      "label_vi": "UX/UI"
+      "label": "UX/UI"
     },
     "creative-illustration": {
       "big_topic": "Arts and creative work",
-      "label": "Illustration",
-      "label_vi": "Minh họa"
+      "label": "Illustration"
     },
     "creative-drawing": {
       "big_topic": "Arts and creative work",
-      "label": "Drawing",
-      "label_vi": "Vẽ"
+      "label": "Drawing"
     },
     "creative-painting": {
       "big_topic": "Arts and creative work",
-      "label": "Painting",
-      "label_vi": "Hội họa"
+      "label": "Painting"
     },
     "creative-writing": {
       "big_topic": "Arts and creative work",
-      "label": "Creative writing",
-      "label_vi": "Viết sáng tạo"
+      "label": "Creative writing"
     },
     "creative-poetry": {
       "big_topic": "Arts and creative work",
-      "label": "Poetry",
-      "label_vi": "Thơ"
+      "label": "Poetry"
     },
     "creative-crafts": {
       "big_topic": "Arts and creative work",
-      "label": "Crafts",
-      "label_vi": "Đồ thủ công"
+      "label": "Crafts"
     },
     "pets-dogs": {
       "big_topic": "Pets and nature",
-      "label": "Dogs",
-      "label_vi": "Chó"
+      "label": "Dogs"
     },
     "pets-cats": {
       "big_topic": "Pets and nature",
-      "label": "Cats",
-      "label_vi": "Mèo"
+      "label": "Cats"
     },
     "pets-aquarium": {
       "big_topic": "Pets and nature",
-      "label": "Aquarium",
-      "label_vi": "Cá cảnh"
+      "label": "Aquarium"
     },
     "pets-birds": {
       "big_topic": "Pets and nature",
-      "label": "Birds",
-      "label_vi": "Chim cảnh"
+      "label": "Birds"
     },
     "pets-exotic-pets": {
       "big_topic": "Pets and nature",
-      "label": "Exotic pets",
-      "label_vi": "Thú nuôi đặc biệt"
+      "label": "Exotic pets"
     },
     "pets-pet-care": {
       "big_topic": "Pets and nature",
-      "label": "Pet care",
-      "label_vi": "Chăm sóc thú cưng"
+      "label": "Pet care"
     },
     "nature-wildlife": {
       "big_topic": "Pets and nature",
-      "label": "Wildlife",
-      "label_vi": "Động vật hoang dã"
+      "label": "Wildlife"
     },
     "nature-plants": {
       "big_topic": "Pets and nature",
-      "label": "Plants",
-      "label_vi": "Cây cối"
+      "label": "Plants"
     },
     "nature-outdoors": {
       "big_topic": "Pets and nature",
-      "label": "Outdoors",
-      "label_vi": "Hoạt động ngoài trời"
+      "label": "Outdoors"
     },
     "nature-fishing": {
       "big_topic": "Pets and nature",
-      "label": "Fishing",
-      "label_vi": "Câu cá"
+      "label": "Fishing"
     },
     "nature-camping": {
       "big_topic": "Pets and nature",
-      "label": "Camping",
-      "label_vi": "Cắm trại"
+      "label": "Camping"
     },
     "hobby-books": {
       "big_topic": "Hobbies and collections",
-      "label": "Book collecting",
-      "label_vi": "Sưu tầm sách"
+      "label": "Book collecting"
     },
     "hobby-coins": {
       "big_topic": "Hobbies and collections",
-      "label": "Coin collecting",
-      "label_vi": "Sưu tầm tiền xu"
+      "label": "Coin collecting"
     },
     "hobby-toys": {
       "big_topic": "Hobbies and collections",
-      "label": "Toys and models",
-      "label_vi": "Đồ chơi và mô hình"
+      "label": "Toys and models"
     },
     "hobby-lego": {
       "big_topic": "Hobbies and collections",
-      "label": "LEGO",
-      "label_vi": "LEGO"
+      "label": "LEGO"
     },
     "hobby-cooking": {
       "big_topic": "Hobbies and collections",
-      "label": "Cooking hobby",
-      "label_vi": "Sở thích nấu ăn"
+      "label": "Cooking hobby"
     },
     "hobby-gardening": {
       "big_topic": "Hobbies and collections",
-      "label": "Gardening hobby",
-      "label_vi": "Sở thích làm vườn"
+      "label": "Gardening hobby"
     },
     "hobby-handicraft": {
       "big_topic": "Hobbies and collections",
-      "label": "Handicraft",
-      "label_vi": "Đồ handmade"
+      "label": "Handicraft"
     },
     "hobby-music-instruments": {
       "big_topic": "Hobbies and collections",
-      "label": "Musical instruments",
-      "label_vi": "Nhạc cụ"
+      "label": "Musical instruments"
     },
     "hobby-drawing": {
       "big_topic": "Hobbies and collections",
-      "label": "Drawing hobby",
-      "label_vi": "Sở thích vẽ"
+      "label": "Drawing hobby"
     },
     "hobby-puzzles": {
       "big_topic": "Hobbies and collections",
-      "label": "Puzzles",
-      "label_vi": "Puzzle và câu đố"
+      "label": "Puzzles"
     },
     "hobby-magic": {
       "big_topic": "Hobbies and collections",
-      "label": "Magic",
-      "label_vi": "Ảo thuật"
+      "label": "Magic"
     },
     "hobby-collectibles": {
       "big_topic": "Hobbies and collections",
-      "label": "Collectibles",
-      "label_vi": "Đồ sưu tầm"
+      "label": "Collectibles"
     },
     "shopping-product-reviews": {
       "big_topic": "Shopping and product reviews",
-      "label": "Product reviews",
-      "label_vi": "Review sản phẩm"
+      "label": "Product reviews"
     },
     "shopping-comparison": {
       "big_topic": "Shopping and product reviews",
-      "label": "Product comparisons",
-      "label_vi": "So sánh sản phẩm"
+      "label": "Product comparisons"
     },
     "shopping-deals": {
       "big_topic": "Shopping and product reviews",
-      "label": "Deals and discounts",
-      "label_vi": "Săn sale"
+      "label": "Deals and discounts"
     },
     "shopping-beauty-products": {
       "big_topic": "Shopping and product reviews",
-      "label": "Beauty products",
-      "label_vi": "Mỹ phẩm"
+      "label": "Beauty products"
     },
     "shopping-tech-products": {
       "big_topic": "Shopping and product reviews",
-      "label": "Tech products",
-      "label_vi": "Đồ công nghệ"
+      "label": "Tech products"
     },
     "shopping-home-products": {
       "big_topic": "Shopping and product reviews",
-      "label": "Home products",
-      "label_vi": "Đồ gia dụng"
+      "label": "Home products"
     },
     "shopping-fashion-products": {
       "big_topic": "Shopping and product reviews",
-      "label": "Fashion shopping",
-      "label_vi": "Thời trang mua sắm"
+      "label": "Fashion shopping"
     },
     "shopping-food-products": {
       "big_topic": "Shopping and product reviews",
-      "label": "Packaged food",
-      "label_vi": "Thực phẩm đóng gói"
+      "label": "Packaged food"
     },
     "shopping-live-commerce": {
       "big_topic": "Shopping and product reviews",
-      "label": "Live commerce",
-      "label_vi": "Bán hàng livestream"
+      "label": "Live commerce"
     },
     "industry-healthcare": {
       "big_topic": "Professional and industry topics",
-      "label": "Healthcare industry",
-      "label_vi": "Ngành y tế"
+      "label": "Healthcare industry"
     },
     "industry-education": {
       "big_topic": "Professional and industry topics",
-      "label": "Education industry",
-      "label_vi": "Ngành giáo dục"
+      "label": "Education industry"
     },
     "industry-technology": {
       "big_topic": "Professional and industry topics",
-      "label": "Technology industry",
-      "label_vi": "Ngành công nghệ"
+      "label": "Technology industry"
     },
     "industry-finance": {
       "big_topic": "Professional and industry topics",
-      "label": "Finance industry",
-      "label_vi": "Ngành tài chính"
+      "label": "Finance industry"
     },
     "industry-retail": {
       "big_topic": "Professional and industry topics",
-      "label": "Retail industry",
-      "label_vi": "Ngành bán lẻ"
+      "label": "Retail industry"
     },
     "industry-hospitality": {
       "big_topic": "Professional and industry topics",
-      "label": "Hospitality industry",
-      "label_vi": "Ngành lưu trú và dịch vụ"
+      "label": "Hospitality industry"
     },
     "industry-construction": {
       "big_topic": "Professional and industry topics",
-      "label": "Construction",
-      "label_vi": "Xây dựng"
+      "label": "Construction"
     },
     "industry-manufacturing": {
       "big_topic": "Professional and industry topics",
-      "label": "Manufacturing",
-      "label_vi": "Sản xuất"
+      "label": "Manufacturing"
     },
     "industry-energy": {
       "big_topic": "Professional and industry topics",
-      "label": "Energy",
-      "label_vi": "Năng lượng"
+      "label": "Energy"
     },
     "industry-transportation": {
       "big_topic": "Professional and industry topics",
-      "label": "Transportation",
-      "label_vi": "Vận tải"
+      "label": "Transportation"
     },
     "industry-media": {
       "big_topic": "Professional and industry topics",
-      "label": "Media industry",
-      "label_vi": "Truyền thông"
+      "label": "Media industry"
     },
     "industry-fashion": {
       "big_topic": "Professional and industry topics",
-      "label": "Fashion industry",
-      "label_vi": "Ngành thời trang"
+      "label": "Fashion industry"
     },
     "growth-personal-development": {
       "big_topic": "Faith, values and personal growth",
-      "label": "Personal development",
-      "label_vi": "Phát triển bản thân"
+      "label": "Personal development"
     },
     "growth-mindfulness": {
       "big_topic": "Faith, values and personal growth",
-      "label": "Mindfulness",
-      "label_vi": "Chánh niệm"
+      "label": "Mindfulness"
     },
     "growth-meditation": {
       "big_topic": "Faith, values and personal growth",
-      "label": "Meditation",
-      "label_vi": "Thiền"
+      "label": "Meditation"
     },
     "growth-spirituality": {
       "big_topic": "Faith, values and personal growth",
-      "label": "Spirituality",
-      "label_vi": "Phát triển tinh thần"
+      "label": "Spirituality"
     },
     "values-ethics": {
       "big_topic": "Faith, values and personal growth",
-      "label": "Ethics and values",
-      "label_vi": "Đạo đức và giá trị sống"
+      "label": "Ethics and values"
     },
     "faith-religion": {
       "big_topic": "Faith, values and personal growth",
-      "label": "Faith and religion",
-      "label_vi": "Tôn giáo và đức tin"
+      "label": "Faith and religion"
     },
     "mature-adult-relationships": {
       "big_topic": "Mature and sensitive content",
-      "label": "Adult relationships",
-      "label_vi": "Quan hệ người trưởng thành"
+      "label": "Adult relationships"
     },
     "mature-sex-education": {
       "big_topic": "Mature and sensitive content",
-      "label": "Sex education",
-      "label_vi": "Giáo dục giới tính"
+      "label": "Sex education"
     },
     "mature-consent": {
       "big_topic": "Mature and sensitive content",
-      "label": "Consent and safety",
-      "label_vi": "Đồng thuận và an toàn"
+      "label": "Consent and safety"
     },
     "mature-violence-awareness": {
       "big_topic": "Mature and sensitive content",
-      "label": "Violence awareness",
-      "label_vi": "Nhận thức về bạo lực"
+      "label": "Violence awareness"
     },
     "mature-recovery": {
       "big_topic": "Mature and sensitive content",
-      "label": "Recovery",
-      "label_vi": "Phục hồi sau nghiện hoặc bạo lực"
+      "label": "Recovery"
     },
     "technology-crypto-web3": {
       "big_topic": "Technology and AI",
-      "label": "Crypto and Web3",
-      "label_vi": "Crypto và Web3"
+      "label": "Crypto and Web3"
     },
     "creative-3d": {
       "big_topic": "Arts and creative work",
-      "label": "3D",
-      "label_vi": "3D"
+      "label": "3D"
     }
   }
 }

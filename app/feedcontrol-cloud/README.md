@@ -32,8 +32,9 @@ Every internal endpoint requires `x-api-secret: <INTERNAL_API_SECRET>` or `Autho
 - `GET /api/targets`: returns crawl targets with `profile_url`, `topic_name`, `thread_id`, and `platform`.
 - `GET /api/history`: returns sent post IDs.
 - `POST /api/sync`: accepts sent and failed delivery records from the runner. Successful records are written to `Sent_History`; all delivery records are written to `Delivery_Status`.
-- `GET/POST /api/catalog/*`: authenticated account intake, assessment review,
-  pool status, discovery policies and lifecycle checks.
+- `GET/POST /api/catalog/*`: authenticated manual account intake, assessment review,
+  pool status and lifecycle checks.
+- `GET/POST /api/recommendations/*`: authenticated `/find_new` recommendations, taste-profile sync, and `/discovery` schedule claims.
 
 ## Telegram Admin Commands
 
@@ -45,21 +46,32 @@ Commands are accepted only from `ADMIN_USER_ID` in private chat with the bot.
 /add_link
 /del_link [profile_link]
 /list_links
+/find_new [description]
+/discovery
+/profile
 /review_accounts
 /pools
-/intake <shared-link>
-/discover <platform> <language> <topic-id> <keywords> [--review]
-/label <review-id> <languages> <topic-ids>
+/intake [--recheck] [shared-link]
 /pool_status
+/cancel
 ```
 
-`/add_topic` and `/add_link` use inline confirmation buttons. `/del_topic` and `/del_link`
-show a paginated inline keyboard when no argument is supplied; after opening that flow, the
-admin can also send the topic name or link as plain text to delete it immediately.
+`/add_topic`, `/add_link`, and `/intake` use interactive follow-up prompts with inline
+confirmation buttons (and `/intake` previews fresh vs. recheckable duplicate links).
+`/del_topic` and `/del_link` show a paginated inline keyboard when no argument is supplied;
+after opening that flow, the admin can also send the topic name or link as plain text to
+delete it immediately. `/profile` inspects the current Taste Profile built from local
+Video Warehouse videos and saved/approved accounts (overview, video stats breakdown,
+source accounts, and on-demand rebuild trigger). Manual `/label` is omitted from the
+slash-command menu in favor of AI auto-labeling, while tapping **Label** on a review card
+or typing `/label <review-id> <languages> <topic-ids>` remains supported as a fallback.
 
-Discovery candidates require human review by default. Content quality is not
-automatically judged; `--auto` remains reserved for a future policy after a
-validated quality rubric exists.
+Account intake is currently manual: send a profile or video URL directly in private chat
+(with a one-tap **Recheck** button on duplicate replies) or run `/intake` to preview and
+confirm before queueing a Level 2 deep creator/audience/style check. Autonomous keyword
+discovery (`/discover` and `/api/catalog/discovery*`) is retained dormant and paused by
+default; set `ENABLE_ACCOUNT_DISCOVERY=1` on both Worker and runner only when explicitly
+re-enabling it.
 
 ## Development Setup
 
