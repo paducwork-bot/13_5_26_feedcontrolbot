@@ -1,8 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export const INITIAL_OPEN_RANGE_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB for fast first-frame & preload
-export const DEFAULT_OPEN_RANGE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB for steady streaming
+export const LARGE_VIDEO_THRESHOLD_BYTES = 30 * 1024 * 1024; // 30 MiB
+export const INITIAL_OPEN_RANGE_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB: served from RAM head cache in <1ms without upload bufferbloat on fast swipes
+export const LARGE_INITIAL_OPEN_RANGE_CHUNK_BYTES = 3 * 1024 * 1024; // 3 MiB for >30 MiB videos (covers moov + first GOP quickly)
+export const DEFAULT_OPEN_RANGE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB steady streaming balances throughput vs instant swipe cancellation
+export const LARGE_OPEN_RANGE_CHUNK_BYTES = 6 * 1024 * 1024; // 6 MiB steady streaming for long 1080p/4K videos
+
+export const MEDIA_HEAD_CACHE_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB RAM LRU for hot video heads & posters
+export const MEDIA_HEAD_SLICE_BYTES = 2 * 1024 * 1024; // Cache first 2 MiB of hot video/audio files for instant 0-syscall starts
+export const STATIC_MEDIA_CACHE_MAX_FILE_BYTES = 512 * 1024; // Cache full posters/slide images <= 512 KiB in RAM
 
 export type ByteRangeResult =
   | { kind: "full" }
@@ -12,11 +19,18 @@ export type ByteRangeResult =
 export function parseByteRange(
   rangeHeader: string | undefined,
   fileSize: number,
-  openChunkBytes = DEFAULT_OPEN_RANGE_CHUNK_BYTES,
-  initialChunkBytes = INITIAL_OPEN_RANGE_CHUNK_BYTES,
+  openChunkBytes?: number,
+  initialChunkBytes?: number,
 ): ByteRangeResult {
   if (!rangeHeader) return { kind: "full" };
   if (fileSize <= 0) return { kind: "invalid" };
+
+  const isLargeFile = fileSize >= LARGE_VIDEO_THRESHOLD_BYTES;
+  const effectiveOpenChunk =
+    openChunkBytes ?? (isLargeFile ? LARGE_OPEN_RANGE_CHUNK_BYTES : DEFAULT_OPEN_RANGE_CHUNK_BYTES);
+  const effectiveInitialChunk =
+    initialChunkBytes ??
+    (isLargeFile ? LARGE_INITIAL_OPEN_RANGE_CHUNK_BYTES : INITIAL_OPEN_RANGE_CHUNK_BYTES);
 
   const trimmed = rangeHeader.trim();
   if (!trimmed.startsWith("bytes=")) return { kind: "invalid" };
@@ -42,9 +56,10 @@ export function parseByteRange(
     return { kind: "invalid" };
   }
 
-  // Open-ended range: bytes=start- (use smaller initial chunk at start=0 for instant playback & preloading)
+  // Open-ended range: bytes=start- (adaptive initial chunk at start=0 for instant playback & preloading)
   if (rawEnd === "") {
-    const chunkLimit = start === 0 ? Math.min(openChunkBytes, initialChunkBytes) : openChunkBytes;
+    const chunkLimit =
+      start === 0 ? Math.min(effectiveOpenChunk, effectiveInitialChunk) : effectiveOpenChunk;
     const end = Math.min(fileSize - 1, start + chunkLimit - 1);
     return { kind: "partial", start, end };
   }
@@ -56,6 +71,120 @@ export function parseByteRange(
   }
 
   return { kind: "partial", start, end: Math.min(fileSize - 1, requestedEnd) };
+}
+
+/**
+ * RFC 7233 If-Range evaluator for strong/weak ETag matching.
+ * Returns true if the Range request should proceed (206), false if the full entity (200) must be sent.
+ */
+export function matchesIfRange(ifRangeHeader: string | undefined, etag: string): boolean {
+  if (!ifRangeHeader) return true;
+  const trimmed = ifRangeHeader.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith("W/")) return false; // Weak validators cannot satisfy If-Range per RFC 7233
+  return trimmed === etag;
+}
+
+/**
+ * Bounded LRU RAM cache for hot media head slices (first <=2 MiB of videos/audio)
+ * and small static assets (posters/images <=512 KiB). Eliminates repeated fs.open +
+ * stream setup overhead on instant-start probes, replays, and concurrent readers.
+ */
+export class MediaHeadCache {
+  private readonly maxBytes: number;
+  private readonly entries = new Map<string, Buffer>();
+  private readonly inFlight = new Map<string, Promise<Buffer | null>>();
+  private currentBytes = 0;
+
+  constructor(maxBytes = MEDIA_HEAD_CACHE_MAX_BYTES) {
+    this.maxBytes = Math.max(0, maxBytes);
+  }
+
+  get bytesUsed(): number {
+    return this.currentBytes;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.inFlight.clear();
+    this.currentBytes = 0;
+  }
+
+  getSync(key: string): Buffer | null {
+    const buf = this.entries.get(key);
+    if (!buf) return null;
+    // True LRU touch
+    this.entries.delete(key);
+    this.entries.set(key, buf);
+    return buf;
+  }
+
+  private put(key: string, buf: Buffer): void {
+    if (this.maxBytes <= 0 || buf.length === 0 || buf.length > this.maxBytes) return;
+    const prev = this.entries.get(key);
+    if (prev) {
+      this.currentBytes -= prev.length;
+      this.entries.delete(key);
+    }
+    while (this.currentBytes + buf.length > this.maxBytes && this.entries.size > 0) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.entries.get(oldestKey);
+      this.entries.delete(oldestKey);
+      if (oldest) this.currentBytes -= oldest.length;
+    }
+    this.entries.set(key, buf);
+    this.currentBytes += buf.length;
+  }
+
+  async getOrLoadHead(
+    key: string,
+    filePath: string,
+    fileSize: number,
+    maxSliceBytes: number,
+  ): Promise<Buffer | null> {
+    const cached = this.getSync(key);
+    if (cached) return cached;
+    if (this.maxBytes <= 0 || fileSize <= 0 || maxSliceBytes <= 0) return null;
+
+    const pending = this.inFlight.get(key);
+    if (pending) return pending;
+
+    const readLen = Math.min(fileSize, maxSliceBytes);
+    const loadPromise = (async (): Promise<Buffer | null> => {
+      let handle: fs.promises.FileHandle | null = null;
+      try {
+        handle = await fs.promises.open(filePath, "r");
+        const buf = Buffer.allocUnsafe(readLen);
+        let offset = 0;
+        while (offset < readLen) {
+          const { bytesRead } = await handle.read(buf, offset, readLen - offset, offset);
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+        }
+        const finalBuf = offset === readLen ? buf : buf.subarray(0, offset);
+        if (finalBuf.length > 0) {
+          this.put(key, finalBuf);
+        }
+        return finalBuf.length > 0 ? finalBuf : null;
+      } catch {
+        return null;
+      } finally {
+        await handle?.close().catch(() => undefined);
+      }
+    })();
+
+    this.inFlight.set(key, loadPromise);
+    try {
+      return await loadPromise;
+    } finally {
+      this.inFlight.delete(key);
+    }
+  }
 }
 
 const warehouseRootRealpathCache = new Map<string, string>();
@@ -78,6 +207,10 @@ export interface ResolvedWarehouseFile {
   size: number;
 }
 
+const RESOLVED_FILE_CACHE_TTL_MS = 30_000;
+const RESOLVED_FILE_CACHE_MAX = 2000;
+const resolvedFileCache = new Map<string, { value: ResolvedWarehouseFile; expiresAt: number }>();
+
 export async function resolveWarehouseFileAsync(
   warehouseDir: string,
   relpath: string,
@@ -94,6 +227,17 @@ export async function resolveWarehouseFileAsync(
   if (!candidate.startsWith(rootPrefix)) {
     return null;
   }
+
+  const cacheKey = `${normalizedRoot}\0${relpath}`;
+  const now = Date.now();
+  const cached = resolvedFileCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    // True LRU touch
+    resolvedFileCache.delete(cacheKey);
+    resolvedFileCache.set(cacheKey, cached);
+    return cached.value;
+  }
+
   try {
     const realCandidate = await fs.promises.realpath(candidate);
     if (!realCandidate.startsWith(rootPrefix)) {
@@ -101,17 +245,71 @@ export async function resolveWarehouseFileAsync(
     }
     const stat = await fs.promises.stat(realCandidate);
     if (!stat.isFile()) return null;
-    return { filePath: realCandidate, size: stat.size };
+    const value: ResolvedWarehouseFile = { filePath: realCandidate, size: stat.size };
+    if (resolvedFileCache.size >= RESOLVED_FILE_CACHE_MAX) {
+      const oldest = resolvedFileCache.keys().next().value;
+      if (oldest !== undefined) resolvedFileCache.delete(oldest);
+    }
+    resolvedFileCache.set(cacheKey, { value, expiresAt: now + RESOLVED_FILE_CACHE_TTL_MS });
+    return value;
   } catch {
+    resolvedFileCache.delete(cacheKey);
     return null;
   }
+}
+
+const syncRootRealpathCache = new Map<string, { value: string; expiresAt: number }>();
+const SYNC_DIR_SAFE_TTL_MS = 30_000;
+const SYNC_DIR_SAFE_MAX = 16_000;
+const syncSafeDirCache = new Map<string, { safe: boolean; expiresAt: number }>();
+
+function resolveWarehouseRootRealpathSync(warehouseDir: string): string | null {
+  const key = path.resolve(warehouseDir);
+  const now = Date.now();
+  const cached = syncRootRealpathCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return cached.value;
+  }
+  try {
+    const real = fs.realpathSync(key);
+    syncRootRealpathCache.set(key, { value: real, expiresAt: now + SYNC_DIR_SAFE_TTL_MS });
+    return real;
+  } catch {
+    syncRootRealpathCache.delete(key);
+    return null;
+  }
+}
+
+function isDirPathSymlinkFree(normalizedRoot: string, dirPath: string, now: number): boolean {
+  if (dirPath === normalizedRoot) return true;
+  const cached = syncSafeDirCache.get(dirPath);
+  if (cached && cached.expiresAt > now) {
+    return cached.safe;
+  }
+  const parent = path.dirname(dirPath);
+  if (parent === dirPath || !isDirPathSymlinkFree(normalizedRoot, parent, now)) {
+    return false;
+  }
+  let safe = false;
+  try {
+    const st = fs.lstatSync(dirPath);
+    safe = st.isDirectory() && !st.isSymbolicLink();
+  } catch {
+    safe = false;
+  }
+  if (syncSafeDirCache.size >= SYNC_DIR_SAFE_MAX) {
+    syncSafeDirCache.clear();
+  }
+  syncSafeDirCache.set(dirPath, { safe, expiresAt: now + SYNC_DIR_SAFE_TTL_MS });
+  return safe;
 }
 
 export function resolveWarehouseFile(warehouseDir: string, relpath: string): string | null {
   if (!relpath || path.isAbsolute(relpath) || relpath.includes("\0")) {
     return null;
   }
-  const normalizedRoot = fs.realpathSync(path.resolve(warehouseDir));
+  const normalizedRoot = resolveWarehouseRootRealpathSync(warehouseDir);
+  if (!normalizedRoot) return null;
   const candidate = path.resolve(normalizedRoot, relpath);
   const rootPrefix = normalizedRoot.endsWith(path.sep)
     ? normalizedRoot
@@ -119,8 +317,19 @@ export function resolveWarehouseFile(warehouseDir: string, relpath: string): str
   if (!candidate.startsWith(rootPrefix)) {
     return null;
   }
-  if (!fs.existsSync(candidate)) {
+  let lstat: fs.Stats;
+  try {
+    lstat = fs.lstatSync(candidate);
+  } catch {
     return null;
+  }
+  const now = Date.now();
+  if (
+    lstat.isFile() &&
+    !lstat.isSymbolicLink() &&
+    isDirPathSymlinkFree(normalizedRoot, path.dirname(candidate), now)
+  ) {
+    return candidate;
   }
   try {
     const realCandidate = fs.realpathSync(candidate);
@@ -175,29 +384,92 @@ const LANGUAGE_LABELS: Record<string, string> = {
   en: "English",
   zh: "中文",
   "zh-hans": "中文 (Giản thể)",
-  "zh-hant": "中文 (Phồn thể)",
+  "zh-hant": "中文 (Giản thể)",
   "zh-cn": "中文",
+  "zh-tw": "中文 (Giản thể)",
   ja: "日本語",
   ko: "한국어",
   fr: "Français",
   es: "Español",
   de: "Deutsch",
+  ru: "Русский",
+  th: "ไทย",
+  id: "Bahasa Indonesia",
+  pt: "Português",
+  it: "Italiano",
+  ar: "العربية",
+  hi: "हिन्दी",
 };
 
-export function parseSubtitleMeta(relpath: string): { lang: string; label: string } {
+const ISO3_TO_ISO2: Record<string, string> = {
+  eng: "en",
+  vie: "vi",
+  cmn: "zh",
+  zho: "zh",
+  jpn: "ja",
+  kor: "ko",
+  deu: "de",
+  ger: "de",
+  fra: "fr",
+  fre: "fr",
+  spa: "es",
+  rus: "ru",
+  por: "pt",
+  ita: "it",
+  tha: "th",
+  ind: "id",
+  ara: "ar",
+  hin: "hi",
+};
+
+export function normalizeSubtitleLangCode(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const cleaned = raw.trim().replace(/_/g, "-").split("/")[0]?.toLowerCase() ?? "";
+  if (!cleaned || cleaned === "und" || cleaned === "unknown" || cleaned === "auto") return "";
+  if (cleaned === "zh-hans" || cleaned === "zh-hant" || cleaned === "zh-cn" || cleaned === "zh-tw") {
+    return cleaned;
+  }
+  const head = cleaned.split("-")[0] ?? cleaned;
+  return ISO3_TO_ISO2[head] ?? head;
+}
+
+export function parseSubtitleMeta(
+  relpath: string,
+  fallbackLang?: string | null,
+  options?: { isTranslated?: boolean },
+): { lang: string; label: string } {
   const base = path.basename(relpath).replace(/\.(vtt|srt)$/i, "");
   const isVerifiedLyrics = /^lyrics_verified(?:[._-]|$)/i.test(base);
-  // Matches: lyrics_verified_vi, subtitle_01_vi, subtitle_02_zh-Hans, video.en, video.vi-VN
+  const isAsr = /^asr_/i.test(base);
+  // Matches: lyrics_verified_vi, subtitle_01_vi, subtitle_02_zh-Hans, subtitle_02_eng-US, video.en, video.vi-VN
   const match =
-    base.match(/(?:^|[._-])(zh-hans|zh-hant|zh-cn|zh-tw|vi|en|zh|ja|ko|fr|es|de)(?:-[A-Za-z0-9]+)?$/i) ??
+    base.match(
+      /(?:^|[._-])(zh-hans|zh-hant|zh-cn|zh-tw|vi|en|zh|ja|ko|fr|es|de|ru|th|id|pt|it|ar|hi)(?:-[A-Za-z0-9]+)?$/i,
+    ) ??
+    base.match(/^subtitle_\d+_([a-z]{2,3}(?:-[A-Za-z0-9]+)?)$/i) ??
     base.match(/(?:^|[._-])([a-z]{2})(?:$|[._-])/i);
-  const rawLang = (match?.[1] ?? "und").toLowerCase();
-  const shortLang = rawLang.startsWith("zh") ? "zh" : rawLang;
-  const langLabel = LANGUAGE_LABELS[rawLang] ?? LANGUAGE_LABELS[shortLang] ?? rawLang.toUpperCase();
+  const fileLang = normalizeSubtitleLangCode(match?.[1] ?? "");
+  const normalizedFallback = normalizeSubtitleLangCode(fallbackLang);
+  const rawLang = fileLang || normalizedFallback || "und";
+  const shortLang = rawLang.startsWith("zh") ? "zh" : (rawLang.split("-")[0] ?? rawLang);
+  const langLabel =
+    LANGUAGE_LABELS[rawLang] ?? LANGUAGE_LABELS[shortLang] ?? rawLang.toUpperCase();
   if (isVerifiedLyrics) {
     return {
       lang: shortLang === "und" ? "vi" : shortLang,
       label: rawLang === "und" ? "🎵 Lời bài hát" : `🎵 Lời bài hát (${langLabel})`,
+    };
+  }
+  if (isAsr) {
+    return {
+      lang: shortLang === "und" ? "auto" : shortLang,
+      label: rawLang === "und" ? "Phụ đề tự động (ASR)" : `${langLabel} (ASR)`,
+    };
+  }
+  if (options?.isTranslated) {
+    return {
+      lang: shortLang === "und" ? "vi" : shortLang,
+      label: `${langLabel} (Dịch nền tảng)`,
     };
   }
   return { lang: shortLang === "und" ? "vi" : shortLang, label: langLabel };

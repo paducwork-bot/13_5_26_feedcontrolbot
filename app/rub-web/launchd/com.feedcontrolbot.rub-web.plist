@@ -14,7 +14,7 @@
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
-		<string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<string>/Users/sever/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 		<key>RUB_HOST</key>
 		<string>127.0.0.1</string>
 		<key>RUB_PORT</key>
@@ -27,9 +27,15 @@
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
-	<true/>
+	<dict>
+		<key>PathState</key>
+		<dict>
+			<key>/Volumes/WD_BLACK/Documents/SoftwareFactory/projects/automation/feedcontrolbot/app/rub-web/dist/server/server/index.js</key>
+			<true/>
+		</dict>
+	</dict>
 	<key>ThrottleInterval</key>
-	<integer>5</integer>
+	<integer>15</integer>
 	<key>StandardOutPath</key>
 	<string>/Users/sever/Library/Logs/feedcontrolbot/rub-web.out.log</string>
 	<key>StandardErrorPath</key>

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  type CreatorSortMode,
   type FeedQuery,
   type FeedResponse,
   MEDIA_FORMAT_FILTER_LABELS,
@@ -19,6 +20,7 @@ import {
 } from "../shared/contracts.js";
 import {
   type ImageDimensions,
+  normalizeSubtitleLangCode,
   parseSlideStemKey,
   parseSubtitleMeta,
   readImageDimensions,
@@ -36,6 +38,7 @@ interface DbVideoRow {
   post_url: string | null;
   title: string | null;
   has_video: number;
+  has_audio_stream?: number | null;
   has_transcript: number;
   duration_sec: number | null;
   width: number | null;
@@ -79,6 +82,7 @@ interface BundleMetaCacheEntry {
 }
 
 interface AssessmentJson {
+  summary?: string;
   summary_vi?: string;
   visual_observation?: string;
   content_structure?: {
@@ -87,10 +91,21 @@ interface AssessmentJson {
     close?: string | null;
   };
   quality?: {
+    reasoning?: string;
     reasoning_vi?: string;
     dimensions?: Record<string, number>;
   };
   cautions?: unknown[];
+}
+
+function pickNonEmptyText(...values: unknown[]): string | null {
+  for (const val of values) {
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return null;
 }
 
 export interface SubtitleAsset {
@@ -122,6 +137,7 @@ export interface IndexedVideo {
   videoAssetRelpath: string | null;
   videoAssetSha256: string | null;
   videoAssetMediaType: string | null;
+  hasAudioStream: boolean | null;
   audioAssetRelpath: string | null;
   audioAssetSha256: string | null;
   audioAssetMediaType: string | null;
@@ -131,6 +147,8 @@ export interface IndexedVideo {
   slides: IndexedSlide[];
   assessmentRelpath: string | null;
   scriptRelpath: string | null;
+  subtitlePackRelpath: string | null;
+  subtitlePackSha256: string | null;
   subtitles: SubtitleAsset[];
   audioType: string | null;
   contentFormat: string | null;
@@ -141,9 +159,109 @@ export interface IndexedVideo {
   searchHaystack: string;
 }
 
+export interface IndexedCreator {
+  id: string;
+  platform: Platform;
+  displayName: string;
+  handle: string | null;
+  profileUrl: string | null;
+  avatarPosterUrl: string | null;
+  entries: IndexedVideo[];
+  recoSlugs: Set<string>;
+  pureVideoCount: number;
+  photoCount: number;
+  totalViews: number | null;
+  totalLikes: number | null;
+  avgSelectionScore: number | null;
+  topGrade: string | null;
+  topics: Array<{ id: string; label: string; count: number }>;
+}
+
 const VALID_PLATFORMS = new Set<Platform>(["tiktok", "douyin", "youtube", "bilibili"]);
-const STAT_CHECK_INTERVAL_MS = 3000;
+const STAT_CHECK_INTERVAL_MS = 30_000;
 const DISK_AUDIO_EXTS = new Set([".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac"]);
+const GRADE_ORDER: Record<string, number> = { A: 4, B: 3, C: 2, D: 1 };
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+export function extractProfileSlugFromUrl(
+  platform: Platform,
+  profileUrl: string | null | undefined,
+): { slug: string; handle: string | null } | null {
+  if (!profileUrl) return null;
+  const trimmed = profileUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    if (platform === "tiktok") {
+      const m = pathname.match(/^\/@([^/]+)/i);
+      if (m?.[1]) {
+        const clean = safeDecodeURIComponent(m[1]).trim().toLowerCase();
+        if (clean) return { slug: clean, handle: `@${clean}` };
+      }
+    } else if (platform === "douyin") {
+      const m = pathname.match(/^\/user\/([^/]+)/i);
+      if (m?.[1]) {
+        const clean = safeDecodeURIComponent(m[1]).trim();
+        if (clean) return { slug: clean, handle: null };
+      }
+    } else if (platform === "youtube") {
+      const ch = pathname.match(/^\/channel\/([^/]+)/i);
+      if (ch?.[1]) {
+        const clean = safeDecodeURIComponent(ch[1]).trim();
+        if (clean) return { slug: clean, handle: null };
+      }
+      const at = pathname.match(/^\/@([^/]+)/i);
+      if (at?.[1]) {
+        const clean = safeDecodeURIComponent(at[1]).trim().toLowerCase();
+        if (clean) return { slug: clean, handle: `@${clean}` };
+      }
+    } else if (platform === "bilibili") {
+      const m = pathname.match(/^\/(\d+)/);
+      if (m?.[1]) {
+        return { slug: m[1], handle: `uid:${m[1]}` };
+      }
+    }
+  } catch {
+    // Ignore malformed profile URLs
+  }
+  return null;
+}
+
+export function resolveCanonicalCreatorId(
+  platform: Platform,
+  accountHandle: string | null,
+  profileUrl: string | null,
+  resolvedCreator: string,
+): { creatorId: string; urlHandle: string | null } {
+  const fromUrl = extractProfileSlugFromUrl(platform, profileUrl);
+  if (fromUrl) {
+    return {
+      creatorId: `${platform}:${fromUrl.slug}`.slice(0, 200),
+      urlHandle: fromUrl.handle,
+    };
+  }
+  const raw = (accountHandle || resolvedCreator || platform)
+    .trim()
+    .replace(/^@+/, "")
+    .toLowerCase();
+  const slug = raw || "unknown";
+  return {
+    creatorId: `${platform}:${slug}`.slice(0, 200),
+    urlHandle: accountHandle && !/^\d{6,}$/.test(accountHandle) ? `@${accountHandle.replace(/^@+/, "")}` : null,
+  };
+}
+
+function isNumericOnlyName(value: string): boolean {
+  return /^\d{5,}$/.test(value.trim());
+}
 
 function isValidPlatform(value: string): value is Platform {
   return VALID_PLATFORMS.has(value as Platform);
@@ -257,33 +375,154 @@ function pickBestPoster(frames: DbAssetRow[], images: DbAssetRow[]): DbAssetRow 
   return images[0] ?? null;
 }
 
-function subtitleTrackPriority(relpath: string): number {
+interface SubtitlesJsonTrack {
+  language?: string;
+  source?: string;
+  files?: string[];
+}
+
+interface SubtitlesJsonDoc {
+  tracks?: SubtitlesJsonTrack[];
+}
+
+function readBundleTranslatedSubtitleNames(
+  warehouseDir: string,
+  bundleRelpath: string,
+  rawSubs: DbAssetRow[],
+): Set<string> {
+  const translated = new Set<string>();
+  const subJsonPath = resolveWarehouseFile(
+    warehouseDir,
+    path.join(bundleRelpath, "metadata/subtitles.json"),
+  );
+  if (!subJsonPath) return translated;
+  const raw = readTextFileTrimmed(subJsonPath, 64 * 1024);
+  if (!raw) return translated;
+  try {
+    const parsed = JSON.parse(raw) as SubtitlesJsonDoc;
+    const tracks = Array.isArray(parsed.tracks) ? parsed.tracks : [];
+    if (tracks.length === 0) return translated;
+
+    const translatedLangs = new Set<string>();
+    const originalLangs = new Set<string>();
+    const knownNames = new Set<string>();
+
+    for (const track of tracks) {
+      if (!track || typeof track !== "object") continue;
+      const isTr = String(track.source ?? "").trim().toLowerCase() === "translated";
+      const langBase = normalizeSubtitleLangCode(track.language).split("-")[0] ?? "";
+      if (langBase) {
+        if (isTr) translatedLangs.add(langBase);
+        else originalLangs.add(langBase);
+      }
+      for (const fname of track.files ?? []) {
+        if (typeof fname === "string" && fname.trim()) {
+          const baseName = path.basename(fname).toLowerCase();
+          knownNames.add(baseName);
+          if (isTr) translated.add(baseName);
+        }
+      }
+    }
+
+    // Also tag leftover multi-crawl subtitle_XX_<lang>.* files of purely-translated languages
+    for (const asset of rawSubs) {
+      const baseName = path.basename(asset.relpath).toLowerCase();
+      if (knownNames.has(baseName) || !baseName.startsWith("subtitle_")) continue;
+      const { lang } = parseSubtitleMeta(asset.relpath);
+      const langBase = normalizeSubtitleLangCode(lang).split("-")[0] ?? "";
+      if (langBase && translatedLangs.has(langBase) && !originalLangs.has(langBase)) {
+        translated.add(baseName);
+      }
+    }
+  } catch {
+    // Ignore malformed subtitles.json
+  }
+  return translated;
+}
+
+function subtitleTrackPriority(relpath: string, isTranslated: boolean): number {
   const base = path.basename(relpath).toLowerCase();
   if (base.startsWith("lyrics_verified")) return 0;
+  if (isTranslated) return 3;
   if (!base.startsWith("asr_")) return 1;
   return 2;
 }
 
-function deduplicateSubtitles(rawSubs: DbAssetRow[]): SubtitleAsset[] {
+function deduplicateSubtitles(
+  rawSubs: DbAssetRow[],
+  transcriptLangByRelpath?: ReadonlyMap<string, string | null>,
+  videoLanguage?: string | null,
+  transcriptSourceByRelpath?: ReadonlyMap<string, string | null>,
+  translatedBasenames?: ReadonlySet<string>,
+): SubtitleAsset[] {
   const byStem = new Map<string, DbAssetRow>();
   for (const asset of rawSubs) {
+    if (asset.size_bytes <= 0) continue;
     const ext = path.extname(asset.relpath).toLowerCase();
     if (ext !== ".vtt" && ext !== ".srt") continue;
+    const baseName = path.basename(asset.relpath).toLowerCase();
+    if (baseName.startsWith("sub_translated_")) continue;
     const stem = asset.relpath.slice(0, -ext.length).toLowerCase();
     const existing = byStem.get(stem);
     if (!existing || (ext === ".vtt" && existing.relpath.toLowerCase().endsWith(".srt"))) {
       byStem.set(stem, asset);
     }
   }
-  const sorted = [...byStem.values()].sort(
-    (a, b) =>
-      subtitleTrackPriority(a.relpath) - subtitleTrackPriority(b.relpath) ||
-      a.relpath.localeCompare(b.relpath),
-  );
-  const seenLabels = new Map<string, number>();
 
-  return sorted.map((asset, index) => {
-    const { lang, label } = parseSubtitleMeta(asset.relpath);
+  const translatedStems = new Set<string>();
+  if (transcriptSourceByRelpath) {
+    for (const [rel, src] of transcriptSourceByRelpath.entries()) {
+      if (src === "platform_translated") {
+        const ext = path.extname(rel);
+        translatedStems.add(rel.slice(0, -ext.length).toLowerCase());
+      }
+    }
+  }
+
+  const isAssetTranslated = (asset: DbAssetRow): boolean => {
+    if (transcriptSourceByRelpath?.get(asset.relpath) === "platform_translated") return true;
+    const ext = path.extname(asset.relpath);
+    const stem = asset.relpath.slice(0, -ext.length).toLowerCase();
+    if (translatedStems.has(stem)) return true;
+    if (translatedBasenames?.has(path.basename(asset.relpath).toLowerCase())) return true;
+    return false;
+  };
+
+  const targetBaseLang = normalizeSubtitleLangCode(videoLanguage).split("-")[0] ?? "";
+  const langMatchBonus = (asset: DbAssetRow, prio: number): number => {
+    if (prio === 3 || !targetBaseLang) return 0;
+    const fallbackLang = transcriptLangByRelpath?.get(asset.relpath) ?? null;
+    const { lang } = parseSubtitleMeta(asset.relpath, fallbackLang);
+    const assetBase = normalizeSubtitleLangCode(lang).split("-")[0] ?? "";
+    return assetBase && assetBase === targetBaseLang ? -1 : 0;
+  };
+
+  const sorted = [...byStem.values()].sort((a, b) => {
+    const prioA = subtitleTrackPriority(a.relpath, isAssetTranslated(a));
+    const prioB = subtitleTrackPriority(b.relpath, isAssetTranslated(b));
+    if (prioA !== prioB) return prioA - prioB;
+    const bonusDiff = langMatchBonus(a, prioA) - langMatchBonus(b, prioB);
+    if (bonusDiff !== 0) return bonusDiff;
+    return a.relpath.localeCompare(b.relpath);
+  });
+
+  // Deduplicate identical subtitle payloads from multi-crawl re-numbering (e.g. subtitle_01_en + subtitle_02_en)
+  const seenShas = new Set<string>();
+  const uniqueTracks: DbAssetRow[] = [];
+  for (const asset of sorted) {
+    const sha = asset.sha256?.trim();
+    if (sha) {
+      if (seenShas.has(sha)) continue;
+      seenShas.add(sha);
+    }
+    uniqueTracks.push(asset);
+  }
+
+  const seenLabels = new Map<string, number>();
+  return uniqueTracks.map((asset, index) => {
+    const isTranslated = isAssetTranslated(asset);
+    const fallbackLang = transcriptLangByRelpath?.get(asset.relpath) ?? videoLanguage ?? null;
+    const { lang, label } = parseSubtitleMeta(asset.relpath, fallbackLang, { isTranslated });
     const seen = seenLabels.get(label) ?? 0;
     seenLabels.set(label, seen + 1);
     return {
@@ -345,18 +584,108 @@ function sortAssetsBySlideOrder(assets: DbAssetRow[]): DbAssetRow[] {
 export class WarehouseStore {
   readonly warehouseDir: string;
   readonly dbPath: string;
+  private readonly metaCachePath: string | null;
   private readonly taxonomy: TaxonomyLookup;
   private readonly bundleMetaCache = new Map<string, BundleMetaCacheEntry>();
   private readonly imageDimsCache = new Map<string, ImageDimensions | null>();
+  private readonly indexedEntryCache = new Map<string, { sig: string; indexed: IndexedVideo }>();
   private catalog: IndexedVideo[] = [];
   private catalogByKey = new Map<string, IndexedVideo>();
+  private creatorsById = new Map<string, IndexedCreator>();
+  private creatorIdByRecoSlug = new Map<string, string>();
+  private topicsCache: { signature: string; value: TopicsResponse } | null = null;
+  private sortedNewestCache: { signature: string; items: IndexedVideo[] } | null = null;
+  private sortedPopularCache: { signature: string; items: IndexedVideo[] } | null = null;
   private lastSignature = "";
   private lastCheckedAt = 0;
+  private deferredRefreshPending = false;
+  private metaCacheLoaded = false;
+  private metaCacheDirty = false;
+  private metaCachePersistTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(options: { warehouseDir: string; taxonomy?: TaxonomyLookup }) {
+  constructor(options: {
+    warehouseDir: string;
+    taxonomy?: TaxonomyLookup;
+    metaCachePath?: string;
+  }) {
     this.warehouseDir = path.resolve(options.warehouseDir);
     this.dbPath = path.join(this.warehouseDir, "warehouse.sqlite3");
+    this.metaCachePath = options.metaCachePath ? path.resolve(options.metaCachePath) : null;
     this.taxonomy = options.taxonomy ?? new TaxonomyLookup();
+  }
+
+  private loadMetaCacheSync(): void {
+    if (this.metaCacheLoaded || !this.metaCachePath) return;
+    this.metaCacheLoaded = true;
+    try {
+      if (!fs.existsSync(this.metaCachePath)) return;
+      const raw = fs.readFileSync(this.metaCachePath, "utf8");
+      const parsed = JSON.parse(raw) as {
+        version?: unknown;
+        bundleMeta?: Record<string, unknown>;
+        imageDims?: Record<string, unknown>;
+      };
+      if (!parsed || parsed.version !== 1) return;
+      if (parsed.bundleMeta && typeof parsed.bundleMeta === "object") {
+        for (const [key, val] of Object.entries(parsed.bundleMeta)) {
+          if (!val || typeof val !== "object") continue;
+          const entry = val as Partial<BundleMetaCacheEntry>;
+          if (typeof entry.updatedAt !== "string") continue;
+          this.bundleMetaCache.set(key, {
+            updatedAt: entry.updatedAt,
+            author: typeof entry.author === "string" ? entry.author : null,
+            caption: typeof entry.caption === "string" ? entry.caption : null,
+            summaryVi: typeof entry.summaryVi === "string" ? entry.summaryVi : null,
+          });
+        }
+      }
+      if (parsed.imageDims && typeof parsed.imageDims === "object") {
+        for (const [key, val] of Object.entries(parsed.imageDims)) {
+          if (val === null) {
+            this.imageDimsCache.set(key, null);
+          } else if (val && typeof val === "object") {
+            const dims = val as Partial<ImageDimensions>;
+            if (
+              typeof dims.width === "number" &&
+              Number.isFinite(dims.width) &&
+              dims.width > 0 &&
+              typeof dims.height === "number" &&
+              Number.isFinite(dims.height) &&
+              dims.height > 0
+            ) {
+              this.imageDimsCache.set(key, { width: dims.width, height: dims.height });
+            }
+          }
+        }
+      }
+    } catch {
+      // Corrupt or unreadable warm cache is safely ignored and rebuilt from warehouse files
+    }
+  }
+
+  private scheduleMetaCachePersist(): void {
+    if (!this.metaCachePath || !this.metaCacheDirty) return;
+    if (this.metaCachePersistTimer) return;
+    this.metaCachePersistTimer = setTimeout(() => {
+      this.metaCachePersistTimer = null;
+      if (!this.metaCachePath || !this.metaCacheDirty) return;
+      this.metaCacheDirty = false;
+      const targetPath = this.metaCachePath;
+      const payload = JSON.stringify({
+        version: 1,
+        bundleMeta: Object.fromEntries(this.bundleMetaCache),
+        imageDims: Object.fromEntries(this.imageDimsCache),
+      });
+      const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+      void fs.promises
+        .mkdir(path.dirname(targetPath), { recursive: true })
+        .then(() => fs.promises.writeFile(tmpPath, payload, "utf8"))
+        .then(() => fs.promises.rename(tmpPath, targetPath))
+        .catch(() => {
+          void fs.promises.rm(tmpPath, { force: true }).catch(() => {});
+        });
+    }, 250);
+    this.metaCachePersistTimer.unref();
   }
 
   private getCachedImageDimensions(asset: DbAssetRow, resolvedPath: string): ImageDimensions | null {
@@ -366,6 +695,7 @@ export class WarehouseStore {
     }
     const dims = readImageDimensions(resolvedPath);
     this.imageDimsCache.set(cacheKey, dims);
+    this.metaCacheDirty = true;
     return dims;
   }
 
@@ -393,7 +723,7 @@ export class WarehouseStore {
     return parts.join("|");
   }
 
-  private ensureFresh(force = false): void {
+  private refreshCatalogNow(force = false): void {
     const now = Date.now();
     if (!force && this.catalog.length > 0 && now - this.lastCheckedAt < STAT_CHECK_INTERVAL_MS) {
       return;
@@ -404,6 +734,17 @@ export class WarehouseStore {
       return;
     }
     this.reloadCatalog(signature);
+  }
+
+  private ensureFresh(force = false): void {
+    if (force || this.catalog.length === 0) {
+      this.refreshCatalogNow(force);
+      return;
+    }
+    if (Date.now() - this.lastCheckedAt < STAT_CHECK_INTERVAL_MS) {
+      return;
+    }
+    this.scheduleDeferredFreshCheck();
   }
 
   private findDiskFallbackAudio(bundleRelpath: string): DbAssetRow | null {
@@ -481,9 +822,7 @@ export class WarehouseStore {
       if (rawJson) {
         try {
           const parsed = JSON.parse(rawJson) as AssessmentJson;
-          if (typeof parsed.summary_vi === "string" && parsed.summary_vi.trim()) {
-            summaryVi = parsed.summary_vi.trim();
-          }
+          summaryVi = pickNonEmptyText(parsed.summary_vi, parsed.summary);
         } catch {
           // Ignore malformed assessment JSON
         }
@@ -492,26 +831,36 @@ export class WarehouseStore {
 
     const entry: BundleMetaCacheEntry = { updatedAt, author, caption, summaryVi };
     this.bundleMetaCache.set(videoKey, entry);
+    this.metaCacheDirty = true;
     return entry;
   }
 
   private reloadCatalog(signature: string): void {
+    this.loadMetaCacheSync();
     if (!fs.existsSync(this.dbPath)) {
       this.catalog = [];
       this.catalogByKey = new Map();
+      this.creatorsById = new Map();
+      this.creatorIdByRecoSlug = new Map();
+      this.topicsCache = null;
+      this.sortedNewestCache = null;
+      this.sortedPopularCache = null;
       this.lastSignature = signature;
       return;
     }
 
+    const isWarmRefresh = this.catalog.length > 0;
     const db = this.openDb();
     try {
-      db.exec("PRAGMA busy_timeout = 3000;");
+      // Never stall active streaming/API responses waiting on a background crawler write lock
+      db.exec(isWarmRefresh ? "PRAGMA busy_timeout = 50;" : "PRAGMA busy_timeout = 3000;");
       const existingCols = new Set(
         (db.prepare("PRAGMA table_info(videos)").all() as Array<{ name: string }>).map(
           (col) => col.name,
         ),
       );
       const optionalLyricsCols = [
+        existingCols.has("has_audio_stream") ? "has_audio_stream" : "NULL AS has_audio_stream",
         existingCols.has("has_vocals") ? "has_vocals" : "NULL AS has_vocals",
         existingCols.has("lyrics_status") ? "lyrics_status" : "NULL AS lyrics_status",
         existingCols.has("song_title") ? "song_title" : "NULL AS song_title",
@@ -538,10 +887,40 @@ export class WarehouseStore {
         .prepare(
           `SELECT video_key, role, relpath, sha256, size_bytes, media_type
            FROM assets
-           WHERE role IN ('video', 'live_video', 'image', 'audio', 'frame', 'subtitle', 'assessment', 'script')
+           WHERE role IN ('video', 'live_video', 'image', 'audio', 'frame', 'subtitle', 'subtitle_pack', 'assessment', 'script')
            ORDER BY relpath ASC`,
         )
         .all() as unknown as DbAssetRow[];
+
+      const transcriptLangByVideo = new Map<string, Map<string, string | null>>();
+      const transcriptSourceByVideo = new Map<string, Map<string, string | null>>();
+      try {
+        const trRows = db
+          .prepare(`SELECT video_key, relpath, language, source FROM transcripts`)
+          .all() as unknown as Array<{
+          video_key: string;
+          relpath: string;
+          language: string | null;
+          source: string | null;
+        }>;
+        for (const tr of trRows) {
+          let langInner = transcriptLangByVideo.get(tr.video_key);
+          if (!langInner) {
+            langInner = new Map<string, string | null>();
+            transcriptLangByVideo.set(tr.video_key, langInner);
+          }
+          langInner.set(tr.relpath, tr.language);
+
+          let srcInner = transcriptSourceByVideo.get(tr.video_key);
+          if (!srcInner) {
+            srcInner = new Map<string, string | null>();
+            transcriptSourceByVideo.set(tr.video_key, srcInner);
+          }
+          srcInner.set(tr.relpath, tr.source);
+        }
+      } catch {
+        // Optional table in minimal test fixtures
+      }
 
       const assetsByVideo = new Map<string, DbAssetRow[]>();
       for (const asset of assetRows) {
@@ -552,10 +931,58 @@ export class WarehouseStore {
 
       const nextCatalog: IndexedVideo[] = [];
       const nextByKey = new Map<string, IndexedVideo>();
+      const seenEntryKeys = new Set<string>();
+      let anyEntryChanged = false;
 
       for (const row of videoRows) {
         if (!isValidPlatform(row.platform)) continue;
         const assets = assetsByVideo.get(row.video_key) ?? [];
+        const videoTrLangs = transcriptLangByVideo.get(row.video_key);
+        const videoTrSources = transcriptSourceByVideo.get(row.video_key);
+
+        let entrySig = [
+          row.updated_at,
+          row.title ?? "",
+          row.account_handle ?? "",
+          row.primary_topic ?? "",
+          row.labels_json ?? "",
+          row.video_language ?? "",
+          row.quality_grade ?? "",
+          row.quality_score ?? "",
+          row.selection_score ?? "",
+          row.views ?? "",
+          row.likes ?? "",
+          row.saves ?? "",
+          row.comments ?? "",
+          row.duration_sec ?? "",
+          row.width ?? "",
+          row.height ?? "",
+          row.video_codec ?? "",
+          row.audio_type ?? "",
+          row.content_format ?? "",
+          row.has_vocals ?? "",
+          row.lyrics_status ?? "",
+          row.song_title ?? "",
+          row.song_artist ?? "",
+          row.published_at ?? "",
+        ].join("\0");
+        for (const a of assets) {
+          entrySig += `\x01${a.role}:${a.relpath}:${a.sha256}:${a.size_bytes}:${a.media_type ?? ""}`;
+        }
+        if (videoTrLangs) {
+          for (const [rel, lang] of videoTrLangs.entries()) {
+            entrySig += `\x02${rel}:${lang ?? ""}:${videoTrSources?.get(rel) ?? ""}`;
+          }
+        }
+
+        seenEntryKeys.add(row.video_key);
+        const cachedEntry = this.indexedEntryCache.get(row.video_key);
+        if (cachedEntry && cachedEntry.sig === entrySig) {
+          nextCatalog.push(cachedEntry.indexed);
+          nextByKey.set(row.video_key, cachedEntry.indexed);
+          continue;
+        }
+        anyEntryChanged = true;
 
         const resolveNonEmpty = (list: DbAssetRow[]) =>
           list
@@ -711,9 +1138,33 @@ export class WarehouseStore {
 
         const lyricsStatus = row.lyrics_status?.trim() || null;
         const hideSubtitles = lyricsStatus === "instrumental" || row.has_vocals === 0;
+        const isAmbientOnly = row.audio_type === "ambient_only";
+        const rawSubAssets = hideSubtitles
+          ? []
+          : assets.filter(
+              (a) =>
+                a.role === "subtitle" &&
+                !(isAmbientOnly && path.basename(a.relpath).toLowerCase().startsWith("asr_")),
+            );
+        const hasDbTranslated =
+          videoTrSources !== undefined &&
+          [...videoTrSources.values()].some((src) => src === "platform_translated");
+        const translatedBasenames =
+          rawSubAssets.length > 1 && !hasDbTranslated
+            ? readBundleTranslatedSubtitleNames(this.warehouseDir, row.bundle_relpath, rawSubAssets)
+            : undefined;
         const subtitles = hideSubtitles
           ? []
-          : deduplicateSubtitles(assets.filter((a) => a.role === "subtitle"));
+          : deduplicateSubtitles(
+              rawSubAssets,
+              transcriptLangByVideo.get(row.video_key),
+              row.video_language,
+              videoTrSources,
+              translatedBasenames,
+            );
+        const subtitlePackAsset = hideSubtitles
+          ? null
+          : (assets.find((a) => a.role === "subtitle_pack" && a.size_bytes > 0) ?? null);
         const assessmentRelpath = pickBestAssessment(
           assets.filter((a) => a.role === "assessment").map((a) => a.relpath),
         );
@@ -735,6 +1186,8 @@ export class WarehouseStore {
         );
 
         const creator = (handleIsNumeric ? bundleMeta.author : handle) || handle || row.platform;
+        const profileUrl = row.profile_url?.trim() || null;
+        const { creatorId } = resolveCanonicalCreatorId(row.platform, handle, profileUrl, creator);
         const fallbackLabel = mediaKind === "video" ? "Video" : "Bài đăng";
         const displayTitle =
           (genericTitle
@@ -755,6 +1208,7 @@ export class WarehouseStore {
           lang: sub.lang,
           label: sub.label,
           url: `${baseMediaUrl}/subtitles/${sub.index}`,
+          timelineUrl: `${baseMediaUrl}/subtitles/${sub.index}/timeline`,
         }));
 
         const publicSlides: MediaSlide[] = indexedSlides.map((slide) => ({
@@ -784,7 +1238,9 @@ export class WarehouseStore {
               : null,
           title: displayTitle.slice(0, 400),
           creator: creator.slice(0, 160),
+          creatorId,
           accountHandle: handle,
+          profileUrl,
           postUrl: row.post_url?.trim() || null,
           primaryTopic: topicMeta?.id ?? null,
           primaryTopicLabel: topicMeta?.label ?? null,
@@ -809,6 +1265,10 @@ export class WarehouseStore {
           publishedAt: row.published_at?.trim() || null,
           ingestedAt: row.ingested_at,
           videoCodec: row.video_codec?.trim() || null,
+          videoSizeBytes: primaryVideo ? primaryVideo.size_bytes : null,
+          videoVersion: primaryVideo?.sha256 ? primaryVideo.sha256.slice(0, 12) : null,
+          posterVersion:
+            posterExists && posterAsset?.sha256 ? posterAsset.sha256.slice(0, 12) : null,
           hasPoster: posterExists,
           hasTranscript: !hideSubtitles && (row.has_transcript === 1 || scriptRelpath !== null),
           videoUrl: primaryVideo ? `${baseMediaUrl}/video` : null,
@@ -817,6 +1277,7 @@ export class WarehouseStore {
           slides: publicSlides,
           slideCount: publicSlides.length,
           hasLivePhoto,
+          hasSubtitlePack: subtitlePackAsset !== null,
           subtitles: publicSubtitles,
         };
 
@@ -840,6 +1301,8 @@ export class WarehouseStore {
           videoAssetRelpath: primaryVideo?.relpath ?? null,
           videoAssetSha256: primaryVideo?.sha256 ?? null,
           videoAssetMediaType: primaryVideo?.media_type ?? null,
+          hasAudioStream:
+            row.has_audio_stream === 1 ? true : row.has_audio_stream === 0 ? false : null,
           audioAssetRelpath: audioAsset?.relpath ?? null,
           audioAssetSha256: audioAsset?.sha256 ?? null,
           audioAssetMediaType: audioAsset?.media_type ?? null,
@@ -849,6 +1312,8 @@ export class WarehouseStore {
           slides: indexedSlides,
           assessmentRelpath,
           scriptRelpath,
+          subtitlePackRelpath: subtitlePackAsset?.relpath ?? null,
+          subtitlePackSha256: subtitlePackAsset?.sha256 ?? null,
           subtitles,
           audioType: row.audio_type ?? null,
           contentFormat: row.content_format ?? null,
@@ -859,16 +1324,234 @@ export class WarehouseStore {
           searchHaystack,
         };
 
+        this.indexedEntryCache.set(row.video_key, { sig: entrySig, indexed });
         nextCatalog.push(indexed);
         nextByKey.set(row.video_key, indexed);
       }
 
-      this.catalog = nextCatalog;
-      this.catalogByKey = nextByKey;
+      for (const cachedKey of this.indexedEntryCache.keys()) {
+        if (!seenEntryKeys.has(cachedKey)) {
+          this.indexedEntryCache.delete(cachedKey);
+          anyEntryChanged = true;
+        }
+      }
+      for (const metaKey of this.bundleMetaCache.keys()) {
+        if (!seenEntryKeys.has(metaKey)) {
+          this.bundleMetaCache.delete(metaKey);
+          this.metaCacheDirty = true;
+        }
+      }
+
+      const orderOrLengthChanged =
+        anyEntryChanged ||
+        nextCatalog.length !== this.catalog.length ||
+        nextCatalog.some((entry, idx) => this.catalog[idx]?.video.key !== entry.video.key);
+
+      if (orderOrLengthChanged) {
+        this.catalog = nextCatalog;
+        this.catalogByKey = nextByKey;
+        this.rebuildCreatorIndex(nextCatalog);
+      }
       this.lastSignature = signature;
+      this.scheduleMetaCachePersist();
+    } catch (err) {
+      // On warm periodic refresh, keep serving the current catalog if SQLite is momentarily busy
+      if (!isWarmRefresh) throw err;
     } finally {
       db.close();
     }
+  }
+
+  private rebuildCreatorIndex(catalog: readonly IndexedVideo[]): void {
+    const groups = new Map<string, IndexedVideo[]>();
+    for (const entry of catalog) {
+      const id = entry.video.creatorId;
+      const list = groups.get(id);
+      if (list) list.push(entry);
+      else groups.set(id, [entry]);
+    }
+
+    const nextCreators = new Map<string, IndexedCreator>();
+    const nextByRecoSlug = new Map<string, string>();
+
+    for (const [id, entries] of groups.entries()) {
+      const first = entries[0]!;
+      const platform = first.video.platform;
+
+      // Pick best human-readable display name (prefer non-numeric, non-@, most frequent)
+      const nameCounts = new Map<string, number>();
+      let bestProfileUrl: string | null = null;
+      let bestHandle: string | null = null;
+      let avatarPosterUrl: string | null = null;
+      let pureVideoCount = 0;
+      let photoCount = 0;
+      let viewsSum = 0;
+      let hasViews = false;
+      let likesSum = 0;
+      let hasLikes = false;
+      let scoreSum = 0;
+      let scoreCount = 0;
+      let topGrade: string | null = null;
+      const topicCounts = new Map<string, { label: string; count: number }>();
+      const recoSlugs = new Set<string>([id]);
+
+      for (const entry of entries) {
+        const v = entry.video;
+        const cleanName = v.creator.trim();
+        if (cleanName) {
+          nameCounts.set(cleanName, (nameCounts.get(cleanName) ?? 0) + 1);
+        }
+        if (!bestProfileUrl && v.profileUrl) {
+          bestProfileUrl = v.profileUrl;
+        }
+        if (!bestHandle) {
+          const fromUrl = extractProfileSlugFromUrl(platform, v.profileUrl);
+          if (fromUrl?.handle) {
+            bestHandle = fromUrl.handle;
+          } else if (v.accountHandle && !isNumericOnlyName(v.accountHandle)) {
+            bestHandle = v.accountHandle.startsWith("@")
+              ? v.accountHandle
+              : `@${v.accountHandle}`;
+          }
+        }
+        if (!avatarPosterUrl) {
+          avatarPosterUrl = v.posterUrl ?? v.slides[0]?.imageUrl ?? null;
+        }
+        if (v.mediaKind === "video") pureVideoCount += 1;
+        else photoCount += 1;
+
+        if (v.views !== null && v.views > 0) {
+          viewsSum += v.views;
+          hasViews = true;
+        }
+        if (v.likes !== null) {
+          likesSum += v.likes;
+          hasLikes = true;
+        }
+        const effScore = v.selectionScore ?? v.qualityScore;
+        if (effScore !== null && Number.isFinite(effScore)) {
+          scoreSum += effScore;
+          scoreCount += 1;
+        }
+        if (
+          v.qualityGrade &&
+          (!topGrade || (GRADE_ORDER[v.qualityGrade] ?? 0) > (GRADE_ORDER[topGrade] ?? 0))
+        ) {
+          topGrade = v.qualityGrade;
+        }
+        if (v.primaryTopic && v.primaryTopicLabel) {
+          const existing = topicCounts.get(v.primaryTopic);
+          if (existing) existing.count += 1;
+          else topicCounts.set(v.primaryTopic, { label: v.primaryTopicLabel, count: 1 });
+        }
+
+        const handleSlug = (v.accountHandle || v.creator || "unknown")
+          .trim()
+          .replace(/^@+/, "")
+          .toLowerCase();
+        if (handleSlug) {
+          const rk = `${platform}:${handleSlug}`;
+          recoSlugs.add(rk);
+          nextByRecoSlug.set(rk, id);
+        }
+        const creatorNameSlug = v.creator.trim().replace(/^@+/, "").toLowerCase();
+        if (creatorNameSlug) {
+          const rk2 = `${platform}:${creatorNameSlug}`;
+          recoSlugs.add(rk2);
+          if (!nextByRecoSlug.has(rk2)) nextByRecoSlug.set(rk2, id);
+        }
+      }
+
+      const displayName =
+        [...nameCounts.entries()]
+          .sort((a, b) => {
+            const aNum = isNumericOnlyName(a[0]) ? 1 : 0;
+            const bNum = isNumericOnlyName(b[0]) ? 1 : 0;
+            if (aNum !== bNum) return aNum - bNum;
+            const aAt = a[0].startsWith("@") ? 1 : 0;
+            const bAt = b[0].startsWith("@") ? 1 : 0;
+            if (aAt !== bAt) return aAt - bAt;
+            return b[1] - a[1] || b[0].length - a[0].length;
+          })[0]?.[0] ?? first.video.creator;
+
+      const topics = [...topicCounts.entries()]
+        .sort((a, b) => b[1].count - a[1].count)
+        .slice(0, 5)
+        .map(([tid, meta]) => ({ id: tid, label: meta.label, count: meta.count }));
+
+      nextByRecoSlug.set(id, id);
+      nextCreators.set(id, {
+        id,
+        platform,
+        displayName: displayName.slice(0, 160),
+        handle: bestHandle,
+        profileUrl: bestProfileUrl,
+        avatarPosterUrl,
+        entries,
+        recoSlugs,
+        pureVideoCount,
+        photoCount,
+        totalViews: hasViews ? viewsSum : null,
+        totalLikes: hasLikes ? likesSum : null,
+        avgSelectionScore: scoreCount > 0 ? Number((scoreSum / scoreCount).toFixed(1)) : null,
+        topGrade,
+        topics,
+      });
+    }
+
+    this.creatorsById = nextCreators;
+    this.creatorIdByRecoSlug = nextByRecoSlug;
+  }
+
+  getCreator(creatorIdOrRecoSlug: string): IndexedCreator | null {
+    this.ensureFresh();
+    const direct = this.creatorsById.get(creatorIdOrRecoSlug);
+    if (direct) return direct;
+    const mapped = this.creatorIdByRecoSlug.get(creatorIdOrRecoSlug.toLowerCase());
+    return mapped ? (this.creatorsById.get(mapped) ?? null) : null;
+  }
+
+  listCreatorVideos(
+    creator: IndexedCreator,
+    options: { sort: CreatorSortMode; format?: MediaFormatFilter },
+  ): WarehouseVideo[] {
+    let entries = creator.entries;
+    if (options.format) {
+      const target = options.format;
+      entries = entries.filter((entry) =>
+        matchesMediaFormatFilter(entry.video.mediaKind, target),
+      );
+    }
+    let ordered: IndexedVideo[];
+    switch (options.sort) {
+      case "popular":
+        ordered = [...entries].sort((a, b) => {
+          const likesDiff = (b.video.likes ?? -1) - (a.video.likes ?? -1);
+          if (likesDiff !== 0) return likesDiff;
+          return (b.video.views ?? -1) - (a.video.views ?? -1);
+        });
+        break;
+      case "recommended":
+        ordered = entries;
+        break;
+      default:
+        // "newest": TikTok/Douyin creator grid default
+        ordered = [...entries].sort((a, b) => {
+          const da = a.video.publishedAt ?? a.video.ingestedAt;
+          const db = b.video.publishedAt ?? b.video.ingestedAt;
+          return db.localeCompare(da) || b.video.ingestedAt.localeCompare(a.video.ingestedAt);
+        });
+        break;
+    }
+    return ordered.map((entry) => entry.video);
+  }
+
+  describeTopicLabel(topicId: string): string {
+    return this.taxonomy.describe(topicId)?.label ?? topicId;
+  }
+
+  describeBigTopicLabel(slug: string): string {
+    return this.taxonomy.describeBigTopic(slug) ?? slug;
   }
 
   health(): { totalVideos: number; warehouseDirName: string } {
@@ -881,6 +1564,9 @@ export class WarehouseStore {
 
   getTopics(): TopicsResponse {
     this.ensureFresh();
+    if (this.topicsCache && this.topicsCache.signature === this.lastSignature) {
+      return this.topicsCache.value;
+    }
     const platformCounts = new Map<Platform, number>();
     const formatCounts: Record<MediaFormatFilter, number> = {
       video: 0,
@@ -963,12 +1649,14 @@ export class WarehouseStore {
       });
     }
 
-    return {
+    const result: TopicsResponse = {
       totalVideos: this.catalog.length,
       platforms,
       formats,
       topics,
     };
+    this.topicsCache = { signature: this.lastSignature, value: result };
+    return result;
   }
 
   getAllIndexedVideos(): readonly IndexedVideo[] {
@@ -1039,20 +1727,39 @@ export class WarehouseStore {
     let ordered: IndexedVideo[];
     let appliedSeed: number | null = null;
 
+    const unfiltered = !query.platform && !query.format && !query.topic && !query.q;
     switch (query.sort) {
       case "newest":
-        ordered = [...filtered].sort((a, b) => {
-          const da = a.video.publishedAt ?? a.video.ingestedAt;
-          const db = b.video.publishedAt ?? b.video.ingestedAt;
-          return db.localeCompare(da) || b.video.ingestedAt.localeCompare(a.video.ingestedAt);
-        });
+        if (unfiltered && this.sortedNewestCache?.signature === this.lastSignature) {
+          ordered = this.sortedNewestCache.items;
+        } else {
+          ordered = [...filtered].sort((a, b) => {
+            const da = a.video.publishedAt ?? a.video.ingestedAt;
+            const db = b.video.publishedAt ?? b.video.ingestedAt;
+            if (db !== da) return db > da ? 1 : -1;
+            if (b.video.ingestedAt !== a.video.ingestedAt) {
+              return b.video.ingestedAt > a.video.ingestedAt ? 1 : -1;
+            }
+            return 0;
+          });
+          if (unfiltered) {
+            this.sortedNewestCache = { signature: this.lastSignature, items: ordered };
+          }
+        }
         break;
       case "popular":
-        ordered = [...filtered].sort((a, b) => {
-          const likesDiff = (b.video.likes ?? -1) - (a.video.likes ?? -1);
-          if (likesDiff !== 0) return likesDiff;
-          return (b.video.views ?? -1) - (a.video.views ?? -1);
-        });
+        if (unfiltered && this.sortedPopularCache?.signature === this.lastSignature) {
+          ordered = this.sortedPopularCache.items;
+        } else {
+          ordered = [...filtered].sort((a, b) => {
+            const likesDiff = (b.video.likes ?? -1) - (a.video.likes ?? -1);
+            if (likesDiff !== 0) return likesDiff;
+            return (b.video.views ?? -1) - (a.video.views ?? -1);
+          });
+          if (unfiltered) {
+            this.sortedPopularCache = { signature: this.lastSignature, items: ordered };
+          }
+        }
         break;
       case "random":
         appliedSeed = query.seed ?? Math.max(1, Math.floor(Math.random() * 2147483647));
@@ -1087,9 +1794,30 @@ export class WarehouseStore {
     return results;
   }
 
+  private scheduleDeferredFreshCheck(): void {
+    if (this.deferredRefreshPending) return;
+    if (this.catalog.length > 0 && Date.now() - this.lastCheckedAt < STAT_CHECK_INTERVAL_MS) {
+      return;
+    }
+    this.deferredRefreshPending = true;
+    setImmediate(() => {
+      this.deferredRefreshPending = false;
+      this.refreshCatalogNow(false);
+    });
+  }
+
   getVideo(platform: Platform, postId: string): IndexedVideo | null {
+    const key = `${platform}:${postId}`;
+    if (this.catalog.length > 0) {
+      const existing = this.catalogByKey.get(key);
+      if (existing) {
+        // Keep hot media/subtitle requests non-blocking; check DB staleness after response starts
+        this.scheduleDeferredFreshCheck();
+        return existing;
+      }
+    }
     this.ensureFresh();
-    return this.catalogByKey.get(`${platform}:${postId}`) ?? null;
+    return this.catalogByKey.get(key) ?? null;
   }
 
   getVideoDetails(platform: Platform, postId: string): VideoDetails | null {
@@ -1125,8 +1853,9 @@ export class WarehouseStore {
       if (rawJson) {
         try {
           const parsed = JSON.parse(rawJson) as AssessmentJson;
-          if (typeof parsed.summary_vi === "string" && parsed.summary_vi.trim()) {
-            summaryVi = parsed.summary_vi.trim();
+          const parsedSummary = pickNonEmptyText(parsed.summary_vi, parsed.summary);
+          if (parsedSummary) {
+            summaryVi = parsedSummary;
           }
           if (typeof parsed.visual_observation === "string" && parsed.visual_observation.trim()) {
             visualObservation = parsed.visual_observation.trim();
@@ -1139,8 +1868,12 @@ export class WarehouseStore {
             };
           }
           if (parsed.quality && typeof parsed.quality === "object") {
-            if (typeof parsed.quality.reasoning_vi === "string" && parsed.quality.reasoning_vi.trim()) {
-              qualityReasoningVi = parsed.quality.reasoning_vi.trim();
+            const parsedReasoning = pickNonEmptyText(
+              parsed.quality.reasoning_vi,
+              parsed.quality.reasoning,
+            );
+            if (parsedReasoning) {
+              qualityReasoningVi = parsedReasoning;
             }
             if (parsed.quality.dimensions && typeof parsed.quality.dimensions === "object") {
               const cleanDims: Record<string, number> = {};

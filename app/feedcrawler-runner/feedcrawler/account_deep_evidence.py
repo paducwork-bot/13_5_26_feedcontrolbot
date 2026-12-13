@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from feedcrawler.media_quality import (
     build_low_quality_warning,
-    is_below_min_quality,
+    needs_quality_warning,
     notify_low_video_quality,
     probe_video_quality,
 )
@@ -542,7 +542,11 @@ def _stage_sample_media(
     if staged and subtitle_dir is not None and subtitle_dir.is_dir():
         sidecar_exts = {".vtt", ".srt"} | (AUDIO_EXTENSIONS if is_album else set())
         for sub in sorted(subtitle_dir.glob("*")):
-            if sub.is_file() and sub.suffix.lower() in sidecar_exts and sub.stat().st_size > 0:
+            if (
+                sub.is_file()
+                and (sub.suffix.lower() in sidecar_exts or sub.name == "subtitles.json")
+                and sub.stat().st_size > 0
+            ):
                 try:
                     shutil.copy2(sub, post_dir / sub.name)
                 except OSError:
@@ -597,11 +601,21 @@ def _extract_bounded_audio_clip(
 def _transcribe_audio_local(audio_path: Path) -> str:
     """Transcribe local audio via mlx-whisper when available; returns empty string on failure."""
     try:
+        from feedcrawler.asr_filter import sanitize_asr_segments
         from feedcrawler.warehouse import DEFAULT_WHISPER_MODEL, _default_mlx_transcribe
 
         model = os.environ.get("WHISPER_MODEL", "").strip() or DEFAULT_WHISPER_MODEL
-        result = _default_mlx_transcribe(audio_path, model)
-        text = str((result or {}).get("text") or "")
+        result = _default_mlx_transcribe(audio_path, model) or {}
+        raw_segs = [s for s in (result.get("segments") or []) if isinstance(s, dict)]
+        vad_meta = result.get("vad") if isinstance(result.get("vad"), dict) else {}
+        dur = vad_meta.get("audio_duration_sec")
+        if not raw_segs:
+            raw_text = re.sub(r"\s+", " ", str(result.get("text") or "")).strip()
+            if not raw_text:
+                return ""
+            raw_segs = [{"start": 0.0, "end": float(dur) if dur else 5.0, "text": raw_text}]
+        clean = sanitize_asr_segments(raw_segs, duration_sec=float(dur) if dur else None)
+        text = " ".join(str(s.get("text") or "").strip() for s in clean.segments)
         return re.sub(r"\s+", " ", text).strip()
     except Exception as exc:
         LOGGER.debug(
@@ -611,13 +625,18 @@ def _transcribe_audio_local(audio_path: Path) -> str:
 
 
 def _read_best_subtitle_text(subtitle_dir: Path) -> str:
-    """Parse the richest .vtt/.srt subtitle file in subtitle_dir into plain text."""
-    from feedcrawler.warehouse import subtitle_to_script_text
+    """Parse the richest non-translated .vtt/.srt subtitle file in subtitle_dir into plain text."""
+    from feedcrawler.warehouse import load_bundle_subtitle_sources, subtitle_to_script_text
 
-    best = ""
-    candidates = sorted(
+    sub_sources = load_bundle_subtitle_sources(subtitle_dir)
+    all_candidates = sorted(
         p for p in subtitle_dir.glob("*") if p.is_file() and p.suffix.lower() in {".vtt", ".srt"}
     )
+    original_candidates = [
+        p for p in all_candidates if sub_sources.get(p.name) != "platform_translated"
+    ]
+    candidates = original_candidates or all_candidates
+    best = ""
     for path in candidates:
         try:
             text = subtitle_to_script_text(path.read_text(encoding="utf-8", errors="replace"))
@@ -831,7 +850,7 @@ async def inspect_shortvideo_samples(
                     probed = probe_video_quality(vids[0])
                     if probed is not None:
                         sample_quality = probed
-                        if is_below_min_quality(probed):
+                        if needs_quality_warning(probed):
                             sample_low_quality_warning = build_low_quality_warning(
                                 platform=str(getattr(client, "platform", "") or ""),
                                 quality=probed,
@@ -1005,7 +1024,7 @@ def inspect_longvideo_samples(
             if duration_sec is None or duration_sec <= MAX_LONGVIDEO_DOWNLOAD_SECONDS:
                 dl_opts: dict[str, Any] = {
                     "format": "bestvideo+bestaudio/best",
-                    "format_sort": ["res", "fps", "hdr:12", "vbr", "abr", "ext:mp4:m4a"],
+                    "format_sort": ["lang", "res", "fps", "hdr:12", "vbr", "abr", "ext:mp4:m4a"],
                     "merge_output_format": "mp4",
                     "max_filesize": sample_max_media_bytes(),
                     "outtmpl": str(tmp_dir / "media_%(id)s.%(ext)s"),
@@ -1036,7 +1055,7 @@ def inspect_longvideo_samples(
                 sample_quality = probe_video_quality(media_paths[0])
                 if sample_quality is not None:
                     post["_video_quality"] = sample_quality
-                    if is_below_min_quality(sample_quality):
+                    if needs_quality_warning(sample_quality):
                         sample_low_quality_warning = build_low_quality_warning(
                             platform=platform,
                             quality=sample_quality,

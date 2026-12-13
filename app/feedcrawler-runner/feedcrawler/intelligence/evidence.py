@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -75,7 +76,7 @@ def detect_scene_timestamps(
                 "-i",
                 str(video_path),
                 "-vf",
-                f"select='gt(scene,{threshold})',showinfo",
+                f"fps=2,scale=320:-2,select='gt(scene,{threshold})',showinfo",
                 "-an",
                 "-f",
                 "null",
@@ -131,9 +132,11 @@ def plan_timeline_timestamps(
                 break
 
     candidates.sort(key=lambda item: item[1])
-    # Assign deterministic filenames sorted chronologically
+    # Assign deterministic timestamp-qualified filenames sorted chronologically so
+    # different sampling passes (e.g. 3-frame probe vs 5..10-frame final) never collide.
     return [
-        (f"f{idx:02d}_{label}", ts) for idx, (label, ts) in enumerate(candidates[:count], start=1)
+        (f"f{idx:02d}_{label}_t{max(0, int(round(ts * 100))):06d}", ts)
+        for idx, (label, ts) in enumerate(candidates[:count], start=1)
     ]
 
 
@@ -192,6 +195,10 @@ def extract_frames_at_points(
     return extracted
 
 
+_OCR_COMPILE_LOCK = threading.Lock()
+_OCR_BINARY_CACHE: dict[Path, Path] = {}
+
+
 def _ensure_compiled_vision_ocr_binary(cache_dir: Path | None = None) -> Path | None:
     if sys.platform != "darwin" or not SWIFT_OCR_SCRIPT.is_file():
         return None
@@ -199,43 +206,56 @@ def _ensure_compiled_vision_ocr_binary(cache_dir: Path | None = None) -> Path | 
     if not swiftc:
         return None
 
-    base_cache = cache_dir or (Path(tempfile.gettempdir()) / "feedcontrol-ocr-cache")
-    base_cache.mkdir(parents=True, exist_ok=True)
-    script_hash = hashlib.sha256(SWIFT_OCR_SCRIPT.read_bytes()).hexdigest()[:12]
-    binary = base_cache / f"ocr_vision_{script_hash}"
-    if binary.is_file() and os.access(binary, os.X_OK):
-        return binary
+    base_cache = (cache_dir or (Path(tempfile.gettempdir()) / "feedcontrol-ocr-cache")).resolve()
+    cached = _OCR_BINARY_CACHE.get(base_cache)
+    if cached is not None and cached.is_file() and os.access(cached, os.X_OK):
+        return cached
 
-    module_cache = base_cache / "swift-module-cache"
-    module_cache.mkdir(parents=True, exist_ok=True)
-    tmp_bin = base_cache / f".ocr_vision_{script_hash}.{os.getpid()}"
-    env = dict(os.environ)
-    env["TMPDIR"] = str(base_cache)
-    try:
-        proc = subprocess.run(
-            [
-                swiftc,
-                "-O",
-                "-module-cache-path",
-                str(module_cache),
-                str(SWIFT_OCR_SCRIPT),
-                "-o",
-                str(tmp_bin),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            env=env,
-            check=False,
-        )
-        if proc.returncode == 0 and tmp_bin.is_file():
-            tmp_bin.replace(binary)
+    with _OCR_COMPILE_LOCK:
+        cached = _OCR_BINARY_CACHE.get(base_cache)
+        if cached is not None and cached.is_file() and os.access(cached, os.X_OK):
+            return cached
+
+        base_cache.mkdir(parents=True, exist_ok=True)
+        script_hash = hashlib.sha256(SWIFT_OCR_SCRIPT.read_bytes()).hexdigest()[:12]
+        binary = base_cache / f"ocr_vision_{script_hash}"
+        if binary.is_file() and os.access(binary, os.X_OK):
+            _OCR_BINARY_CACHE[base_cache] = binary
             return binary
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    finally:
-        tmp_bin.unlink(missing_ok=True)
-    return None
+
+        module_cache = base_cache / "swift-module-cache"
+        module_cache.mkdir(parents=True, exist_ok=True)
+        fd, raw_tmp = tempfile.mkstemp(prefix=f".ocr_vision_{script_hash}.", dir=base_cache)
+        os.close(fd)
+        tmp_bin = Path(raw_tmp)
+        env = dict(os.environ)
+        env["TMPDIR"] = str(base_cache)
+        try:
+            proc = subprocess.run(
+                [
+                    swiftc,
+                    "-O",
+                    "-module-cache-path",
+                    str(module_cache),
+                    str(SWIFT_OCR_SCRIPT),
+                    "-o",
+                    str(tmp_bin),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=env,
+                check=False,
+            )
+            if proc.returncode == 0 and tmp_bin.is_file():
+                tmp_bin.replace(binary)
+                _OCR_BINARY_CACHE[base_cache] = binary
+                return binary
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            tmp_bin.unlink(missing_ok=True)
+        return None
 
 
 def run_apple_vision_ocr(
@@ -447,45 +467,72 @@ def collect_adaptive_evidence(
         video_file = resolve_relpath(root, video_assets[0]["relpath"])
         dur = (manifest.get("media_probe") or {}).get("duration_sec")
         frames_dir = bundle_dir / "assessments" / "frames_adaptive"
+        frames_dir.mkdir(parents=True, exist_ok=True)
 
-        # Step 1: Fast 3-point probe to estimate on-screen text density
+        # Step 1: Fast 3-point probe in an isolated temp dir so probe filenames never
+        # collide with or pollute final adaptive keyframes.
         probe_points = plan_timeline_timestamps(dur, target_count=3)
-        probe_frames = extract_frames_at_points(video_file, frames_dir, probe_points)
-        probe_paths = [fr["path"] for fr in probe_frames]
-        probe_ocr_map = ocr_runner(probe_paths) if (enable_ocr and probe_paths) else {}
-        probe_ocr = deduplicate_ocr_frames(
-            [(fr["label"], probe_ocr_map.get(str(fr["path"]), [])) for fr in probe_frames]
-        )
+        probe_ocr_by_ts: dict[float, list[str]] = {}
+        with tempfile.TemporaryDirectory(prefix=".probe-", dir=frames_dir) as probe_tmp:
+            probe_dir = Path(probe_tmp)
+            probe_frames = extract_frames_at_points(video_file, probe_dir, probe_points)
+            probe_paths = [fr["path"] for fr in probe_frames]
+            probe_ocr_map = ocr_runner(probe_paths) if (enable_ocr and probe_paths) else {}
+            probe_path_by_ts: dict[float, Path] = {}
+            for fr in probe_frames:
+                ts_key = round(float(fr["time_seconds"]), 2)
+                fpath_probe: Path = fr["path"]
+                if fpath_probe.is_file() and fpath_probe.stat().st_size > 0:
+                    probe_path_by_ts[ts_key] = fpath_probe
+                if str(fpath_probe) in probe_ocr_map:
+                    probe_ocr_by_ts[ts_key] = probe_ocr_map[str(fpath_probe)]
+            probe_ocr = deduplicate_ocr_frames(
+                [(fr["label"], probe_ocr_map.get(str(fr["path"]), [])) for fr in probe_frames]
+            )
 
-        has_rich_transcript = len(script_text.strip()) >= 40
-        probe_ocr_chars = probe_ocr["total_chars"]
+            has_rich_transcript = len(script_text.strip()) >= 40
+            probe_ocr_chars = probe_ocr["total_chars"]
 
-        # Step 2: Scene detection & adaptive sampling count
-        if not has_rich_transcript and probe_ocr_chars >= 18:
-            evidence_profile = "text_heavy"
-            scenes = scene_runner(video_file, dur)
-            scene_count = len(scenes)
-            target_count = 10
-            max_vision = 6
-        elif not has_rich_transcript:
-            evidence_profile = "motion_visual"
-            scenes = scene_runner(video_file, dur)
-            scene_count = len(scenes)
-            target_count = 8
-            max_vision = 8
-        elif probe_ocr_chars >= 25:
-            evidence_profile = "speech_tutorial_ocr"
-            scenes = scene_runner(video_file, dur)
-            scene_count = len(scenes)
-            target_count = 6
-            max_vision = 6
-        else:
-            evidence_profile = "speech_talking_head"
-            scenes = []
-            target_count = 5
-            max_vision = 5
+            # Step 2: Scene detection & adaptive sampling count
+            if not has_rich_transcript and probe_ocr_chars >= 18:
+                evidence_profile = "text_heavy"
+                scenes = scene_runner(video_file, dur)
+                scene_count = len(scenes)
+                target_count = 10
+                max_vision = 6
+            elif not has_rich_transcript:
+                evidence_profile = "motion_visual"
+                scenes = scene_runner(video_file, dur)
+                scene_count = len(scenes)
+                target_count = 8
+                max_vision = 8
+            elif probe_ocr_chars >= 25:
+                evidence_profile = "speech_tutorial_ocr"
+                scenes = scene_runner(video_file, dur)
+                scene_count = len(scenes)
+                target_count = 6
+                max_vision = 6
+            else:
+                evidence_profile = "speech_talking_head"
+                scenes = []
+                target_count = 5
+                max_vision = 5
 
-        points = plan_timeline_timestamps(dur, target_count=target_count, scene_timestamps=scenes)
+            points = plan_timeline_timestamps(
+                dur, target_count=target_count, scene_timestamps=scenes
+            )
+            # Reuse exact-timestamp probe JPEGs (e.g. hook) without re-running ffmpeg
+            for label, ts in points:
+                ts_key = round(float(ts), 2)
+                target_jpg = frames_dir / f"{label}.jpg"
+                src_probe = probe_path_by_ts.get(ts_key)
+                if (
+                    src_probe is not None
+                    and src_probe.is_file()
+                    and not (target_jpg.is_file() and target_jpg.stat().st_size > 0)
+                ):
+                    shutil.copy2(src_probe, target_jpg)
+
         frames = extract_frames_at_points(video_file, frames_dir, points)
         for fr in frames:
             fpath: Path = fr["path"]
@@ -498,11 +545,18 @@ def collect_adaptive_evidence(
                 }
             )
 
-        # Step 3: Run OCR across all sampled frames (skipping re-OCR of already probed files)
+        # Step 3: Run OCR across all sampled frames (reusing probed results by exact timestamp)
         if enable_ocr and all_frame_paths:
-            missing_ocr = [p for p in all_frame_paths if str(p) not in probe_ocr_map]
+            reused_ocr: dict[str, list[str]] = {}
+            missing_ocr: list[Path] = []
+            for rec, fp in zip(all_frame_records, all_frame_paths, strict=True):
+                ts_key = round(float(rec["time_seconds"]), 2)
+                if ts_key in probe_ocr_by_ts:
+                    reused_ocr[str(fp)] = probe_ocr_by_ts[ts_key]
+                else:
+                    missing_ocr.append(fp)
             extra_ocr = ocr_runner(missing_ocr) if missing_ocr else {}
-            combined_ocr = {**probe_ocr_map, **extra_ocr}
+            combined_ocr = {**reused_ocr, **extra_ocr}
             ocr_merged = deduplicate_ocr_frames(
                 [
                     (rec["label"], combined_ocr.get(str(fp), []))

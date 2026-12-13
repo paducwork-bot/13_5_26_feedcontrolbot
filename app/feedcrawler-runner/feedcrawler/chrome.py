@@ -7,6 +7,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -38,6 +39,8 @@ PROFILE_COPY_IGNORED_NAMES = {
     "lockfile",
 }
 _DEBUG_PORT_PATTERN = re.compile(r"--remote-debugging-port=(\d+)")
+_USER_DATA_DIR_PREFIX = "--user-data-dir="
+_PROFILE_DIR_PREFIX = "--profile-directory="
 _SINGLETON_LOCK_FILES = (
     "SingletonLock",
     "SingletonSocket",
@@ -97,6 +100,25 @@ def _extract_debug_port_from_args(args: object) -> int | None:
         return None
     if isinstance(args, str):
         return _extract_debug_port_from_text(args)
+    return None
+
+
+def _extract_flag_from_args(args: object, prefix: str) -> str | None:
+    if isinstance(args, (list, tuple)):
+        for part in args:
+            text = str(part)
+            if text.startswith(prefix):
+                val = text[len(prefix) :].strip()
+                if val:
+                    return val
+        return None
+    if isinstance(args, str):
+        idx = args.find(prefix)
+        if idx != -1:
+            tail = args[idx + len(prefix) :]
+            val = tail.split(None, 1)[0].strip()
+            if val:
+                return val
     return None
 
 
@@ -207,15 +229,58 @@ def find_running_chrome_devtools(
     return None
 
 
-def open_cdp_tab(debug_port: int, target_url: str, timeout: float = 15.0) -> tuple[str, str]:
+def _has_other_process_chrome_lease(debug_port: int | None = None) -> bool:
+    """Return True if another live process holds an active SoftwareFactory Chrome lease on this port."""
+    state_root = os.environ.get("SF_CHROME_STATE_DIR", "").strip()
+    base = Path(state_root).expanduser() if state_root else Path("/Volumes/WD_BLACK/System/Temp/sf-chrome-state")
+    leases_root = base / "leases"
+    if not leases_root.is_dir():
+        return False
+    my_pid = os.getpid()
+    try:
+        for lease_file in leases_root.glob("*/lease-*.json"):
+            try:
+                data = json.loads(lease_file.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                pid = int(data.get("pid") or -1)
+                lease_port = data.get("debug_port")
+            except (OSError, ValueError):
+                continue
+            if debug_port and lease_port is not None and int(lease_port) != int(debug_port):
+                continue
+            if pid > 0 and pid != my_pid and _pid_is_alive(pid):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def open_cdp_tab(
+    debug_port: int,
+    target_url: str,
+    timeout: float = 15.0,
+    *,
+    new_window: bool | None = None,
+) -> tuple[str, str]:
     info = devtools_version_info(debug_port, timeout=min(timeout, 3.0))
     browser_ws = str((info or {}).get("webSocketDebuggerUrl") or "")
+    want_new_window = _has_other_process_chrome_lease(debug_port) if new_window is None else bool(new_window)
     target_id = ""
     if browser_ws:
         cdp = CDPClient(browser_ws, timeout=int(max(5, timeout)))
         try:
-            created = cdp.call("Target.createTarget", {"url": target_url}) or {}
+            params: dict[str, object] = {"url": target_url}
+            if want_new_window:
+                params["newWindow"] = True
+            try:
+                created = cdp.call("Target.createTarget", params) or {}
+            except Exception:
+                created = {}
             target_id = str(created.get("targetId") or "")
+            if not target_id and want_new_window:
+                created = cdp.call("Target.createTarget", {"url": target_url}) or {}
+                target_id = str(created.get("targetId") or "")
         finally:
             cdp.close()
 
@@ -273,7 +338,7 @@ def close_cdp_tab(debug_port: int, target_id: str, timeout: float = 5.0) -> bool
 
 
 def graceful_close_chrome_via_cdp(debug_port: int, timeout: float = 5.0) -> bool:
-    info = devtools_version_info(debug_port, timeout=min(timeout, 2.0))
+    info = devtools_version_info(debug_port, timeout=min(timeout, 3.0))
     browser_ws = str((info or {}).get("webSocketDebuggerUrl") or "")
     if not browser_ws:
         return False
@@ -294,6 +359,108 @@ def graceful_close_chrome_via_cdp(debug_port: int, timeout: float = 5.0) -> bool
                 cdp.close()
             except Exception:
                 pass
+
+
+def _terminate_macos_app(pid: int, timeout: float = 5.0) -> bool:
+    """Ask a macOS Chrome/Chromium instance to quit cleanly via AppKit (equivalent to Cmd+Q)."""
+    if sys.platform != "darwin":
+        return False
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    jxa = (
+        'ObjC.import("AppKit");'
+        f"var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier({pid});"
+        'var bid = app && app.bundleIdentifier ? ObjC.unwrap(app.bundleIdentifier) : "";'
+        'var name = app && app.localizedName ? ObjC.unwrap(app.localizedName) : "";'
+        "var isChrome = /chrome|chromium/i.test(bid) || /chrome|chromium/i.test(name);"
+        "(app && isChrome) ? app.terminate : false;"
+    )
+    try:
+        res = subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e", jxa],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return res.returncode == 0 and res.stdout.strip().lower() == "true"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _wait_for_helper_processes_exit(
+    profile_dir: str | os.PathLike[str],
+    timeout: float = 3.0,
+    poll_interval: float = 0.15,
+) -> bool:
+    """Passively wait for helper processes (NetworkService/StorageService) to finish flushing."""
+    profile_path = Path(profile_dir).expanduser()
+    if not profile_path.is_dir():
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while time.monotonic() < deadline:
+        if not chrome_profile_processes(profile_path, include_helpers=True):
+            return True
+        time.sleep(poll_interval)
+    return not chrome_profile_processes(profile_path, include_helpers=True)
+
+
+def _normalize_clean_exit_preferences(
+    profile_dir: str | os.PathLike[str],
+    profile_directory: str = DEFAULT_PROFILE_DIRECTORY,
+) -> bool:
+    """Clear Chromium sticky-crash `profile.exit_type` ONLY after a verified graceful exit."""
+    profile_path = Path(profile_dir).expanduser()
+    prefs_path = profile_path / (profile_directory or DEFAULT_PROFILE_DIRECTORY) / "Preferences"
+    if not prefs_path.is_file() or prefs_path.is_symlink():
+        return False
+    if chrome_profile_processes(profile_path, include_helpers=False):
+        return False
+    try:
+        st = prefs_path.stat()
+        orig_mode = (st.st_mode & 0o777) or 0o600
+        data = json.loads(prefs_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    prof = data.get("profile")
+    if not isinstance(prof, dict):
+        return False
+
+    changed = False
+    if prof.get("exit_type") in ("Crashed", "SessionEnded"):
+        prof["exit_type"] = "Normal"
+        changed = True
+    if prof.get("exited_cleanly") is False:
+        prof["exited_cleanly"] = True
+        changed = True
+    if not changed:
+        return False
+
+    tmp_path = prefs_path.parent / f".Preferences.fc_tmp.{os.getpid()}.{time.time_ns()}"
+    try:
+        encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, orig_mode)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(encoded)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        os.chmod(tmp_path, orig_mode)
+        os.replace(tmp_path, prefs_path)
+        return True
+    except OSError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -365,15 +532,49 @@ def terminate_browser_process(
     except Exception:
         pass
 
-    port = debug_port or _extract_debug_port_from_args(getattr(browser_process, "args", None))
-    if port is not None and graceful_close_chrome_via_cdp(port):
-        try:
-            browser_process.wait(timeout=graceful_timeout)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        except Exception as error:
-            print(f"Failed waiting for Chrome to close via CDP: {error}")
+    proc_args = getattr(browser_process, "args", None)
+    profile_dir = _extract_flag_from_args(proc_args, _USER_DATA_DIR_PREFIX)
+    profile_directory = (
+        _extract_flag_from_args(proc_args, _PROFILE_DIR_PREFIX) or DEFAULT_PROFILE_DIRECTORY
+    )
+
+    candidate_ports: list[int] = []
+    for cand in (
+        debug_port,
+        _extract_debug_port_from_args(proc_args),
+        _devtools_active_port(profile_dir) if profile_dir else None,
+    ):
+        if isinstance(cand, int) and cand > 0 and cand not in candidate_ports:
+            candidate_ports.append(cand)
+
+    for port in candidate_ports:
+        if graceful_close_chrome_via_cdp(port):
+            try:
+                browser_process.wait(timeout=graceful_timeout)
+                if profile_dir:
+                    _wait_for_helper_processes_exit(profile_dir, timeout=3.0)
+                    _normalize_clean_exit_preferences(profile_dir, profile_directory)
+                    clean_stale_chrome_locks(profile_dir)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            except Exception as error:
+                print(f"Failed waiting for Chrome to close via CDP: {error}")
+
+    pid = getattr(browser_process, "pid", None)
+    if sys.platform == "darwin" and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        if _terminate_macos_app(pid):
+            try:
+                browser_process.wait(timeout=DEFAULT_TERMINATE_TIMEOUT)
+                if profile_dir:
+                    _wait_for_helper_processes_exit(profile_dir, timeout=3.0)
+                    _normalize_clean_exit_preferences(profile_dir, profile_directory)
+                    clean_stale_chrome_locks(profile_dir)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            except Exception as error:
+                print(f"Failed waiting for Chrome to close via macOS AppKit: {error}")
 
     try:
         browser_process.terminate()
@@ -383,6 +584,9 @@ def terminate_browser_process(
         browser_process.wait(timeout=5)
     except Exception as error:
         print(f"Failed to close Chrome runtime process: {error}")
+    if profile_dir:
+        _wait_for_helper_processes_exit(profile_dir, timeout=2.0)
+        clean_stale_chrome_locks(profile_dir)
 
 
 def close_chrome_profile(
@@ -399,6 +603,7 @@ def close_chrome_profile(
             "message": "Chrome profile is already closed.",
             "closed": [],
             "method": "none",
+            "normalized_exit_type": False,
         }
 
     main_pids = [int(proc["pid"]) for proc in main_processes]
@@ -420,13 +625,36 @@ def close_chrome_profile(
             cdp_sent = True
 
     if cdp_sent and _wait_for_pids_exit(main_pids, graceful_timeout):
+        _wait_for_helper_processes_exit(profile_path, timeout=3.0)
+        normalized = _normalize_clean_exit_preferences(profile_path)
         clean_stale_chrome_locks(profile_path)
         return {
             "ok": True,
             "message": f"Gracefully closed {len(main_pids)} Chrome process(es) via CDP.",
             "closed": main_pids,
             "method": "cdp",
+            "normalized_exit_type": normalized,
         }
+
+    remaining = [pid for pid in main_pids if _pid_is_alive(pid)]
+    if remaining and sys.platform == "darwin":
+        appkit_sent = False
+        for pid in remaining:
+            if _terminate_macos_app(pid):
+                appkit_sent = True
+        if appkit_sent and _wait_for_pids_exit(remaining, DEFAULT_TERMINATE_TIMEOUT):
+            _wait_for_helper_processes_exit(profile_path, timeout=3.0)
+            normalized = _normalize_clean_exit_preferences(profile_path)
+            clean_stale_chrome_locks(profile_path)
+            return {
+                "ok": True,
+                "message": (
+                    f"Gracefully closed {len(main_pids)} Chrome process(es) via macOS AppKit."
+                ),
+                "closed": main_pids,
+                "method": "macos_app_terminate",
+                "normalized_exit_type": normalized,
+            }
 
     remaining = [pid for pid in main_pids if _pid_is_alive(pid)]
     for pid in remaining:
@@ -436,12 +664,14 @@ def close_chrome_profile(
             pass
 
     if _wait_for_pids_exit(remaining, DEFAULT_TERMINATE_TIMEOUT):
+        _wait_for_helper_processes_exit(profile_path, timeout=2.0)
         clean_stale_chrome_locks(profile_path)
         return {
             "ok": True,
             "message": f"Closed {len(main_pids)} Chrome main process(es) via SIGTERM.",
             "closed": main_pids,
             "method": "sigterm",
+            "normalized_exit_type": False,
         }
 
     still_alive = [pid for pid in remaining if _pid_is_alive(pid)]
@@ -451,12 +681,14 @@ def close_chrome_profile(
         except OSError:
             pass
     _wait_for_pids_exit(still_alive, 5.0)
+    _wait_for_helper_processes_exit(profile_path, timeout=2.0)
     clean_stale_chrome_locks(profile_path)
     return {
         "ok": True,
         "message": f"Closed {len(main_pids)} Chrome process(es) (forced {len(still_alive)}).",
         "closed": main_pids,
         "method": "sigkill",
+        "normalized_exit_type": False,
     }
 
 

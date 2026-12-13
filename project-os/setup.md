@@ -34,11 +34,13 @@ test -f .env || cp .env.example .env
 ```
 
 Fill `.env` with development-only values for the Worker URL, internal API secret, Telegram credentials, and Chrome profile paths.
-The default runner Chrome profile is the runner-local `.chrome-feedcontrol-profile`
-directory. The
+The default runner Chrome profile is managed centrally by SoftwareFactory at
+`/Volumes/WD_BLACK/Documents/SoftwareFactory/shared/chrome-profiles/feedcontrolbot/`
+(resolved automatically via `feedcrawler.config.runner_chrome_profile_dir()` or `CHROME_PROFILE_DIR`).
+Do not keep local Chrome profile folders inside this repository. The
 runner creates it automatically and launches Chrome from platform crawlers when browser/CDP
 access is needed. `CHROME_PROFILE_MODE=original` is the default and persists cookies/login
-sessions in `.chrome-feedcontrol-profile`. `CHROME_PROFILE_MODE=copy` launches from a
+sessions in `shared/chrome-profiles/feedcontrolbot`. `CHROME_PROFILE_MODE=copy` launches from a
 temporary copied profile and does not write new session changes back to the runner profile.
 
 To open the dedicated profile manually for login or inspection (matching the runner's exact
@@ -157,7 +159,7 @@ Self-hosted Warehouse Web (`app/rub-web`, `127.0.0.1:3220` -> `https://rub.mexxa
 
 - Source plist: `app/rub-web/launchd/com.feedcontrolbot.rub-web.plist`
 - Installed plist: `~/Library/LaunchAgents/com.feedcontrolbot.rub-web.plist`
-- Local secret config: `app/rub-web/.env` (git-ignored, `chmod 600`) with `RUB_ACCESS_TOKEN` to protect non-loopback Cloudflare Tunnel access.
+- Local secret config: `app/rub-web/.env` (git-ignored, `chmod 600`) with `RUB_ACCESS_TOKEN` (primary `owner` account) and optional `RUB_ACCOUNT_<USER_ID>=<passkey>|<Display Name>|<Description>` entries for additional isolated viewer accounts on non-loopback Cloudflare Tunnel access.
 - Build & restart: `cd app/rub-web && npm run build && launchctl kickstart -k gui/$(id -u)/com.feedcontrolbot.rub-web`
 
 ## Database Setup
@@ -293,7 +295,7 @@ Platform-specific optional names observed in docs/code:
   needed. Individual public video URLs may work without a logged-in profile.
 - Do not commit `.dev.vars`, `.env`, Pyrogram session files, local data, or logs.
 - Full runner execution can require Chrome profile access, Telegram development credentials, Worker development endpoint access, and network access to social platforms.
-- `.chrome-feedcontrol-profile/` is local runtime state. Do not commit it, copy browser
+- The SoftwareFactory-managed `shared/chrome-profiles/feedcontrolbot/` directory is local runtime state (and never stored inside this repo). Do not commit it, copy browser
   sessions from other projects into it, or print cookies/login data from it.
 - The dashboard is local-only and must not display `.env` secret values or browser cookie
   contents.

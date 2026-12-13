@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,36 +14,31 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from feedcrawler.cdp import CDPClient
-from feedcrawler.chrome import (
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = SCRIPT_DIR.parent
+REPO_ROOT = PROJECT_DIR.parents[1]
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+
+from feedcrawler.cdp import CDPClient  # noqa: E402
+from feedcrawler.chrome import (  # noqa: E402
     DEFAULT_RUNTIME_TEMP_DIR,
     build_chrome_args,
     terminate_browser_process,
 )
-
-SCRIPT_DIR = Path(__file__).resolve().parent
-PROJECT_DIR = SCRIPT_DIR.parent
-REPO_ROOT = PROJECT_DIR.parents[1]
-CHROME_RUNTIME_TEMP_DIR = Path(
-    os.environ.get("CHROME_RUNTIME_TEMP_DIR") or DEFAULT_RUNTIME_TEMP_DIR
-)
-DEFAULT_BOT_URL = os.environ.get("TELEGRAM_WEB_BOT_URL", "https://web.telegram.org/k/")
+from feedcrawler.config import runner_chrome_profile_dir  # noqa: E402
+from feedcrawler.runtime import load_env_file  # noqa: E402
 
 
-def load_env_file(path: Path) -> None:
-    if not path.exists():
-        return
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-            value = value[1:-1]
-        if key and key not in os.environ:
-            os.environ[key] = value
+def _pick_free_debug_port(preferred: int = 9299) -> int:
+    for port in (preferred, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+                return int(sock.getsockname()[1])
+            except OSError:
+                continue
+    return preferred
 
 
 def env_int(name: str, default: int) -> int:
@@ -58,15 +54,15 @@ def env_int(name: str, default: int) -> int:
 if "unittest" not in sys.modules:
     load_env_file(PROJECT_DIR / ".env")
 
+CHROME_RUNTIME_TEMP_DIR = Path(
+    os.environ.get("CHROME_RUNTIME_TEMP_DIR") or DEFAULT_RUNTIME_TEMP_DIR
+)
+DEFAULT_BOT_URL = os.environ.get("TELEGRAM_WEB_BOT_URL", "https://web.telegram.org/k/")
 CHROME_BIN = os.environ.get(
     "CHROME_BIN", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 )
-CHROME_PROFILE_DIR = Path(
-    os.environ.get("CHROME_PROFILE_DIR", PROJECT_DIR / ".chrome-feedcontrol-profile")
-).expanduser()
-if not CHROME_PROFILE_DIR.is_absolute():
-    CHROME_PROFILE_DIR = REPO_ROOT / CHROME_PROFILE_DIR
-CHROME_DEBUG_PORT = env_int("CHROME_DEBUG_PORT", 9222)
+CHROME_PROFILE_DIR = runner_chrome_profile_dir()
+CHROME_DEBUG_PORT = env_int("DEBUG_CHROME_PORT", _pick_free_debug_port(9299))
 
 
 def copy_profile_to_temp() -> Path:
@@ -272,10 +268,7 @@ def cleanup(process, runtime_profile: Path, keep_profile: bool) -> None:
     if keep_profile:
         print(f"Keeping runtime profile: {runtime_profile}")
         return
-    try:
-        shutil.rmtree(runtime_profile)
-    except FileNotFoundError:
-        pass
+    shutil.rmtree(runtime_profile, ignore_errors=True)
 
 
 def build_parser():
@@ -301,7 +294,7 @@ def build_parser():
     )
     parser.add_argument(
         "--debug-output",
-        default=str(PROJECT_DIR / "telegram_web_debug.json"),
+        default=str(Path(tempfile.gettempdir()) / "telegram_web_debug.json"),
         help="Path for dumped Telegram Web debug JSON",
     )
     parser.add_argument(

@@ -407,6 +407,10 @@ class ScheduleConsolidationTests(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as temp,
+            mock.patch.dict(
+                run_daily.os.environ,
+                {"FEEDCONTROL_LOCK_HELD": "1", "FEEDCONTROL_ML_LOCK_HELD": "1"},
+            ),
             mock.patch.object(run_daily, "DATA_DIR", Path(temp)),
             mock.patch.object(run_daily, "LOG_PATH", Path(temp) / "daily.log"),
             mock.patch.object(run_daily, "shared_chrome_session", side_effect=fake_shared_chrome),

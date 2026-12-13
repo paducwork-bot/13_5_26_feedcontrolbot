@@ -12,6 +12,7 @@ import json
 import os
 import random
 import re
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -61,7 +62,8 @@ DEFAULT_REQUEST_DELAY_BOUNDS: tuple[float, float] = (1.0, 2.0)
 DEFAULT_MAINTENANCE_DELAY_BOUNDS: tuple[float, float] = (1.0, 2.0)
 DEFAULT_CHUNK_SIZE = 20
 DEFAULT_CHUNK_PAUSE_BOUNDS: tuple[float, float] = (20.0, 30.0)
-DEFAULT_ACCOUNT_CADENCE_DAYS = 5
+DEFAULT_ACCOUNT_CADENCE_DAYS = 14
+DEFAULT_POST_MIN_AGE_HOURS = 120
 DEFAULT_CADENCE_GRACE_HOURS = 6.0
 DEFAULT_TARGET_DELAY_BOUNDS: dict[str, tuple[float, float]] = {
     "tiktok": (3.0, 7.0),
@@ -248,6 +250,11 @@ def account_cadence_days() -> int:
     return _env_int("CRAWLER_ACCOUNT_CADENCE_DAYS", DEFAULT_ACCOUNT_CADENCE_DAYS, minimum=1)
 
 
+def post_min_age_hours() -> int:
+    """Minimum post age (hours) before profile crawls ingest a post so metrics stabilize."""
+    return _env_int("CRAWLER_MIN_POST_AGE_HOURS", DEFAULT_POST_MIN_AGE_HOURS, minimum=0)
+
+
 def default_scan_limit() -> int:
     raw = os.environ.get("CRAWLER_SCAN_LIMIT", "").strip()
     if raw:
@@ -255,7 +262,12 @@ def default_scan_limit() -> int:
             return max(1, int(raw))
         except ValueError:
             pass
-    return 10 if account_cadence_days() >= 5 else 5
+    cadence = account_cadence_days()
+    if cadence >= 14:
+        return 50
+    if cadence >= 7:
+        return 30
+    return 15 if cadence >= 5 else 10
 
 
 def crawl_cadence_state_path(data_dir: str | os.PathLike[str] | None = None) -> Path:
@@ -426,9 +438,17 @@ def _load_state(path: Path) -> dict[str, dict[str, Any]]:
 
 def _save_state(path: Path, state: dict[str, dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    content = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+    fd, raw_tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def cooldown_status(

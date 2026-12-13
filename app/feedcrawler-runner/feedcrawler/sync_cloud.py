@@ -5,6 +5,9 @@ import datetime
 import hashlib
 import json
 import os
+import tempfile
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -33,7 +36,16 @@ def required_env(name: str) -> str:
     return value
 
 
-def api_request(method: str, path: str, payload: dict | None = None, timeout: int = 60):
+_RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
+def api_request(
+    method: str,
+    path: str,
+    payload: dict | None = None,
+    timeout: int = 60,
+    max_attempts: int = 3,
+):
     base_url = required_env("CLOUDFLARE_API_URL").rstrip("/")
     secret = required_env("INTERNAL_API_SECRET")
     data = None
@@ -45,9 +57,28 @@ def api_request(method: str, path: str, payload: dict | None = None, timeout: in
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["content-type"] = "application/json"
-    request = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        request = urllib.request.Request(
+            f"{base_url}{path}", data=data, headers=headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            if error.code not in _RETRYABLE_HTTP_STATUSES or attempt + 1 >= attempts:
+                raise
+            retry_after_raw = error.headers.get("Retry-After") if error.headers else None
+            try:
+                delay = min(15.0, max(0.5, float(retry_after_raw))) if retry_after_raw else 0.0
+            except ValueError:
+                delay = 0.0
+            time.sleep(delay or (1.5 * (attempt + 1)))
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(1.5 * (attempt + 1))
 
 
 def normalize_snapshot(snapshot: dict, run_id: str | None = None) -> dict:
@@ -76,7 +107,17 @@ def fetch_cloud_snapshot(run_id: str | None = None, timeout: int = 60) -> dict:
 
 def write_json(path: Path, payload: dict) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    fd, raw_tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return path
 
 

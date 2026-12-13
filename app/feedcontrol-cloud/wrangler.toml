@@ -1,6 +1,24 @@
 name = "feedcontrolbot"
 main = "src/index.ts"
-compatibility_date = "2026-05-18"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+REQUIRE_WEBHOOK_SECRET = "1"
+
+[placement]
+mode = "smart"
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.1
 
 [[d1_databases]]
 binding = "DB"

@@ -138,6 +138,42 @@ class ChromeLifecycleTest(unittest.TestCase):
             with (
                 mock.patch.object(chrome, "chrome_profile_processes", return_value=main_procs),
                 mock.patch.object(chrome, "graceful_close_chrome_via_cdp", return_value=False),
+                mock.patch.object(chrome, "_terminate_macos_app", return_value=False),
+                mock.patch.object(chrome, "_pid_is_alive", return_value=True),
+                mock.patch.object(chrome, "_wait_for_pids_exit", return_value=True),
+                mock.patch.object(chrome, "_wait_for_helper_processes_exit", return_value=True),
+                mock.patch.object(chrome, "clean_stale_chrome_locks"),
+                mock.patch.object(chrome.os, "kill") as os_kill,
+            ):
+                result = chrome.close_chrome_profile(profile_dir)
+
+            self.assertEqual(result["method"], "sigterm")
+            self.assertFalse(result["normalized_exit_type"])
+            os_kill.assert_called_once_with(6001, signal.SIGTERM)
+
+    def test_close_chrome_profile_uses_macos_appkit_before_sigterm_and_normalizes_sticky_crash(
+        self,
+    ):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            profile_dir = Path(temp_dir)
+            (profile_dir / "Default").mkdir(parents=True)
+            prefs = profile_dir / "Default/Preferences"
+            prefs.write_text(
+                _json.dumps({"profile": {"exit_type": "Crashed", "keep": 1}}), encoding="utf-8"
+            )
+            main_procs = [{"pid": 6002, "command": "Chrome", "debug_port": 9222}]
+
+            with (
+                mock.patch.object(chrome.sys, "platform", "darwin"),
+                mock.patch.object(
+                    chrome,
+                    "chrome_profile_processes",
+                    side_effect=[main_procs, [], [], []],
+                ),
+                mock.patch.object(chrome, "graceful_close_chrome_via_cdp", return_value=False),
+                mock.patch.object(chrome, "_terminate_macos_app", return_value=True) as appkit_mock,
                 mock.patch.object(chrome, "_pid_is_alive", return_value=True),
                 mock.patch.object(chrome, "_wait_for_pids_exit", return_value=True),
                 mock.patch.object(chrome, "clean_stale_chrome_locks"),
@@ -145,8 +181,45 @@ class ChromeLifecycleTest(unittest.TestCase):
             ):
                 result = chrome.close_chrome_profile(profile_dir)
 
-            self.assertEqual(result["method"], "sigterm")
-            os_kill.assert_called_once_with(6001, signal.SIGTERM)
+            self.assertEqual(result["method"], "macos_app_terminate")
+            self.assertTrue(result["normalized_exit_type"])
+            appkit_mock.assert_called_once_with(6002)
+            os_kill.assert_not_called()
+            data = _json.loads(prefs.read_text(encoding="utf-8"))
+            self.assertEqual(data["profile"]["exit_type"], "Normal")
+            self.assertEqual(data["profile"]["keep"], 1)
+
+    def test_terminate_browser_process_uses_macos_appkit_before_sigterm_and_normalizes_prefs(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            profile_dir = Path(temp_dir)
+            (profile_dir / "Default").mkdir(parents=True)
+            prefs = profile_dir / "Default/Preferences"
+            prefs.write_text(_json.dumps({"profile": {"exit_type": "Crashed"}}), encoding="utf-8")
+            proc = mock.MagicMock()
+            proc.pid = 7007
+            proc.poll.return_value = None
+            proc.args = [
+                chrome.DEFAULT_CHROME_BIN,
+                f"--user-data-dir={profile_dir}",
+                "--profile-directory=Default",
+                "--remote-debugging-port=9227",
+            ]
+            with (
+                mock.patch.object(chrome.sys, "platform", "darwin"),
+                mock.patch.object(chrome, "graceful_close_chrome_via_cdp", return_value=False),
+                mock.patch.object(chrome, "_terminate_macos_app", return_value=True) as appkit_mock,
+                mock.patch.object(chrome, "chrome_profile_processes", return_value=[]),
+            ):
+                chrome.terminate_browser_process(proc, debug_port=9227)
+
+            appkit_mock.assert_called_once_with(7007)
+            proc.terminate.assert_not_called()
+            proc.kill.assert_not_called()
+            self.assertEqual(
+                _json.loads(prefs.read_text(encoding="utf-8"))["profile"]["exit_type"], "Normal"
+            )
 
     def test_clean_stale_chrome_locks_removes_dead_locks_only_when_not_running(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -226,6 +299,48 @@ class ChromeLifecycleTest(unittest.TestCase):
             self.assertIn("--profile-directory=Default", dash_cmd)
             self.assertIn("--new-window", dash_cmd)
             self.assertTrue(popen.call_args.kwargs.get("start_new_session"))
+
+    def test_open_cdp_tab_reuses_window_when_idle_and_splits_when_other_task_running(self):
+        fake_cdp = mock.MagicMock()
+        fake_cdp.call.return_value = {"targetId": "target-win-1"}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return b'[{"id":"target-win-1","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/page/target-win-1"}]'
+
+        with (
+            mock.patch.object(
+                chrome,
+                "devtools_version_info",
+                return_value={"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/abc"},
+            ),
+            mock.patch.object(chrome, "CDPClient", return_value=fake_cdp),
+            mock.patch.object(chrome.urllib.request, "urlopen", return_value=_FakeResp()),
+        ):
+            # Idle (no other running process lease) -> reuses existing window (no newWindow spam)
+            with mock.patch.object(chrome, "_has_other_process_chrome_lease", return_value=False):
+                tid, ws = chrome.open_cdp_tab(9222, "https://www.tiktok.com/@demo")
+            self.assertEqual(tid, "target-win-1")
+            self.assertEqual(ws, "ws://127.0.0.1:9222/devtools/page/target-win-1")
+            fake_cdp.call.assert_called_with(
+                "Target.createTarget",
+                {"url": "https://www.tiktok.com/@demo"},
+            )
+
+            # Concurrent process active on same port -> splits into separate window (newWindow: True)
+            fake_cdp.call.reset_mock()
+            with mock.patch.object(chrome, "_has_other_process_chrome_lease", return_value=True):
+                chrome.open_cdp_tab(9222, "https://www.tiktok.com/@demo")
+            fake_cdp.call.assert_called_with(
+                "Target.createTarget",
+                {"url": "https://www.tiktok.com/@demo", "newWindow": True},
+            )
 
 
 if __name__ == "__main__":

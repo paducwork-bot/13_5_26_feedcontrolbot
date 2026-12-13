@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { test, after } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { parseRequireWebhookSecret, validateWebhookState } from "../scripts/webhook.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "feedcontrol-core-tests-"));
 await build({
@@ -27,20 +28,9 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 function setup() {
   const sql = new DatabaseSync(":memory:");
   sql.exec("PRAGMA foreign_keys=ON;");
-  for (const file of [
-    "0001_schema.sql",
-    "0002_admin_interactions.sql",
-    "0003_delivery_status.sql",
-    "0004_account_pool_reviews.sql",
-    "0005_account_review_messages.sql",
-    "0006_pool_capacity_guard.sql",
-    "0007_account_deep_profile.sql",
-    "0008_recommendation_requests.sql",
-    "0009_recommendation_candidate_feedback.sql",
-    "0010_scheduled_discovery.sql",
-    "0011_discovery_limit_range.sql",
-    "0012_d1_read_optimization_indexes.sql",
-  ]) {
+  for (const file of readdirSync("migrations")
+    .filter((name) => name.endsWith(".sql"))
+    .sort()) {
     sql.exec(readFileSync("migrations/" + file, "utf8"));
   }
   const batchSizes = [];
@@ -353,7 +343,6 @@ test("migration 0012 eliminates full-table scans on polled Intake_Jobs and Recom
        SELECT * FROM Recommendation_Requests
        WHERE status IN ('queued', 'running')
          AND (status = 'queued' OR (lease_until IS NOT NULL AND lease_until < '2026-12-07'))
-         AND request_source = 'manual'
        ORDER BY CASE WHEN request_source = 'manual' THEN 0 ELSE 1 END ASC, created_at ASC
        LIMIT 1`,
     )
@@ -362,7 +351,31 @@ test("migration 0012 eliminates full-table scans on polled Intake_Jobs and Recom
     .join(" | ");
   assert.ok(
     recPlan.includes("idx_recommendation_requests_active"),
-    `Expected partial index idx_recommendation_requests_active, got: ${recPlan}`,
+    `Expected partial index idx_recommendation_requests_active*, got: ${recPlan}`,
+  );
+  assert.ok(!recPlan.includes("SCAN Recommendation_Requests"), `Unexpected full scan: ${recPlan}`);
+
+  const historyPlan = sql
+    .prepare(
+      `EXPLAIN QUERY PLAN
+       SELECT video_id FROM Sent_History WHERE timestamp >= '2026-12-01' ORDER BY timestamp DESC LIMIT 100`,
+    )
+    .all()
+    .map((r) => String(r.detail))
+    .join(" | ");
+  assert.ok(
+    historyPlan.includes("idx_sent_history_ts_vid") && !historyPlan.includes("SCAN Sent_History"),
+    `Expected indexed Sent_History scan, got: ${historyPlan}`,
+  );
+
+  const evidencePlan = sql
+    .prepare("EXPLAIN QUERY PLAN SELECT * FROM Account_Evidence WHERE assessment_id = 'a1'")
+    .all()
+    .map((r) => String(r.detail))
+    .join(" | ");
+  assert.ok(
+    evidencePlan.includes("idx_account_evidence_assessment"),
+    `Expected indexed Account_Evidence lookup, got: ${evidencePlan}`,
   );
 
   const lightRes = await app.fetch(
@@ -377,4 +390,115 @@ test("migration 0012 eliminates full-table scans on polled Intake_Jobs and Recom
   assert.equal(lightBody.user_id, "default");
   assert.equal("sources" in lightBody, false);
   assert.equal("dismissed_candidates" in lightBody, false);
+});
+
+test("webhook rejects malformed JSON with 400 and ignores updates when ADMIN_USER_ID is empty", async () => {
+  const { env } = setup();
+  const badJsonRes = await app.fetch(
+    new Request("http://worker/webhook", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{not-json",
+    }),
+    env,
+  );
+  assert.equal(badJsonRes.status, 400);
+
+  const emptyAdminEnv = { ...env, ADMIN_USER_ID: "" };
+  let fetchCalled = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    fetchCalled = true;
+    return new Response(JSON.stringify({ ok: true, result: {} }));
+  };
+  try {
+    const emptyRes = await app.fetch(
+      new Request("http://worker/webhook", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          message: { chat: { id: 99, type: "private" }, text: "/list_links" },
+        }),
+      }),
+      emptyAdminEnv,
+    );
+    assert.equal(emptyRes.status, 200);
+    assert.equal(fetchCalled, false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("webhook auth rejection logs exact reason without leaking secrets and deploy guard catches missing secret", async () => {
+  const { env } = setup();
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.join(" "));
+  try {
+    const r1 = await app.fetch(
+      new Request("http://worker/webhook", { method: "POST", body: "{}" }),
+      { ...env, REQUIRE_WEBHOOK_SECRET: "1" },
+    );
+    assert.equal(r1.status, 401);
+
+    const r2 = await app.fetch(
+      new Request("http://worker/webhook", { method: "POST", body: "{}" }),
+      { ...env, REQUIRE_WEBHOOK_SECRET: "1", WEBHOOK_SECRET: "top-secret-xyz" },
+    );
+    assert.equal(r2.status, 401);
+
+    const r3 = await app.fetch(
+      new Request("http://worker/webhook", {
+        method: "POST",
+        headers: { "x-telegram-bot-api-secret-token": "wrong-secret" },
+        body: "{}",
+      }),
+      { ...env, REQUIRE_WEBHOOK_SECRET: "1", WEBHOOK_SECRET: "top-secret-xyz" },
+    );
+    assert.equal(r3.status, 401);
+  } finally {
+    console.error = origError;
+  }
+
+  const reasons = logged.map((line) => JSON.parse(line).reason);
+  assert.deepEqual(reasons, [
+    "missing_webhook_secret",
+    "missing_telegram_secret_header",
+    "invalid_webhook_secret",
+  ]);
+  assert.ok(
+    logged.every((line) => !line.includes("top-secret-xyz") && !line.includes("wrong-secret")),
+  );
+
+  assert.equal(
+    parseRequireWebhookSecret('[vars]\nREQUIRE_WEBHOOK_SECRET = "1" # fail closed\n'),
+    true,
+  );
+  assert.equal(parseRequireWebhookSecret('[other]\nREQUIRE_WEBHOOK_SECRET = "1"\n'), false);
+
+  const missingSecret = validateWebhookState({
+    requireSecret: true,
+    secretNames: ["BOT_TOKEN", "INTERNAL_API_SECRET"],
+  });
+  assert.equal(missingSecret.ok, false);
+  assert.ok(missingSecret.errors[0].includes("WEBHOOK_SECRET"));
+
+  const tgError = validateWebhookState({
+    requireSecret: true,
+    secretNames: ["WEBHOOK_SECRET"],
+    telegramInfo: {
+      url: "https://example.workers.dev/webhook",
+      last_error_message: "Wrong response from the webhook: 401 Unauthorized",
+      pending_update_count: 6,
+    },
+  });
+  assert.equal(tgError.ok, false);
+  assert.ok(tgError.errors[0].includes("401 Unauthorized"));
+
+  const ok = validateWebhookState({
+    requireSecret: true,
+    secretNames: ["WEBHOOK_SECRET"],
+    telegramInfo: { url: "https://example.workers.dev/webhook", pending_update_count: 0 },
+  });
+  assert.equal(ok.ok, true);
 });

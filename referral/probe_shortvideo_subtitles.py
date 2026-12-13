@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app/feedcrawler-runner"))
+from feedcrawler.config import runner_chrome_profile_dir  # noqa: E402
 from feedcrawler.platforms.direct_api import DirectClient, safe_error  # noqa: E402
 
 
@@ -65,7 +66,7 @@ async def main():
             platform,
             url,
             SimpleNamespace(
-                profile_dir=str(ROOT / "app/feedcrawler-runner/.chrome-feedcontrol-profile"),
+                profile_dir=str(runner_chrome_profile_dir()),
                 debug_port=9357,
             ),
         )

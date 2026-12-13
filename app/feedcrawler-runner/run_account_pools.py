@@ -45,12 +45,49 @@ def main():
     )
     parser.add_argument("--maintenance", action="store_true")
     parser.add_argument("--no-maintenance", action="store_true")
+    parser.add_argument(
+        "--sync-weak-accounts",
+        action="store_true",
+        help="Purge archived channel videos and sync weak monitored accounts for Telegram review.",
+    )
+    parser.add_argument(
+        "--cleanup-archived-videos",
+        action="store_true",
+        help="Only purge local warehouse videos for archived weak accounts without re-syncing.",
+    )
+    parser.add_argument(
+        "--force-notify",
+        action="store_true",
+        help="Bypass the 20h auto-notify cooldown when running --sync-weak-accounts.",
+    )
     args = parser.parse_args()
     lock = DEFAULT_LOCK_PATH
     if not acquire_lock(lock):
         return 0
     try:
-        from feedcrawler.account_pools import run_cycle
+        from feedcrawler.account_pools import api_request, run_cycle
+
+        if args.cleanup_archived_videos:
+            from feedcrawler.weak_accounts import reconcile_archived_weak_account_videos
+
+            cleanup_res = reconcile_archived_weak_account_videos(
+                api_request,
+                data_dir=runner_data_dir(),
+            )
+            print(json.dumps(cleanup_res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.sync_weak_accounts:
+            from feedcrawler.weak_accounts import sync_weak_accounts_for_review
+
+            weak_result = sync_weak_accounts_for_review(
+                api_request,
+                data_dir=runner_data_dir(),
+                notify=True,
+                force_notify=bool(args.force_notify),
+            )
+            print(json.dumps(weak_result, ensure_ascii=False, indent=2))
+            return 0
 
         folder = runner_data_dir() / "_catalog"
         folder.mkdir(parents=True, exist_ok=True)
@@ -92,6 +129,8 @@ def main():
             or result.get("warehouse_promotion")
             or result.get("taste_profile")
             or result.get("recommendations")
+            or result.get("weak_accounts")
+            or result.get("archived_video_cleanup")
         ):
             (folder / f"cycle-{stamp}.json").write_text(json.dumps(result, indent=2) + "\n")
             print(json.dumps(result))

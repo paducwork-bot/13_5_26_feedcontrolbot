@@ -94,33 +94,6 @@ _PURE_INSTRUMENTAL_LYRIC_RE = re.compile(
 )
 _BRACKET_SECTION_RE = re.compile(r"^\s*[\[(【][^\]）】]{1,32}[\])】]\s*$")
 
-_HALLUCINATION_EXACT: frozenset[str] = frozenset(
-    {
-        "foreign",
-        "music",
-        "music playing",
-        "music.",
-        "thank you",
-        "thank you.",
-        "thanks for watching",
-        "thanks for watching.",
-        "thank you for watching",
-        "thank you for watching.",
-        "please subscribe",
-        "bye",
-        "bye.",
-        "you",
-        "the end",
-        "subtitles by the amara.org community",
-        "mbc 뉴스 이덕영입니다",
-        "ご視聴ありがとうございました",
-        "谢谢观看",
-        "感谢观看",
-        "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目",
-        "양파",
-    }
-)
-
 _VIETNAMESE_CHARS_RE = re.compile(
     r"[ăâđêôơưĂÂĐÊÔƠƯàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]"
 )
@@ -470,45 +443,9 @@ def is_likely_whisper_hallucination(
     duration_sec: float | None = None,
 ) -> bool:
     """Detect classic Whisper hallucinations on instrumental/beat-only tracks."""
-    texts = [str(s.get("text") or "").strip() for s in segments]
-    non_empty = [t for t in texts if t]
-    if not non_empty:
-        return True
+    from feedcrawler.asr_filter import is_likely_whisper_hallucination as _detect_hallucination
 
-    joined = " ".join(non_empty)
-    norm_joined = normalize_lyric_text(joined, fold_accents=False)
-    if not norm_joined:
-        return True
-
-    # Exact known hallucination phrase
-    if norm_joined in _HALLUCINATION_EXACT:
-        return True
-    if all(normalize_lyric_text(t, fold_accents=False) in _HALLUCINATION_EXACT for t in non_empty):
-        return True
-
-    # Very sparse gibberish over a non-trivial video (e.g. 1-2 stray hallucinated words)
-    compact = re.sub(r"\s+", "", norm_joined)
-    tokens = norm_joined.split()
-    if duration_sec and duration_sec >= 8.0:
-        if len(compact) <= 10:
-            return True
-        if not _has_cjk(compact) and len(tokens) <= 2 and len(compact) <= 18:
-            return True
-
-    # High token/segment repetition (e.g., "양파 | 양파 | 양파 | 양파")
-    if len(non_empty) >= 3:
-        norm_segs = [normalize_lyric_text(t, fold_accents=False) for t in non_empty]
-        norm_segs = [t for t in norm_segs if t]
-        if norm_segs:
-            top_count = max(norm_segs.count(t) for t in set(norm_segs))
-            if top_count >= 3 and (top_count / len(norm_segs)) >= 0.65:
-                return True
-
-    if len(tokens) >= 6:
-        unique_ratio = len(set(tokens)) / len(tokens)
-        if unique_ratio < 0.25:
-            return True
-    return False
+    return _detect_hallucination(segments, duration_sec=duration_sec)
 
 
 def parse_srt_segments(srt_text: str) -> list[dict[str, Any]]:
@@ -652,12 +589,10 @@ def _get_demucs_separator(model_name: str = "htdemucs") -> Any:
 
 
 def _get_silero_vad_model() -> Any:
-    global _SILERO_VAD_MODEL_CACHE
-    if _SILERO_VAD_MODEL_CACHE is None:
-        from silero_vad import load_silero_vad
+    """Share the single process-wide Silero VAD model cache with asr_filter."""
+    from feedcrawler.asr_filter import _get_silero_vad_model as shared_get_silero_vad
 
-        _SILERO_VAD_MODEL_CACHE = load_silero_vad()
-    return _SILERO_VAD_MODEL_CACHE
+    return shared_get_silero_vad()
 
 
 def analyze_audio_vocals(
@@ -1854,20 +1789,10 @@ def align_and_verify_lyrics(
 
 
 def _resolve_local_whisper_model(model: str) -> str:
-    """Resolve HF repo to local cache directory once so mlx_whisper skips repeated hub pings."""
-    if model in _LOCAL_WHISPER_PATH_CACHE:
-        return _LOCAL_WHISPER_PATH_CACHE[model]
-    if Path(model).exists():
-        _LOCAL_WHISPER_PATH_CACHE[model] = model
-        return model
-    try:
-        from huggingface_hub import snapshot_download
+    """Share local Whisper cache lookup with asr_filter."""
+    from feedcrawler.asr_filter import _resolve_local_whisper_model as shared_resolve_whisper
 
-        local_dir = snapshot_download(repo_id=model, local_files_only=True)
-        _LOCAL_WHISPER_PATH_CACHE[model] = local_dir
-        return local_dir
-    except Exception:
-        return model
+    return shared_resolve_whisper(model)
 
 
 def _default_vocal_transcribe(vocals_wav: Path, model: str) -> dict[str, Any]:
@@ -2186,12 +2111,18 @@ def sync_video_lyrics(
                 )
 
         # Step 2: Obtain clean-vocal ASR segments for cross-verification & alignment
+        from feedcrawler.asr_filter import sanitize_asr_segments
+
         cached_vocal_segs = cached_match.get("cached_vocal_segments") if cached_match else None
         if isinstance(cached_vocal_segs, list) and cached_vocal_segs:
-            vocal_segments = list(cached_vocal_segs)
+            vocal_segments = sanitize_asr_segments(
+                list(cached_vocal_segs), duration_sec=duration_sec or None, audio_type=audio_type
+            ).segments
             vocal_lang = str(cached_match.get("cached_vocal_lang") or "") or existing_lang
         else:
-            vocal_segments = list(existing_asr_segs)
+            vocal_segments = sanitize_asr_segments(
+                list(existing_asr_segs), duration_sec=duration_sec or None, audio_type=audio_type
+            ).segments
             vocal_lang = existing_lang
         if (
             use_vocal_asr
@@ -2212,8 +2143,11 @@ def sync_video_lyrics(
                     for s in raw_segs
                     if str(s.get("text") or "").strip()
                 ]
-                if clean_segs and not is_likely_whisper_hallucination(clean_segs, duration_sec):
-                    vocal_segments = clean_segs
+                clean_sanitized = sanitize_asr_segments(
+                    clean_segs, duration_sec=duration_sec or None, audio_type=audio_type
+                ).segments
+                if clean_sanitized:
+                    vocal_segments = clean_sanitized
                     vocal_lang = str(out.get("language") or "") or vocal_lang
             except Exception as exc:
                 LOGGER.debug("clean-vocal ASR fallback to existing ASR for %s: %s", vk, exc)

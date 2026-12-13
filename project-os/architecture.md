@@ -11,40 +11,32 @@ Telegram. See `domain-model.md`, `operations.md`, and
 `specs/active/content-warehouse-v1.md` for the proposed model and its explicit
 implementation status.
 
-```txt
-Telegram admin private chat
-        |
-        v
-app/feedcontrol-cloud
-Cloudflare Worker + D1
-        |
-        | GET /api/targets
-        | GET /api/history
-        v
-app/feedcrawler-runner
-Python runner
-        |
-        v
-Social platform crawler modules + Chrome/CDP/downloader helpers
-        |
-        v
-Local DATA_DIR
-        |
-        | direct Telegram upload
-        v
-Telegram group forum topics
+```mermaid
+flowchart LR
+    Admin["Telegram Admin Private Chat"] -->|"Admin commands & reviews"| Cloud
+
+    subgraph ControlPlane["Cloud Control Plane"]
+        Cloud["app/feedcontrol-cloud (Cloudflare Worker + D1)"]
+    end
+
+    subgraph LocalRunner["Local Runner Host"]
+        Runner["app/feedcrawler-runner (Python + Chrome/CDP/yt-dlp)"]
+        DataDir["Local DATA_DIR + warehouse.sqlite3"]
+        RubWeb["app/rub-web (127.0.0.1:3220)"]
+        Dashboard["Operator Dashboard (127.0.0.1:8787)"]
+    end
+
+    Topics["Telegram Group Forum Topics"]
+
+    Cloud -->|"GET /api/targets, GET /api/history"| Runner
+    Runner -->|"Crawl & retain local media"| DataDir
+    DataDir -->|"Direct Telegram upload"| Topics
+    Runner -->|"POST /api/sync (sent/failed)"| Cloud
+    DataDir -->|"Read-only SQLite + media stream"| RubWeb
+    DataDir -->|"Read-only status & telemetry"| Dashboard
 ```
 
-Runner also calls `POST /api/sync` after Telegram delivery to record sent/failed status in the cloud database.
-
-```txt
-app/feedcrawler-runner
-        |
-        | POST /api/sync
-        v
-app/feedcontrol-cloud
-Cloudflare Worker + D1
-```
+Runner calls `POST /api/sync` after Telegram delivery to record sent/failed status in the cloud database; media stays local to the runner and never passes through Cloudflare Workers or D1.
 
 ## Tech Stack
 
@@ -84,7 +76,7 @@ Cloudflare Worker + D1
 
 - Operator dashboard: the runner serves a local HTML Control Center from `tools/dashboard_server.py` + `tools/dashboard_views.py` (`127.0.0.1:8787`).
 - Warehouse video feed (`app/rub-web`, adapted from Hackvideo): React 19 + Vite + Fastify 5 + Node built-in `node:sqlite`, serving the built SPA and `/api/v1/*` on `127.0.0.1:3220` (exposed via Cloudflare Tunnel `mac-m4` at `https://rub.mexxai.com`).
-- Reads `app/feedcrawler-runner/data/warehouse/warehouse.sqlite3` read-only and streams local `.mp4`, poster frames, and WebVTT subtitles (auto-converting `.srt`) with async path containment checks (`fs.promises.realpath`), HTTP `206` byte-range streaming, signed `HttpOnly` session auth (`RUB_ACCESS_TOKEN`, loopback bypassed for local dashboard), and Same-Origin CSRF checks on all mutating POST routes. No YouTube/TikTok/Douyin embeds; media stays outside the Worker and D1.
+- Reads `app/feedcrawler-runner/data/warehouse/warehouse.sqlite3` read-only and streams local `.mp4`, poster frames, WebVTT subtitles (auto-converting `.srt` and enforcing Simplified Chinese for Chinese tracks), and OnlyDict-aligned multi-language subtitle packs (`transcripts/sub_pack.json` via gzipped `/api/v1/media/:platform/:postId/subtitles/:index/timeline` with cached translation/gloss hydration, plus cached on-demand `/api/v1/subtitles/{translate,align,lookup}` with word-to-subtitle contextual alignment, read-only OnlyDict local dictionary SQLite fallback, and per-user synced `/api/v1/settings/subtitles` in `rub_reco.sqlite3`) with cached async path containment checks (`fs.promises.realpath`), non-blocking `WarehouseStore.getVideo()` media lookups, adaptive HTTP `206` byte-range streaming (1.5–4 MiB initial / 4–6 MiB steady chunks with 256 KiB read buffers), multi-account passkey auth (`RUB_ACCESS_TOKEN` + `RUB_ACCOUNT_<USER_ID>` -> `v2` signed `HttpOnly` `rub_session` cookie scoped per `user_id`, loopback bypassed for local dashboard), Creator Account screen (`/api/v1/creator` + horizontal swipe gesture), Personal AI Insights & Demographics (`GET`/`PUT /api/v1/profile/me`, `rub-reco-v2` cognitive fatigue pacing, implicit in-taste quick-skip mood pivot, FlowLock, 4-bucket circadian `viewer_time_affinities`, and decaying age-cohort/gender cold-start priors), and Same-Origin CSRF checks on all mutating routes. No YouTube/TikTok/Douyin embeds; media stays outside the Worker and D1.
 
 ## Folder Structure
 
@@ -94,7 +86,7 @@ root
 ├── AGENTS.md
 ├── app
 │   ├── feedcontrol-cloud
-│   │   ├── src/{index,auth,telegram,urls,account-pools,recommendations,recommendations-parser}.ts
+│   │   ├── src/{index,auth,telegram,urls,account-pools,recommendations,recommendations-parser,weak-accounts}.ts
 │   │   ├── migrations
 │   │   │   ├── 0001_schema.sql
 │   │   │   ├── 0002_admin_interactions.sql
@@ -107,7 +99,10 @@ root
 │   │   │   ├── 0009_recommendation_candidate_feedback.sql
 │   │   │   ├── 0010_scheduled_discovery.sql
 │   │   │   ├── 0011_discovery_limit_range.sql
-│   │   │   └── 0012_d1_read_optimization_indexes.sql
+│   │   │   ├── 0012_d1_read_optimization_indexes.sql
+│   │   │   ├── 0013_weak_account_reviews.sql
+│   │   │   ├── 0014_performance_indexes.sql
+│   │   │   └── 0015_weak_account_video_cleanup.sql
 │   │   ├── docs
 │   │   ├── package.json
 │   │   ├── package-lock.json
@@ -133,10 +128,10 @@ root
 │       ├── pyproject.toml
 │       └── README.md
 │   └── rub-web
-│       ├── shared/contracts.ts
-│       ├── server/{index,server,auth,warehouse,media,reco,reco-store,taxonomy}.ts
+│       ├── shared/{contracts,subtitle-contracts}.ts
+│       ├── server/{index,server,auth,warehouse,media,subtitles,reco,reco-store,taxonomy}.ts
 │       ├── src/{screens,components,lib,providers,styles}
-│       ├── tests/{media,server}.test.ts
+│       ├── tests/{format,media,preload,reco,server,subtitles}.test.ts
 │       ├── launchd/com.feedcontrolbot.rub-web.plist
 │       ├── package.json
 │       └── README.md
@@ -298,6 +293,12 @@ The cloud control plane uses Cloudflare D1.
   version-locked `/find_new` request drafts/leases, and verified or
   `partial_unverified` new-account recommendation candidates with per-candidate
   `user_action` (`pending`, `enqueued`, `dismissed`) feedback.
+- `Weak_Account_Reviews`: Telegram archive-review queue for weak monitored
+  accounts (4-axis audit: poor content quality, off-tone topics, erratic/weak
+  editing, excessive mature-post flops — excluding normal viral/flop variance)
+  with 30-day keep snooze, atomic archive projection (`archived_weak`), and
+  runner local video cleanup tracking (`warehouse_cleanup_status`,
+  `deleted_videos_count`).
 - `Admin_State(user_id, action, payload, updated_at)`: in-progress Telegram admin flows.
 - `Callback_Tokens(token, action, payload, created_at)`: callback button tokens for Telegram inline flows.
 
@@ -323,6 +324,9 @@ The cloud control plane uses Cloudflare D1.
 - `app/feedcontrol-cloud/migrations/0010_scheduled_discovery.sql`
 - `app/feedcontrol-cloud/migrations/0011_discovery_limit_range.sql`
 - `app/feedcontrol-cloud/migrations/0012_d1_read_optimization_indexes.sql`
+- `app/feedcontrol-cloud/migrations/0013_weak_account_reviews.sql`
+- `app/feedcontrol-cloud/migrations/0014_performance_indexes.sql`
+- `app/feedcontrol-cloud/migrations/0015_weak_account_video_cleanup.sql`
 
 The runner does not use a managed cloud database. It stores staging crawl output under `DATA_DIR`, manages retained videos centrally in a single local Video Warehouse folder (`DATA_DIR/warehouse/` or `WAREHOUSE_DIR`) indexed by `warehouse.sqlite3` (with cached one-time schema init, 30s `busy_timeout`, read-only query mode, WAL-safe online SQLite backups under `DATA_DIR/backups/sqlite/`, and manifest replica reconciliation via `warehouse reconcile-replicas`).
 
@@ -374,7 +378,8 @@ Returns successful sent-history IDs (supports optional `?limit=<1..50000>&offset
 Upserts runner delivery status after direct Telegram sends (chunking D1 batches into 50 statements per batch). Successful sends are also written to sent history for deduplication.
 
 The authenticated `/api/catalog/*` routes handle manual account intake, assessment
-review, pool counts and lifecycle checks.
+review, pool counts, lifecycle checks, and `/api/catalog/weak-accounts/{sync,summary,cleanup/pending,cleanup/complete}`
+weak-account archive reviews (`/weak_accounts` + `weak:*` private-chat callbacks).
 The authenticated `/api/recommendations/*` routes handle background taste-profile
 status/commit (`taste-profile/status`, `taste-profile/commit`), atomic
 recommendation request leasing (`claim`, `:id/heartbeat`), and candidate persistence

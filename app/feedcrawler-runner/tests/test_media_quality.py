@@ -353,11 +353,12 @@ class DirectClientQualityDownloadTests(unittest.TestCase):
             files = asyncio.run(client.download(content, Path(tmp)))
 
         self.assertEqual(files, ["video.mp4"])
-        # Tier 1 contains all >=720p mirrors; Tier 2 contains <720p fallback
+        # Each resolution tier is exhausted in descending order: 1080p -> 720p -> <720p fallback
         self.assertEqual(
             tried_tiers,
             [
-                ["https://v16m.tiktokcdn.com/1080.mp4", "https://v16m.tiktokcdn.com/720.mp4"],
+                ["https://v16m.tiktokcdn.com/1080.mp4"],
+                ["https://v16m.tiktokcdn.com/720.mp4"],
                 ["https://v16m.tiktokcdn.com/540.mp4"],
             ],
         )
@@ -365,6 +366,58 @@ class DirectClientQualityDownloadTests(unittest.TestCase):
         self.assertIsNotNone(client.last_low_quality_warning)
         self.assertIn("Nguồn có bản 1080p", client.last_low_quality_warning)
         self.assertIn("video_http_403", client.last_low_quality_warning)
+
+    def test_download_warns_when_1080p_video_has_no_audio(self):
+        client = self._make_client("douyin")
+        content = SimpleNamespace(
+            content_id="3",
+            media=SimpleNamespace(
+                model_dump=lambda mode="json": {
+                    "video": {
+                        "url": "https://v9.douyinvod.com/mute_1080.mp4",
+                        "urls": ["https://v9.douyinvod.com/mute_1080.mp4"],
+                        "width": 1920,
+                        "height": 1080,
+                        "watermark": False,
+                    },
+                    "streams": [],
+                    "images": [],
+                }
+            ),
+            raw=None,
+        )
+
+        async def fake_transfer(http, platform, identity, item, target, **_kwargs):
+            target.write_bytes(b"mute-1080")
+            return target
+
+        probe_mute_1080 = {
+            "width": 1920,
+            "height": 1080,
+            "short_side": 1080,
+            "long_side": 1920,
+            "video_codec": "h264",
+            "video_bitrate_kbps": 2200,
+            "audio_codec": None,
+            "audio_bitrate_kbps": None,
+            "has_audio": False,
+            "duration_sec": 15.0,
+            "size_bytes": 9,
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(direct_api, "transfer_file", side_effect=fake_transfer),
+            mock.patch.object(direct_api, "probe_video_quality", return_value=probe_mute_1080),
+        ):
+            files = asyncio.run(client.download(content, Path(tmp)))
+
+        self.assertEqual(files, ["video.mp4"])
+        self.assertFalse(mq.is_below_min_quality(probe_mute_1080))
+        self.assertTrue(mq.is_missing_audio(probe_mute_1080))
+        self.assertTrue(mq.needs_quality_warning(probe_mute_1080))
+        self.assertIsNotNone(client.last_low_quality_warning)
+        self.assertIn("không có âm thanh", client.last_low_quality_warning)
+        self.assertIn("không có track âm thanh", client.last_low_quality_warning)
 
 
 class QualityAlertNotificationTests(unittest.TestCase):

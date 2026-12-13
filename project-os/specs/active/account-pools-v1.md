@@ -1,6 +1,6 @@
 # Account Pools v1
 
-Status: Active implementation. Updated: 2026-12-03.
+Status: Active implementation. Updated: 2026-12-11.
 
 ## Objective
 
@@ -18,29 +18,41 @@ once evaluation quality and taste profiling mature.
   and lifecycle requests. Autonomous discovery (`/discover`,
   `/api/catalog/discovery*`) is retained in code but closed by default unless
   `ENABLE_ACCOUNT_DISCOVERY=1` is explicitly enabled on both Worker and runner.
-- The runner claims manual `shared` jobs, collects full profile metadata
-  (`bio`, `bio_link`, `verified`, `content_count`, `following_count`, `region`,
-  commercial flags, aggregate post stats) and up to 20 posts with full
-  `description`, hashtags, duration, saves (`collects`), and music metadata.
+- The runner claims manual `shared` jobs in the 06:00 morning batch, collects
+  full profile metadata (`bio`, `bio_link`, `verified`, `content_count`,
+  `following_count`, `region`, commercial flags, aggregate post stats) and up to
+  50 recent posts covering the last 30 days (paginated on TikTok/Douyin via
+  cursor; flat-playlist `approximate_date` on YouTube) with full `description`,
+  hashtags, duration, saves (`collects`), and music metadata.
 - For manual checks, the runner runs Level 2 deep inspection on up to 4 sampled
-  videos (`ACCOUNT_DEEP_SAMPLE_VIDEOS=4`: shared post first, newest,
-  highest-viewed, and highest-saved/engaged) using platform subtitles or bounded
+  videos (`ACCOUNT_DEEP_SAMPLE_VIDEOS=4`) using platform subtitles or bounded
   local `mlx-whisper` ASR plus up to 2 keyframes/video with Apple Vision OCR.
-  After assessment import succeeds, the runner uploads those 3–4 sampled posts
-  (real video/photo/album files with selection criteria, optional AI English
-  highlight note, caption, stats, and source link; text fallback on missing or
-  failed media) directly to admin private chat (`review_chat_id` returned by
-  `/api/catalog/assessments` or `ADMIN_USER_ID`, controllable via
-  `ACCOUNT_SAMPLE_SEND_ENABLED`) immediately before triggering `/api/catalog/notify`
-  so the review card lands right beneath them. Sampled media, metadata, and
-  subtitles are staged locally under `_catalog/pending_samples/<review_id>/`; on
-  subsequent runner polls, `POST /api/catalog/reviews/statuses` resolves
-  approved reviews (including `/label`-superseded chains) and automatically
-  promotes those 3–4 sample posts into the local Video Warehouse
-  (`warehouse.ingest_post`) before deleting staging, while rejected or expired
-  (>14d) staging bundles are deleted without touching the Warehouse. Temporary
-  frames are cleaned up after each job; periodic lifecycle checks use fast
-  metadata-only `collect_light`.
+  By default (`SHARED_INTAKE_AUTO_APPROVE` enabled unless set `0`/`false`),
+  `POST /api/catalog/jobs/:id/finish` silently auto-approves completed `shared`
+  jobs (no sample preview upload and no review card sent to Telegram; Telegram
+  is alerted with a fallback review card only when approval is blocked, e.g.
+  pool capacity 50/50 or missing labels). Immediately after auto-approval, the
+  runner computes the channel Median (P50) baseline over mature posts (>= 120h /
+  5 days old, 30-day / max-50 window; `views` on TikTok/YouTube/Bilibili,
+  `likes` on viewless Douyin; low-frequency fallback up to 15 mature posts when
+  < 5 exist in 30d; Tier 1 multi-signal `Reach + SaveVol + Save/Like +
+  Format-Aware Duration` with Tier-adaptive cutoffs, `Save-Depth Rescue`,
+  `Anti-Clickbait`, Signal Disharmony paid-boost gate, and `Organic Viral
+  Breakout >= 3x` protection; Tier 2 single-batch LLM caption triage before
+  downloading media; Tier 3 calibrated weights from `_state/predownload_model.json`),
+  computes and persists the 5-pillar Account Quality Score (`account_quality.v2`
+  on the full 50-post snapshot into `_catalog/jobs/*.json`, D1 `profile_stats`
+  `aqs_*`, `evidence_summary`, and `_state/channel_baselines.json`), downloads
+  all unseen qualifying mature posts (reusing already-downloaded qualifying
+  samples) directly into the local Video Warehouse (no Telegram group flood),
+  enriches backfilled videos with `ASR + auto_v3 + engagement.v2 + ranking.v2`,
+  and records a 14-day crawl cadence anchor in `_state/crawl_cadence.json`.
+  When `SHARED_INTAKE_AUTO_APPROVE=0`, the legacy human-review flow stages
+  3–4 sample posts under `_catalog/pending_samples/<review_id>/`, uploads sample
+  previews + review card to private chat, and promotes samples upon manual
+  approval. Temporary frames/media are cleaned up after each job; periodic
+  lifecycle checks use fast metadata-only `collect_light` on a 14-day cadence
+  for healthy accounts (`1d` for `not_found`/`access_error`).
 - The runner proposes English taxonomy IDs, creator profile (`creator_type`,
   `creator_gender`, `creator_age_group`, `commercial_intent`), target audience
   (`audience_gender`, 1–2 broad `audience_age_groups`, `audience_confidence`),
@@ -50,8 +62,10 @@ once evaluation quality and taste profiling mature.
 - Approval adds one membership per approved Small Topic. Each pool is capped at
   50 members. Creator/audience metadata is filter/review context only and never
   blocks approval when `unknown`.
-- Content quality is `manual_review_required` at this stage. Every candidate is
-  sent to the admin human review queue; automatic pool admission is disabled.
+- Manual `shared` intake auto-approves silently by default (falling back to
+  human review card on approval errors); autonomous discovery remains paused by
+  default (`ENABLE_ACCOUNT_DISCOVERY=0`) with automatic discovery admission
+  disabled (`manual_review_required`).
 - Shared review cards display bio, evidence depth, topics, creator persona,
   target audience, style summary, compact stats/save rate, and keep Approve,
   Reject, and an inline **Label** button visible even when labels are missing.
@@ -74,6 +88,23 @@ once evaluation quality and taste profiling mature.
   incomplete.
 - Two separated `not_found` checks remove the legacy Link, catalog route and
   memberships. Access errors never imply inactivity.
+- Weak monitored accounts detected by the 4-axis audit in
+  `feedcrawler/weak_accounts.py` (poor content quality, off-tone topics,
+  erratic/weak editing from `auto_v3` dimensions, and excessive mature-post
+  flops — explicitly ignoring normal viral-vs-flop `1hit_spike`/`high_variance`/P2
+  variance) sync via `POST /api/catalog/weak-accounts/sync`
+  (`Weak_Account_Reviews`, migrations `0013_weak_account_reviews.sql` and
+  `0015_weak_account_video_cleanup.sql`) and send grouped 5-account review cards
+  to admin private chat (`/weak_accounts`, `weak:*` callbacks). Approving
+  Archive atomically removes `Links`, `Catalog_Routes`, and `Pool_Memberships`,
+  marks `Accounts.monitoring_status = 'archived'`, queues local warehouse video
+  cleanup (`warehouse_cleanup_status = 'pending'`), excludes the channel from
+  Discovery, and records `Account_Lifecycle_Events(action='archived_weak')`;
+  the Runner (`reconcile_archived_weak_account_videos` /
+  `purge_channel_videos_from_warehouse`) deletes the archived channel's local
+  video bundles and `warehouse.sqlite3` rows while preserving channel metadata
+  and assessments in D1 and `_catalog/jobs/*.json`. Choosing Keep snoozes the
+  account for 30 days.
 
 ## Invariants
 
@@ -82,7 +113,9 @@ once evaluation quality and taste profiling mature.
 - Unknown labels, demographics, and metrics remain `unknown`/`null`; never
   fabricate creator or audience gender/age without evidence.
 - Only the latest assessment version may be approved.
-- Candidates remain `pending_review` until a human decision.
+- Discovery candidates remain `pending_review` until a human decision; manual
+  `shared` links auto-approve silently when valid and fall back to
+  `pending_review` + Telegram alert on any approval guard failure.
 - Pool membership is derived from Small Topic labels only. Language, platform,
   creator persona, and target audience are filtering/review attributes, not
   pool dimensions.

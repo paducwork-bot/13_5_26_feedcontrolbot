@@ -45,9 +45,9 @@ and historical reports from orientation. Search a specific app or file first.
 
 ## Chrome Profile Rules (Mandatory)
 
-- Only open `app/feedcrawler-runner/.chrome-feedcontrol-profile` via
-  `app/feedcrawler-runner/bin/open-chrome-profile.sh`, Dashboard **Open Profile**,
-  or `feedcrawler.chrome.build_chrome_args()` / `open_chrome()`.
+- Only open the SoftwareFactory-managed profile (`shared/chrome-profiles/feedcontrolbot`) via
+  `sf chrome open feedcontrolbot`, `app/feedcrawler-runner/bin/open-chrome-profile.sh`,
+  Dashboard **Open Profile**, or `feedcrawler.chrome.build_chrome_args()` / `open_chrome()`.
 - Always keep `--profile-directory=Default` and `--use-mock-keychain` on every
   launch path; mixing keychain modes corrupts macOS cookie/token decryption and
   wipes login sessions.

@@ -507,6 +507,21 @@ def is_below_min_quality(
     return short_side < threshold
 
 
+def is_missing_audio(quality: dict[str, Any] | None) -> bool:
+    """Return True when ffprobe explicitly reports no audio stream on a video."""
+    if not isinstance(quality, dict):
+        return False
+    return "has_audio" in quality and quality.get("has_audio") is False
+
+
+def needs_quality_warning(
+    quality: dict[str, Any] | None,
+    *,
+    min_short_side: int | None = None,
+) -> bool:
+    return is_below_min_quality(quality, min_short_side=min_short_side) or is_missing_audio(quality)
+
+
 def build_low_quality_warning(
     *,
     platform: str,
@@ -541,7 +556,15 @@ def build_low_quality_warning(
     if not cause:
         errs = [e for e in (fallback_errors or []) if e]
         avail = int(available_max_short_side or 0)
-        if errs and avail >= threshold:
+        missing_audio_only = is_missing_audio(quality) and not is_below_min_quality(
+            quality, min_short_side=threshold
+        )
+        if missing_audio_only:
+            cause = (
+                f"Video tải về không có track âm thanh "
+                f"(đã thử các stream {plat.upper() or 'nguồn'} nhưng không tìm thấy bản có tiếng)."
+            )
+        elif errs and avail >= threshold:
             cause = (
                 f"Nguồn có bản {avail}p nhưng tải lỗi ({', '.join(dict.fromkeys(errs))}), "
                 f"phải fallback xuống {short_side}p."
@@ -659,8 +682,13 @@ def notify_low_video_quality(
 
     threshold = min_video_short_side()
     ctx_part = f" ({context})" if context else ""
+    header = (
+        f"⚠️ Cảnh báo video thiếu âm thanh [{plat.upper()}]{ctx_part}"
+        if is_missing_audio(quality) and not is_below_min_quality(quality, min_short_side=threshold)
+        else f"⚠️ Cảnh báo chất lượng video < {threshold}p [{plat.upper()}]{ctx_part}"
+    )
     lines = [
-        f"⚠️ Cảnh báo chất lượng video < {threshold}p [{plat.upper()}]{ctx_part}",
+        header,
         f"- Bài đăng: {dedupe_key or pid or '(không rõ)'}",
         f"- Chi tiết: {warning_text}",
     ]

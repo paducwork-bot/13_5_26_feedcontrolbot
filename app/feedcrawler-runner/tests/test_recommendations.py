@@ -1102,9 +1102,9 @@ class RecommendationRunnerTests(unittest.TestCase):
                     "matched_post_url": f"https://www.tiktok.com/@creator_{i}/video/p{i}",
                     "matched_caption": "Science and AI explained clearly",
                     "matched_kind": "video",
-                    "matched_views": 30_000 + i * 10_000,
-                    "matched_likes": 2_000 + i * 500,
-                    "author_followers": 50_000 + i * 20_000,
+                    "matched_views": 300_000 + i * 100_000,
+                    "matched_likes": 110_000 + i * 25_000,
+                    "author_followers": 120_000 + i * 40_000,
                 }
                 for i in range(1, 5)
             ]
@@ -1118,31 +1118,31 @@ class RecommendationRunnerTests(unittest.TestCase):
                 "handle": f"creator_{idx}",
                 "display_name": f"Creator {idx}",
                 "bio": "Science and AI explained",
-                "followers": 50_000 + idx * 20_000,
-                "total_likes": 500_000,
+                "followers": 120_000 + idx * 40_000,
+                "total_likes": 5_000_000,
                 "evidence_depth": "deep_video_sample",
                 "inspected_video_count": 3,
                 "posts": [
                     {
                         "post_id": f"p{idx}_1",
                         "caption": "Science and AI",
-                        "views": 25_000 + idx * 5_000,
-                        "likes": 1_800 + idx * 300,
+                        "views": 400_000 + idx * 50_000,
+                        "likes": 110_000 + idx * 20_000,
                         "kind": "video",
                         "transcript_excerpt": "Today we learn how AI science works in detail.",
                     },
                     {
                         "post_id": f"p{idx}_2",
                         "caption": "AI research",
-                        "views": 24_000 + idx * 5_000,
-                        "likes": 1_700 + idx * 300,
+                        "views": 350_000 + idx * 50_000,
+                        "likes": 85_000 + idx * 15_000,
                         "kind": "video",
                     },
                     {
                         "post_id": f"p{idx}_3",
                         "caption": "Future tech",
-                        "views": 26_000 + idx * 5_000,
-                        "likes": 1_900 + idx * 300,
+                        "views": 380_000 + idx * 50_000,
+                        "likes": 95_000 + idx * 15_000,
                         "kind": "video",
                     },
                 ],
@@ -1150,7 +1150,7 @@ class RecommendationRunnerTests(unittest.TestCase):
 
         def fake_classify(snapshot, req_id):
             return {
-                "topics": ["tech-ai"],
+                "topics": ["technology-ai-tutorials"],
                 "language": ["en"],
                 "creator_type": "individual_educator",
                 "consistency_score": 85,
@@ -1191,6 +1191,1341 @@ class RecommendationRunnerTests(unittest.TestCase):
         self.assertEqual(cands[1]["handle"], "creator_3")
         self.assertIsNotNone(cands[0]["evidence"]["median_post_likes"])
         self.assertIsNotNone(cands[0]["evidence"]["view_consistency"])
+        self.assertGreaterEqual(cands[0]["evidence"]["max_post_likes"], 100_000)
+
+    def test_discovery_policy_blocks_entertainment_low_likes_and_low_followers_across_platforms(
+        self,
+    ):
+        finished_payloads = []
+
+        def fake_api(method, path, payload=None):
+            if path.endswith("/finish"):
+                finished_payloads.append(payload)
+            return {"ok": True}
+
+        def fake_search(platform, keyword, limit):
+            if platform == "tiktok":
+                return [
+                    {
+                        "platform": "tiktok",
+                        "profile_url": "https://www.tiktok.com/@dance_idol_vn",
+                        "handle": "dance_idol_vn",
+                        "display_name": "Dance & Song Cover Idol",
+                        "matched_post_id": "d1",
+                        "matched_caption": "Nhảy cover trend hot và hát live mỗi tối",
+                        "matched_kind": "video",
+                        "matched_views": 2_000_000,
+                        "matched_likes": 320_000,
+                        "author_followers": 850_000,
+                    },
+                    {
+                        "platform": "tiktok",
+                        "profile_url": "https://www.tiktok.com/@low_like_psych",
+                        "handle": "low_like_psych",
+                        "display_name": "Tâm Lý Học Cơ Bản",
+                        "matched_post_id": "l1",
+                        "matched_caption": "Giải thích tâm lý học hành vi và đạo đức",
+                        "matched_kind": "video",
+                        "matched_views": 180_000,
+                        "matched_likes": 45_000,
+                        "author_followers": 240_000,
+                    },
+                    {
+                        "platform": "tiktok",
+                        "profile_url": "https://www.tiktok.com/@small_chem_tt",
+                        "handle": "small_chem_tt",
+                        "display_name": "Chemistry Experiments",
+                        "matched_post_id": "c1",
+                        "matched_caption": "Thí nghiệm hóa học giải thích cơ chế phản ứng",
+                        "matched_kind": "video",
+                        "matched_views": 900_000,
+                        "matched_likes": 150_000,
+                        # Below TikTok 100K floor (close enough to enter deep check)
+                        "author_followers": 90_000,
+                    },
+                    {
+                        "platform": "tiktok",
+                        "profile_url": "https://www.tiktok.com/@top_ethics_psych",
+                        "handle": "top_ethics_psych",
+                        "display_name": "Đạo Đức & Tâm Lý & Phật Giáo",
+                        "matched_post_id": "k1",
+                        "matched_caption": (
+                            "Giải thích cơ chế tâm lý học, đạo đức và thiền định Phật giáo"
+                        ),
+                        "matched_kind": "video",
+                        "matched_views": 3_100_000,
+                        "matched_likes": 480_000,
+                        "author_followers": 380_000,
+                    },
+                    {
+                        "platform": "tiktok",
+                        "profile_url": "https://www.tiktok.com/@spiky_knowledge_tt",
+                        "handle": "spiky_knowledge_tt",
+                        "display_name": "One-Hit Science",
+                        "matched_post_id": "sp1",
+                        "matched_caption": "Viral physics experiment mechanism explained",
+                        "matched_kind": "video",
+                        "matched_views": 2_100_000,
+                        "matched_likes": 180_000,
+                        "author_followers": 240_000,
+                    },
+                ]
+            return [
+                {
+                    "platform": "youtube",
+                    "profile_url": "https://www.youtube.com/channel/UCgeo100k",
+                    "handle": "geo_mechanisms",
+                    "display_name": "Geography & Mechanisms Explained",
+                    "matched_post_id": "y1",
+                    "matched_caption": "How geography and engineering mechanisms shape our world",
+                    "matched_kind": "video",
+                    "matched_views": 2_200_000,
+                    "matched_likes": None,  # Flat ytsearch omits likes
+                    "author_followers": None,
+                },
+                {
+                    "platform": "youtube",
+                    "profile_url": "https://www.youtube.com/channel/UCsmallYT",
+                    "handle": "tiny_yt_tech",
+                    "display_name": "Tiny Tech",
+                    "matched_post_id": "y2",
+                    "matched_caption": "Technology mechanism explained",
+                    "matched_kind": "video",
+                    "matched_views": 1_800_000,
+                    "matched_likes": None,
+                    "author_followers": None,
+                },
+            ]
+
+        snapshots = {
+            "https://www.tiktok.com/@dance_idol_vn": {
+                "platform": "tiktok",
+                "account_id": "ent1",
+                "profile_url": "https://www.tiktok.com/@dance_idol_vn",
+                "handle": "dance_idol_vn",
+                "display_name": "Dance & Song Cover Idol",
+                "bio": "Nhảy cover, vũ đạo và hát karaoke giải trí mỗi ngày",
+                "followers": 850_000,
+                "total_likes": 25_000_000,
+                "evidence_depth": "deep_video_sample",
+                "posts": [
+                    {
+                        "post_id": "d1",
+                        "kind": "video",
+                        "views": 2_000_000,
+                        "likes": 320_000,
+                        "caption": "Nhảy cover trend",
+                    },
+                    {
+                        "post_id": "d2",
+                        "kind": "video",
+                        "views": 1_500_000,
+                        "likes": 210_000,
+                        "caption": "Hát live acoustic",
+                    },
+                ],
+            },
+            "https://www.tiktok.com/@low_like_psych": {
+                "platform": "tiktok",
+                "account_id": "low1",
+                "profile_url": "https://www.tiktok.com/@low_like_psych",
+                "handle": "low_like_psych",
+                "display_name": "Tâm Lý Học Cơ Bản",
+                "bio": "Chia sẻ kiến thức tâm lý học và đạo đức",
+                "followers": 240_000,
+                "total_likes": 1_200_000,
+                "evidence_depth": "deep_video_sample",
+                "posts": [
+                    {
+                        "post_id": "l1",
+                        "kind": "video",
+                        "views": 180_000,
+                        "likes": 45_000,
+                        "caption": "Tâm lý học hành vi",
+                    },
+                    {
+                        "post_id": "l2",
+                        "kind": "video",
+                        "views": 150_000,
+                        "likes": 38_000,
+                        "caption": "Đạo đức và nhận thức",
+                    },
+                ],
+            },
+            "https://www.tiktok.com/@small_chem_tt": {
+                "platform": "tiktok",
+                "account_id": "sm1",
+                "profile_url": "https://www.tiktok.com/@small_chem_tt",
+                "handle": "small_chem_tt",
+                "display_name": "Chemistry Experiments",
+                "bio": "Thí nghiệm hóa học giải thích cơ chế phản ứng",
+                "followers": 90_000,
+                "total_likes": 800_000,
+                "evidence_depth": "deep_video_sample",
+                "posts": [
+                    {
+                        "post_id": "c1",
+                        "kind": "video",
+                        "views": 900_000,
+                        "likes": 150_000,
+                        "caption": "Thí nghiệm hóa học",
+                    },
+                ],
+            },
+            "https://www.tiktok.com/@top_ethics_psych": {
+                "platform": "tiktok",
+                "account_id": "top1",
+                "profile_url": "https://www.tiktok.com/@top_ethics_psych",
+                "handle": "top_ethics_psych",
+                "display_name": "Đạo Đức & Tâm Lý & Phật Giáo",
+                "bio": "Chia sẻ kiến thức đạo đức, tâm lý học, Phật giáo và tâm linh ứng dụng",
+                "followers": 380_000,
+                "total_likes": 18_000_000,
+                "evidence_depth": "deep_video_sample",
+                "posts": [
+                    {
+                        "post_id": "k1",
+                        "kind": "video",
+                        "views": 3_100_000,
+                        "likes": 480_000,
+                        "caption": "Tâm lý học và đạo đức",
+                    },
+                    {
+                        "post_id": "k2",
+                        "kind": "video",
+                        "views": 1_900_000,
+                        "likes": 220_000,
+                        "caption": "Triết lý Phật giáo và thiền định",
+                    },
+                    {
+                        "post_id": "k3",
+                        "kind": "video",
+                        "views": 1_200_000,
+                        "likes": 135_000,
+                        "caption": "Giải thích cơ chế cảm xúc",
+                    },
+                ],
+            },
+            "https://www.youtube.com/channel/UCgeo100k": {
+                "platform": "youtube",
+                "account_id": "UCgeo100k",
+                "profile_url": "https://www.youtube.com/channel/UCgeo100k",
+                "handle": "geo_mechanisms",
+                "display_name": "Geography & Mechanisms Explained",
+                "bio": "Geography, science experiments, and how complex mechanisms work",
+                "followers": 65_000,  # >= 50K YouTube floor!
+                "total_likes": None,
+                "evidence_depth": "deep_video_sample",
+                "posts": [
+                    {
+                        "post_id": "y1",
+                        "kind": "video",
+                        "views": 2_200_000,
+                        "likes": 140_000,
+                        "comments": 2_100,
+                        "caption": "How ocean currents shape geography",
+                    },
+                    {
+                        "post_id": "y1b",
+                        "kind": "video",
+                        "views": 1_900_000,
+                        "likes": 118_000,
+                        "comments": 1_800,
+                        "caption": "Engineering mechanism explained",
+                    },
+                    {
+                        "post_id": "y1c",
+                        "kind": "video",
+                        "views": 1_750_000,
+                        "likes": 105_000,
+                        "comments": 1_650,
+                        "caption": "How tectonic plates shape continents",
+                    },
+                ],
+            },
+            "https://www.tiktok.com/@spiky_knowledge_tt": {
+                "platform": "tiktok",
+                "account_id": "tt_spiky",
+                "profile_url": "https://www.tiktok.com/@spiky_knowledge_tt",
+                "handle": "spiky_knowledge_tt",
+                "display_name": "One-Hit Science",
+                "bio": "Science experiments and mechanisms",
+                "followers": 240_000,
+                "total_likes": 420_000,
+                "evidence_depth": "deep_video_sample",
+                "posts": [
+                    {
+                        "post_id": "sp1",
+                        "kind": "video",
+                        "views": 2_100_000,
+                        "likes": 180_000,
+                        "comments": 1_200,
+                        "caption": "Viral physics experiment explained",
+                    },
+                    {
+                        "post_id": "sp2",
+                        "kind": "video",
+                        "views": 18_000,
+                        "likes": 1_500,
+                        "comments": 12,
+                        "caption": "Mechanism follow-up 1",
+                    },
+                    {
+                        "post_id": "sp3",
+                        "kind": "video",
+                        "views": 12_000,
+                        "likes": 1_100,
+                        "comments": 8,
+                        "caption": "Mechanism follow-up 2",
+                    },
+                    {
+                        "post_id": "sp4",
+                        "kind": "video",
+                        "views": 9_500,
+                        "likes": 900,
+                        "comments": 6,
+                        "caption": "Mechanism follow-up 3",
+                    },
+                    {
+                        "post_id": "sp5",
+                        "kind": "video",
+                        "views": 8_000,
+                        "likes": 800,
+                        "comments": 5,
+                        "caption": "Mechanism follow-up 4",
+                    },
+                ],
+            },
+            "https://www.youtube.com/channel/UCsmallYT": {
+                "platform": "youtube",
+                "account_id": "UCsmallYT",
+                "profile_url": "https://www.youtube.com/channel/UCsmallYT",
+                "handle": "tiny_yt_tech",
+                "display_name": "Tiny Tech",
+                "bio": "Technology explainer",
+                "followers": 32_000,  # < 50K YouTube floor!
+                "total_likes": None,
+                "evidence_depth": "deep_video_sample",
+                "posts": [
+                    {
+                        "post_id": "y2",
+                        "kind": "video",
+                        "views": 1_800_000,
+                        "likes": 120_000,
+                        "caption": "How microchips work",
+                    },
+                ],
+            },
+        }
+
+        classifications = {
+            "dance_idol_vn": {
+                "topics": ["entertainment-dance", "entertainment-music-performance"],
+                "language": ["vi"],
+                "creator_type": "individual",
+                "consistency_score": 92,
+                "style_summary": "Dance covers and singing performances",
+            },
+            "low_like_psych": {
+                "topics": ["psychology-general", "values-ethics"],
+                "language": ["vi"],
+                "creator_type": "individual",
+                "consistency_score": 88,
+                "style_summary": "Psychology and ethics explainer",
+            },
+            "small_chem_tt": {
+                "topics": ["science-chemistry"],
+                "language": ["vi"],
+                "creator_type": "individual",
+                "consistency_score": 90,
+                "style_summary": "Chemistry experiments",
+            },
+            "top_ethics_psych": {
+                "topics": ["psychology-general", "values-ethics", "faith-religion"],
+                "language": ["vi"],
+                "creator_type": "individual",
+                "consistency_score": 94,
+                "style_summary": "Deep psychology, ethics, and Buddhist wisdom lessons",
+            },
+            "geo_mechanisms": {
+                "topics": ["knowledge-explainers", "science-physics"],
+                "language": ["en"],
+                "creator_type": "individual",
+                "consistency_score": 91,
+                "style_summary": "Geography and mechanical engineering explainers",
+            },
+            "spiky_knowledge_tt": {
+                "topics": ["science-physics", "knowledge-explainers"],
+                "language": ["en"],
+                "creator_type": "individual",
+                "consistency_score": 89,
+                "style_summary": "Science experiment explainers with 1 viral spike",
+            },
+            "tiny_yt_tech": {
+                "topics": ["technology-hardware-reviews"],
+                "language": ["en"],
+                "creator_type": "individual",
+                "consistency_score": 86,
+                "style_summary": "Chip engineering explainers",
+            },
+        }
+
+        req = {
+            "request_id": "disc-quality-test",
+            "claim_token": "tok-q",
+            "chat_id": "100",
+            "mode": "similar_only",  # Even legacy similar_only discovery gets strictly hardened!
+            "request_source": "discovery",
+            "max_results": 5,
+            "raw_query": "",
+            "parsed_constraints": {},
+            "selected_platforms": ["tiktok", "youtube"],
+            "taste_profile": {
+                "built_revision": 3,
+                "deterministic_stats": {
+                    "topics": {
+                        "entertainment-dance": 4.0,
+                        "entertainment-music": 3.0,
+                        "psychology-general": 2.0,
+                    }
+                },
+                "profile_text": "Mixed history",
+            },
+            "exclusions": {"profile_urls": [], "account_keys": [], "handles": []},
+        }
+
+        with patch.dict("os.environ", {}, clear=False):
+            result = recommendations.execute_recommendation_request(
+                req,
+                api_request_fn=fake_api,
+                search_fn=fake_search,
+                collect_fn=lambda url, pid, purl: snapshots[url],
+                classify_fn=lambda snap, rid: classifications[snap["handle"]],
+                sample_send_fn=lambda *a, **kw: {"sent": 0},
+            )
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["returned_candidates"], 2)
+        summary = finished_payloads[0]["result_summary"]
+        self.assertEqual(summary["failed_entertainment_or_topic"], 1)
+        self.assertEqual(summary["failed_peak_likes"], 1)
+        self.assertEqual(summary["failed_followers"], 2)
+        self.assertGreaterEqual(summary["failed_p2_consistency"], 1)
+
+        cands = finished_payloads[0]["candidates"]
+        handles = [c["handle"] for c in cands]
+        self.assertEqual(handles, ["top_ethics_psych", "geo_mechanisms"])
+        self.assertIn("đỉnh 480K tim (3 bài ≥100K)", cands[0]["fit_summary"])
+        self.assertGreater(cands[0]["evidence"]["p2_consistency_stability"], 85.0)
+        self.assertGreater(cands[1]["evidence"]["p2_consistency_stability"], 85.0)
+        self.assertEqual(cands[0]["evidence"]["viral_100k_likes_count"], 3)
+        self.assertEqual(cands[1]["evidence"]["max_post_likes"], 140_000)
+
+    def test_discovery_sanitizes_entertainment_from_taste_profile_and_rotates_knowledge_pillars(
+        self,
+    ):
+        polluted_taste = {
+            "deterministic_stats": {
+                "topics": {
+                    "entertainment-dance": 8.0,
+                    "entertainment-music-performance": 6.0,
+                    "gaming-gameplay": 4.0,
+                    "personal-vlog": 3.0,
+                    "psychology-general": 2.5,
+                    "science-chemistry": 1.5,
+                },
+                "style_summaries": [
+                    "Energetic dance cover and karaoke clips",
+                    "Calm deep psychology and Buddhist ethics talks",
+                ],
+            },
+            "profile_summary": {
+                "preferred_topics": [
+                    "entertainment-dance",
+                    "psychology-general",
+                    "science-chemistry",
+                ]
+            },
+        }
+        constraints = {
+            "knowledge_only": True,
+            "exclude_traits": ["no_entertainment"],
+        }
+        sanitized = recommendations.sanitize_taste_profile_for_constraints(
+            polluted_taste, constraints
+        )
+        self.assertEqual(
+            set(sanitized["deterministic_stats"]["topics"].keys()),
+            {"psychology-general", "science-chemistry"},
+        )
+        self.assertEqual(
+            sanitized["profile_summary"]["preferred_topics"],
+            ["psychology-general", "science-chemistry"],
+        )
+        self.assertEqual(len(sanitized["deterministic_stats"]["style_summaries"]), 1)
+
+        tt_queries = recommendations._deterministic_queries_for_platform(
+            "tiktok", "", constraints, "similar_only", polluted_taste, seed_key="2026-12-09"
+        )
+        dy_queries = recommendations._deterministic_queries_for_platform(
+            "douyin", "", constraints, "similar_only", polluted_taste, seed_key="2026-12-09"
+        )
+        self.assertEqual(len(tt_queries), 4)
+        self.assertEqual(len(dy_queries), 4)
+        for q in [*tt_queries, *dy_queries]:
+            self.assertFalse(recommendations._has_entertainment_noise(q), f"Unexpected noise: {q}")
+            self.assertTrue(recommendations._has_knowledge_signal(q), f"Expected knowledge: {q}")
+
+    def test_llm_judge_drops_entertainment_even_in_similar_only_when_knowledge_guard_active(self):
+        constraints = {
+            "knowledge_only": True,
+            "exclude_traits": ["no_entertainment"],
+            "min_peak_likes": 100_000,
+        }
+        evaluated = [
+            {
+                "search_candidate": {},
+                "snapshot": {
+                    "platform": "tiktok",
+                    "account_id": "disguised_ent",
+                    "profile_url": "https://www.tiktok.com/@disguised_ent",
+                    "handle": "disguised_ent",
+                    "display_name": "Fun Vibes",
+                    "bio": "Daily fun clips",
+                    "followers": 300_000,
+                    "evidence_depth": "deep_video_sample",
+                    "posts": [
+                        {"post_id": "1", "kind": "video", "likes": 180_000, "caption": "Haha"}
+                    ],
+                },
+                "assessment": {
+                    "topics": ["knowledge-facts"],
+                    "language": ["en"],
+                    "consistency_score": 80,
+                    "creator_type": "individual",
+                    "style_summary": "Trending comedy and lip-sync clips",
+                },
+                "verification": {
+                    "passed": True,
+                    "verification_status": "verified",
+                    "unverified_fields": [],
+                    "verified_notes": [],
+                },
+            },
+            {
+                "search_candidate": {},
+                "snapshot": {
+                    "platform": "youtube",
+                    "account_id": "real_know",
+                    "profile_url": "https://www.youtube.com/channel/UCreal_know",
+                    "handle": "real_know",
+                    "display_name": "Mechanism Lab",
+                    "bio": "How chemistry and machines work",
+                    "followers": 210_000,
+                    "evidence_depth": "deep_video_sample",
+                    "posts": [
+                        {
+                            "post_id": "2",
+                            "kind": "video",
+                            "likes": 250_000,
+                            "caption": "Chemistry reaction",
+                        }
+                    ],
+                },
+                "assessment": {
+                    "topics": ["science-chemistry"],
+                    "language": ["en"],
+                    "consistency_score": 92,
+                    "creator_type": "individual",
+                    "style_summary": "Deep chemistry experiment explainers",
+                },
+                "verification": {
+                    "passed": True,
+                    "verification_status": "verified",
+                    "unverified_fields": [],
+                    "verified_notes": [],
+                },
+            },
+        ]
+
+        class FakeResp:
+            def __init__(self, content):
+                self._content = content
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"choices": [{"message": {"content": self._content}}]}
+
+        def fake_judge(url, headers=None, json=None, timeout=None):
+            payload = __import__("json").loads(json["messages"][1]["content"])
+            out = []
+            for item in payload["candidates"]:
+                if item["handle"] == "disguised_ent":
+                    out.append(
+                        {
+                            "idx": item["idx"],
+                            "topic_match": "off_topic",
+                            "is_knowledge_channel": False,
+                            "is_entertainment_or_performance": True,
+                            "relevance_score": 1.5,
+                            "vi_reason": "Kênh giải trí/hài, không phải chia sẻ kiến thức.",
+                        }
+                    )
+                else:
+                    out.append(
+                        {
+                            "idx": item["idx"],
+                            "topic_match": "strong",
+                            "is_knowledge_channel": True,
+                            "is_entertainment_or_performance": False,
+                            "relevance_score": 9.3,
+                            "vi_reason": (
+                                "Kênh thí nghiệm hóa học và giải thích cơ chế chất lượng cao."
+                            ),
+                        }
+                    )
+            return FakeResp(__import__("json").dumps({"judgments": out}))
+
+        llm_env = {
+            "LLM_BASE_URL": "https://llm.local/v1",
+            "LLM_API_KEY": "test-key",
+            "LLM_MODEL": "test-model",
+        }
+        with patch.dict("os.environ", llm_env, clear=False):
+            ranked = recommendations.rank_verified_candidates(
+                evaluated,
+                constraints=constraints,
+                raw_query="",
+                taste_profile={},
+                mode="similar_only",
+                llm_post=fake_judge,
+            )
+        self.assertEqual([r["snapshot"]["handle"] for r in ranked], ["real_know"])
+
+    def test_false_positive_guard_keeps_science_discussing_music_and_visual_chemistry_experiments(
+        self,
+    ):
+        constraints = {
+            "knowledge_only": True,
+            "exclude_traits": ["no_entertainment"],
+            "min_peak_likes": 100_000,
+            "min_followers_by_platform": {"tiktok": 100_000, "youtube": 50_000},
+        }
+        # Visual chemistry experiment with OCR/captions (no spoken transcript) should PASS!
+        chem_snap = {
+            "platform": "tiktok",
+            "handle": "visual_chem_lab",
+            "display_name": "Visual Chemistry Lab",
+            "bio": "Chemistry experiments & reaction mechanisms explained visually",
+            "followers": 280_000,
+            "evidence_depth": "deep_video_sample",
+            "posts": [
+                {
+                    "post_id": "v1",
+                    "kind": "video",
+                    "likes": 195_000,
+                    "caption": "Thí nghiệm hóa học: phản ứng phát sáng và giải thích cơ chế",
+                    "ocr_excerpt": "Oxidation reaction mechanism explained step by step",
+                }
+            ],
+        }
+        chem_asmt = {
+            "topics": ["science-chemistry", "knowledge-explainers"],
+            "language": ["en"],
+            "style_summary": "Visual chemistry lab experiments with clear text explanations",
+        }
+        ver_chem = recommendations.verify_candidate_constraints(
+            constraints, chem_snap, chem_asmt, require_verified_quality_metrics=True
+        )
+        self.assertTrue(ver_chem["passed"], ver_chem["fail_reasons"])
+
+        # Psychology channel analyzing entertainment/singing should NOT be falsely blocked!
+        psych_snap = {
+            "platform": "youtube",
+            "handle": "psych_brain_vn",
+            "display_name": "Tâm Lý Học & Não Bộ",
+            "bio": "Tâm lý học giải thích tại sao con người thích ca hát và giải trí",
+            "followers": 120_000,
+            "evidence_depth": "deep_video_sample",
+            "posts": [
+                {
+                    "post_id": "p1",
+                    "kind": "video",
+                    "likes": 115_000,
+                    "caption": "Tâm lý học giải thích cơ chế dopamine khi nghe nhạc và giải trí",
+                }
+            ],
+        }
+        psych_asmt = {
+            "topics": ["psychology-general", "science-psychology"],
+            "language": ["vi"],
+            "style_summary": "Deep psychology explanations of human behavior",
+        }
+        ver_psych = recommendations.verify_candidate_constraints(
+            constraints, psych_snap, psych_asmt, require_verified_quality_metrics=True
+        )
+        self.assertTrue(ver_psych["passed"], ver_psych["fail_reasons"])
+
+    def test_manual_find_new_remains_flexible_without_forced_discovery_floors(self):
+        # Manual /find_new without discovery floors keeps smaller accounts eligible
+        constraints, _, strict = recommendations.apply_discovery_quality_policy(
+            {
+                "request_source": "manual",
+                "raw_query": "kênh học tiếng Đức cơ bản",
+                "parsed_constraints": {"topic": "tiếng Đức", "exclude_traits": []},
+            }
+        )
+        self.assertFalse(strict)
+        self.assertIsNone(constraints.get("min_peak_likes"))
+        self.assertIsNone(constraints.get("min_p2_consistency"))
+        self.assertFalse(bool(constraints.get("knowledge_only")))
+
+        # Discovery automatically enforces all quality defaults
+        d_constraints, d_query, d_strict = recommendations.apply_discovery_quality_policy(
+            {
+                "request_source": "discovery",
+                "raw_query": "",
+                "parsed_constraints": {},
+            }
+        )
+        self.assertTrue(d_strict)
+        self.assertTrue(d_constraints["knowledge_only"])
+        self.assertIn("no_entertainment", d_constraints["exclude_traits"])
+        self.assertEqual(d_constraints["min_peak_likes"], 100_000)
+        self.assertEqual(d_constraints["min_p2_consistency"], 85.0)
+        self.assertEqual(d_constraints["min_followers_by_platform"]["tiktok"], 100_000)
+        self.assertEqual(d_constraints["min_followers_by_platform"]["youtube"], 50_000)
+        self.assertIn("đạo đức", d_query)
+
+    def test_p2_consistency_gate_strictly_requires_above_85_and_handles_missing_evidence(self):
+        constraints = {"min_p2_consistency": 85.0}
+        steady_snap = {
+            "platform": "tiktok",
+            "handle": "steady_edu",
+            "followers": 250_000,
+            "posts": [
+                {"post_id": f"s{i}", "kind": "video", "likes": lk, "comments": int(lk * 0.02)}
+                for i, lk in enumerate([120_000, 110_000, 105_000, 98_000, 92_000], start=1)
+            ],
+        }
+        spiky_snap = {
+            "platform": "tiktok",
+            "handle": "spiky_edu",
+            "followers": 250_000,
+            "posts": [
+                {
+                    "post_id": f"u{i}",
+                    "kind": "video",
+                    "likes": lk,
+                    "comments": max(1, int(lk * 0.01)),
+                }
+                for i, lk in enumerate([200_000, 5_000, 2_000, 1_500, 1_000], start=1)
+            ],
+        }
+        sparse_snap = {
+            "platform": "tiktok",
+            "handle": "sparse_edu",
+            "followers": 250_000,
+            "posts": [
+                {"post_id": "x1", "kind": "video", "likes": 120_000, "comments": 1_500},
+                {"post_id": "x2", "kind": "video", "likes": 115_000, "comments": 1_400},
+            ],
+        }
+        asmt = {"topics": ["science-physics"], "language": ["en"], "consistency_score": 92}
+
+        ver_steady = recommendations.verify_candidate_constraints(
+            constraints, steady_snap, asmt, require_verified_quality_metrics=True
+        )
+        self.assertTrue(ver_steady["passed"], ver_steady["fail_reasons"])
+        self.assertGreater(ver_steady["p2_consistency_stability"], 85.0)
+        self.assertTrue(
+            any("Đồng đều tương tác P2 đạt" in note for note in ver_steady["verified_notes"])
+        )
+
+        ver_spiky = recommendations.verify_candidate_constraints(
+            constraints, spiky_snap, asmt, require_verified_quality_metrics=True
+        )
+        self.assertFalse(ver_spiky["passed"])
+        self.assertTrue(
+            any(r.startswith("p2_consistency_below_threshold:") for r in ver_spiky["fail_reasons"])
+        )
+
+        # Boundary test: exactly 85.0 must fail because rule is strictly > 85
+        with patch(
+            "feedcrawler.intelligence.account_scoring.score_account_snapshot",
+            return_value={
+                "account_quality_score": 76.0,
+                "tier": "A",
+                "pillars": {"consistency_stability": 85.0},
+                "metrics": {"organic_posts_count": 5, "like_p25_p50": 0.65},
+                "flags": [],
+            },
+        ):
+            ver_boundary = recommendations.verify_candidate_constraints(
+                constraints, steady_snap, asmt, require_verified_quality_metrics=True
+            )
+            self.assertFalse(ver_boundary["passed"])
+            self.assertTrue(
+                any(
+                    r.startswith("p2_consistency_below_threshold:")
+                    for r in ver_boundary["fail_reasons"]
+                )
+            )
+
+        # Sparse (<3 posts): strict discovery hard-fails; manual /find_new marks unverified
+        ver_sparse_strict = recommendations.verify_candidate_constraints(
+            constraints, sparse_snap, asmt, require_verified_quality_metrics=True
+        )
+        self.assertFalse(ver_sparse_strict["passed"])
+        self.assertTrue(
+            any(
+                r.startswith("p2_consistency_unverified:")
+                for r in ver_sparse_strict["fail_reasons"]
+            )
+        )
+
+        ver_sparse_manual = recommendations.verify_candidate_constraints(
+            constraints, sparse_snap, asmt, require_verified_quality_metrics=False
+        )
+        self.assertTrue(ver_sparse_manual["passed"])
+        self.assertEqual(ver_sparse_manual["verification_status"], "partial_unverified")
+        self.assertIn("min_p2_consistency", ver_sparse_manual["unverified_fields"])
+
+    def test_longvideo_snapshot_backfills_high_view_flat_entry_likes_beyond_recent_20(self):
+        recent_entries = [
+            {
+                "id": f"vid{i}",
+                "url": f"https://www.youtube.com/watch?v=vid{i}",
+                "view_count": 40_000,
+            }
+            for i in range(1, 22)
+        ]
+        viral_short = {
+            "id": "viral_short_22",
+            "url": "https://www.youtube.com/shorts/viral_short_22",
+            "view_count": 2_400_000,
+        }
+
+        def fake_extract(url, flat=True, limit=10):
+            if url == "https://www.youtube.com/channel/UCviral22":
+                return {
+                    "channel_id": "UCviral22",
+                    "channel": "Science Mechanisms",
+                    "uploader_id": "@sci_mech",
+                    "channel_follower_count": 180_000,
+                    "description": "Science experiments and mechanisms",
+                    "entries": recent_entries[:1],
+                }
+            if url.endswith("/videos"):
+                return {"entries": recent_entries}
+            if url.endswith("/shorts"):
+                return {"entries": [viral_short]}
+            if "viral_short_22" in url:
+                return {
+                    "id": "viral_short_22",
+                    "channel_id": "UCviral22",
+                    "title": "How jet engines work",
+                    "description": "Mechanism explained",
+                    "view_count": 2_400_000,
+                    "like_count": 165_000,
+                    "timestamp": 1720000000,
+                    "duration": 58,
+                }
+            vid_id = url.rsplit("v=", 1)[-1]
+            return {
+                "id": vid_id,
+                "channel_id": "UCviral22",
+                "title": f"Episode {vid_id}",
+                "description": "Explainer",
+                "view_count": 40_000,
+                "like_count": 2_500,
+                "timestamp": 1730000000,
+                "duration": 300,
+            }
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(account_pools, "runner_data_dir", return_value=Path(tmp)),
+            patch.object(account_pools, "extract", side_effect=fake_extract),
+            patch.object(
+                account_pools,
+                "inspect_longvideo_samples",
+                return_value={
+                    "evidence_depth": "deep_video_sample",
+                    "inspected_video_count": 1,
+                    "sample_frame_paths": [],
+                    "sample_media_posts": [],
+                },
+            ),
+        ):
+            snap = account_pools.longvideo_snapshot(
+                "https://www.youtube.com/channel/UCviral22",
+                "youtube",
+                deep=True,
+            )
+
+        by_id = {p["post_id"]: p for p in snap["posts"]}
+        self.assertIn("viral_short_22", by_id)
+        self.assertEqual(by_id["viral_short_22"]["likes"], 165_000)
+
+    def test_multilingual_language_slot_allocator_balances_six_primary_langs_and_caps_vi(self):
+        from feedcrawler import discovery_ai
+
+        constraints = {
+            "knowledge_only": True,
+            "spoken_languages": ["zh", "en", "de", "ko", "ja", "es", "vi"],
+            "low_weight_languages": ["vi"],
+        }
+        # Douyin & Bilibili always allocate Simplified Chinese when zh is allowed
+        self.assertEqual(
+            discovery_ai.allocate_platform_language_slots(
+                "douyin", constraints, num_slots=4, seed_key="2026-12-12"
+            ),
+            ["zh", "zh", "zh", "zh"],
+        )
+        self.assertEqual(
+            discovery_ai.allocate_platform_language_slots(
+                "bilibili", constraints, num_slots=4, seed_key="2026-12-12"
+            ),
+            ["zh", "zh", "zh", "zh"],
+        )
+
+        # YouTube & TikTok cover all 5 non-zh primary languages across 6 slots, and vi is rare (<=1)
+        vi_total_across_seeds = 0
+        for day in range(1, 13):
+            yt_slots = discovery_ai.allocate_platform_language_slots(
+                "youtube", constraints, num_slots=6, seed_key=f"2026-12-{day:02d}"
+            )
+            tt_slots = discovery_ai.allocate_platform_language_slots(
+                "tiktok", constraints, num_slots=6, seed_key=f"2026-12-{day:02d}"
+            )
+            self.assertEqual(len(yt_slots), 6)
+            self.assertEqual(len(tt_slots), 6)
+            self.assertTrue({"en", "de", "ko", "ja", "es"}.issubset(set(yt_slots)))
+            self.assertTrue({"en", "de", "ko", "ja", "es"}.issubset(set(tt_slots)))
+            self.assertLessEqual(yt_slots.count("vi"), 1)
+            self.assertLessEqual(tt_slots.count("vi"), 1)
+            vi_total_across_seeds += yt_slots.count("vi") + tt_slots.count("vi")
+        # Across 24 platform runs (144 slots), low-weight vi must stay a small fraction (<20%)
+        self.assertLess(vi_total_across_seeds, 20)
+
+    def test_multilingual_knowledge_pillars_and_patterns_cover_zh_en_de_ko_ja_es_vi(self):
+        for pillar in recommendations.DISCOVERY_KNOWLEDGE_PILLARS:
+            for lang in ("en", "de", "ko", "ja", "es", "vi"):
+                queries = pillar["by_lang"].get(lang) or []
+                self.assertGreaterEqual(len(queries), 2, f"Missing {lang} in {pillar['id']}")
+                for q in queries:
+                    self.assertTrue(
+                        recommendations._has_knowledge_signal(q),
+                        f"Expected knowledge signal for {lang}: {q}",
+                    )
+                    self.assertFalse(
+                        recommendations._has_entertainment_noise(q),
+                        f"Unexpected entertainment noise for {lang}: {q}",
+                    )
+            for q in pillar["cn"]:
+                self.assertTrue(recommendations._has_knowledge_signal(q), q)
+                self.assertFalse(recommendations._has_entertainment_noise(q), q)
+
+        # Entertainment noise detected in DE/KO/JA/ES too
+        for noisy in (
+            "댄스 커버 아이돌",
+            "踊ってみた ダンス",
+            "baile comedia bromas",
+            "tanzen lustig",
+        ):
+            self.assertTrue(recommendations._has_entertainment_noise(noisy), noisy)
+
+    def test_multilingual_spoken_languages_verification_accepts_allowed_and_rejects_disallowed(
+        self,
+    ):
+        constraints = {
+            "knowledge_only": True,
+            "spoken_languages": ["zh", "en", "de", "ko", "ja", "es", "vi"],
+        }
+        ko_snap = {
+            "platform": "youtube",
+            "handle": "sci_ko",
+            "followers": 200_000,
+            "posts": [
+                {
+                    "post_id": "1",
+                    "kind": "video",
+                    "likes": 150_000,
+                    "transcript_excerpt": "오늘은 양자역학의 원리를 쉽게 설명해 드리겠습니다.",
+                }
+            ],
+        }
+        ko_asmt = {"topics": ["science-physics"], "language": ["ko"]}
+        ver_ko = recommendations.verify_candidate_constraints(constraints, ko_snap, ko_asmt)
+        self.assertTrue(ver_ko["passed"], ver_ko["fail_reasons"])
+        self.assertTrue(any("ko" in note for note in ver_ko["verified_notes"]))
+
+        ru_snap = {
+            "platform": "youtube",
+            "handle": "sci_ru",
+            "followers": 200_000,
+            "posts": [
+                {
+                    "post_id": "1",
+                    "kind": "video",
+                    "likes": 150_000,
+                    "transcript_excerpt": "Сегодня мы разберем физику черных дыр и гравитацию.",
+                }
+            ],
+        }
+        ru_asmt = {"topics": ["science-physics"], "language": ["ru"]}
+        ver_ru = recommendations.verify_candidate_constraints(constraints, ru_snap, ru_asmt)
+        self.assertFalse(ver_ru["passed"])
+        self.assertTrue(
+            any(r.startswith("spoken_language_mismatch:") for r in ver_ru["fail_reasons"])
+        )
+
+    def test_ai_discovery_planner_generates_multilingual_seed_and_angle_queries_with_history(self):
+        import json as _json
+
+        from feedcrawler import discovery_ai
+
+        captured_payload = {}
+
+        class FakeResp:
+            def __init__(self, content):
+                self._content = content
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"choices": [{"message": {"content": self._content}}]}
+
+        def fake_llm(url, headers=None, json=None, timeout=None):
+            captured_payload["body"] = _json.loads(json["messages"][1]["content"])
+            captured_payload["temperature"] = json["temperature"]
+            return FakeResp(
+                _json.dumps(
+                    {
+                        "youtube": [
+                            {
+                                "query": "Veritasium physics explained",
+                                "lang": "en",
+                                "strategy": "seed_channel",
+                            },
+                            {
+                                "query": "Breaking Lab Wissenschaft",
+                                "lang": "de",
+                                "strategy": "seed_channel",
+                            },
+                            {
+                                "query": "안될과학 과학 원리",
+                                "lang": "ko",
+                                "strategy": "seed_channel",
+                            },
+                            {
+                                "query": "GENKI LABO 科学実験",
+                                "lang": "ja",
+                                "strategy": "experiment_visual",
+                            },
+                            {
+                                "query": "QuantumFracture ciencia",
+                                "lang": "es",
+                                "strategy": "seed_channel",
+                            },
+                            {
+                                "query": "李永乐老师 物理科普",
+                                "lang": "zh",
+                                "strategy": "seed_channel",
+                            },
+                        ],
+                        "douyin": [
+                            {
+                                "query": "毕导 科学实验",
+                                "lang": "zh",
+                                "strategy": "seed_channel",
+                            },
+                            {
+                                "query": "机械原理 硬核科普",
+                                "lang": "zh",
+                                "strategy": "mechanism_question",
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_path = Path(tmp) / "history.json"
+            discovery_ai.record_discovery_queries(
+                {"youtube": ["old repeated query"]},
+                history_path=hist_path,
+            )
+            recent = discovery_ai.load_recent_discovery_queries(
+                history_path=hist_path, platforms=["youtube", "douyin"]
+            )
+            self.assertEqual(recent, {"youtube": ["old repeated query"]})
+
+            llm_env = {
+                "LLM_BASE_URL": "https://llm.local/v1",
+                "LLM_API_KEY": "test-key",
+                "LLM_MODEL": "test-model",
+            }
+            with patch.dict("os.environ", llm_env, clear=False):
+                queries = recommendations.expand_search_queries(
+                    raw_query=recommendations.DEFAULT_DISCOVERY_RAW_QUERY,
+                    constraints={
+                        "knowledge_only": True,
+                        "spoken_languages": ["zh", "en", "de", "ko", "ja", "es", "vi"],
+                        "low_weight_languages": ["vi"],
+                    },
+                    mode="query_with_taste",
+                    selected_platforms=["youtube", "douyin"],
+                    taste_profile={},
+                    llm_post=fake_llm,
+                    seed_key="2026-12-12",
+                    exclusions={"handles": [{"platform": "youtube", "handle": "existing_edu"}]},
+                    recent_queries_by_platform=recent,
+                    max_queries_per_platform=6,
+                )
+
+        self.assertGreaterEqual(captured_payload["temperature"], 0.5)
+        self.assertEqual(
+            captured_payload["body"]["avoid_recent_queries"], {"youtube": ["old repeated query"]}
+        )
+        self.assertEqual(
+            captured_payload["body"]["already_monitored_handles"], {"youtube": ["existing_edu"]}
+        )
+        self.assertEqual(len(queries["youtube"]), 6)
+        self.assertIn("QuantumFracture ciencia", queries["youtube"])
+        self.assertIn("안될과학 과학 원리", queries["youtube"])
+        self.assertIn("毕导 科学实验", queries["douyin"])
+
+    def test_discovery_wave2_ai_pivot_rescues_empty_wave1_with_flagship_educational_channel(self):
+        import json as _json
+
+        finished_payloads = []
+        llm_calls = []
+
+        def fake_api(method, path, payload=None):
+            if path.endswith("/finish"):
+                finished_payloads.append(payload)
+            return {"ok": True}
+
+        class FakeResp:
+            def __init__(self, content):
+                self._content = content
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"choices": [{"message": {"content": self._content}}]}
+
+        def fake_llm(url, headers=None, json=None, timeout=None):
+            sys_prompt = json["messages"][0]["content"]
+            llm_calls.append(sys_prompt[:50])
+            if "PRECISION WAVE-2 PIVOT" in sys_prompt:
+                return FakeResp(
+                    _json.dumps(
+                        {
+                            "youtube": [
+                                {
+                                    "query": "QuantumFracture fisica",
+                                    "lang": "es",
+                                    "strategy": "flagship_seed_channel",
+                                }
+                            ]
+                        }
+                    )
+                )
+            if "multilingual educational content discovery planner" in sys_prompt:
+                return FakeResp(
+                    _json.dumps(
+                        {
+                            "youtube": [
+                                {
+                                    "query": "small science channel",
+                                    "lang": "en",
+                                    "strategy": "deep_explainer",
+                                }
+                            ]
+                        }
+                    )
+                )
+            if "rerank raw social-media search candidates" in sys_prompt:
+                body = _json.loads(json["messages"][1]["content"])
+                return FakeResp(
+                    _json.dumps(
+                        {"rankings": [{"idx": c["idx"], "score": 9.0} for c in body["candidates"]]}
+                    )
+                )
+            body = _json.loads(json["messages"][1]["content"])
+            return FakeResp(
+                _json.dumps(
+                    {
+                        "judgments": [
+                            {
+                                "idx": c["idx"],
+                                "topic_match": "strong",
+                                "is_knowledge_channel": True,
+                                "is_entertainment_or_performance": False,
+                                "relevance_score": 9.4,
+                                "vi_reason": "Kênh vật lý tiếng Tây Ban Nha chất lượng cao.",
+                            }
+                            for c in body["candidates"]
+                        ]
+                    }
+                )
+            )
+
+        def fake_search(platform, keyword, limit):
+            if "QuantumFracture" in keyword:
+                return [
+                    {
+                        "platform": "youtube",
+                        "profile_url": "https://www.youtube.com/channel/UCquantum_es",
+                        "handle": "QuantumFracture",
+                        "display_name": "QuantumFracture",
+                        "matched_caption": "Física cuántica explicada",
+                        "matched_kind": "video",
+                        "matched_likes": 220_000,
+                        "author_followers": 4_000_000,
+                    }
+                ]
+            return [
+                {
+                    "platform": "youtube",
+                    "profile_url": "https://www.youtube.com/channel/UCspiky_small",
+                    "handle": "spiky_small",
+                    "display_name": "Small Science",
+                    "matched_caption": "Science facts",
+                    "matched_kind": "video",
+                    "matched_likes": 12_000,
+                    "author_followers": 60_000,
+                }
+            ]
+
+        snapshots = {
+            "https://www.youtube.com/channel/UCspiky_small": {
+                "platform": "youtube",
+                "account_id": "UCspiky_small",
+                "profile_url": "https://www.youtube.com/channel/UCspiky_small",
+                "handle": "spiky_small",
+                "display_name": "Small Science",
+                "bio": "Science facts",
+                "followers": 60_000,
+                "evidence_depth": "deep_video_sample",
+                "posts": [
+                    {"post_id": f"s{i}", "kind": "video", "likes": 10_000, "comments": 100}
+                    for i in range(5)
+                ],
+            },
+            "https://www.youtube.com/channel/UCquantum_es": {
+                "platform": "youtube",
+                "account_id": "UCquantum_es",
+                "profile_url": "https://www.youtube.com/channel/UCquantum_es",
+                "handle": "QuantumFracture",
+                "display_name": "QuantumFracture",
+                "bio": "Ciencia y física explicada con animaciones",
+                "followers": 4_000_000,
+                "evidence_depth": "deep_video_sample",
+                "posts": [
+                    {
+                        "post_id": f"q{i}",
+                        "kind": "video",
+                        "likes": lk,
+                        "comments": int(lk * 0.025),
+                        "transcript_excerpt": "Hoy vamos a explicar la física cuántica para todos.",
+                    }
+                    for i, lk in enumerate([220_000, 195_000, 185_000, 175_000, 165_000], start=1)
+                ],
+            },
+        }
+
+        req = {
+            "request_id": "disc-wave2-test",
+            "claim_token": "tok-w2",
+            "chat_id": "100",
+            "mode": "query_with_taste",
+            "request_source": "discovery",
+            "max_results": 3,
+            "raw_query": "",
+            "parsed_constraints": {},
+            "selected_platforms": ["youtube"],
+            "taste_profile": {},
+            "exclusions": {"profile_urls": [], "account_keys": [], "handles": []},
+        }
+        llm_env = {
+            "LLM_BASE_URL": "https://llm.local/v1",
+            "LLM_API_KEY": "test-key",
+            "LLM_MODEL": "test-model",
+        }
+        with patch.dict("os.environ", llm_env, clear=False):
+            result = recommendations.execute_recommendation_request(
+                req,
+                api_request_fn=fake_api,
+                search_fn=fake_search,
+                collect_fn=lambda url, pid, purl: snapshots[url],
+                classify_fn=lambda snap, rid: {
+                    "topics": ["science-physics"],
+                    "language": ["es" if "quantum" in snap["account_id"] else "en"],
+                    "creator_type": "individual",
+                    "consistency_score": 95,
+                    "style_summary": "Physics science explainer",
+                },
+                sample_send_fn=lambda *a, **kw: {"sent": 0},
+                llm_post=fake_llm,
+            )
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["returned_candidates"], 1)
+        summary = finished_payloads[0]["result_summary"]
+        self.assertTrue(summary["wave2_triggered"])
+        self.assertEqual(
+            finished_payloads[0]["candidates"][0]["handle"],
+            "QuantumFracture",
+        )
+
+    def test_recommendation_llm_fails_over_to_agy_cli_when_http_llm_unavailable(self):
+        from feedcrawler import discovery_ai
+
+        with (
+            patch.dict("os.environ", {"LLM_BASE_URL": "", "LLM_API_KEY": "", "LLM_MODEL": ""}),
+            patch.object(
+                discovery_ai,
+                "_call_agy_cli_json",
+                return_value={"youtube": ["Breaking Lab Wissenschaft"]},
+            ) as mock_agy,
+        ):
+            parsed = discovery_ai.call_recommendation_llm(
+                system_prompt="Return JSON",
+                user_payload="{}",
+            )
+        self.assertEqual(parsed, {"youtube": ["Breaking Lab Wissenschaft"]})
+        mock_agy.assert_called_once()
+
+    def test_detect_text_language_distinguishes_spanish_accents_from_vietnamese(self):
+        self.assertEqual(
+            recommendations.detect_text_language(
+                "Hoy vamos a explicar la física cuántica y la biología con explicación rápida"
+            ),
+            "es",
+        )
+        self.assertEqual(
+            recommendations.detect_text_language(
+                "Hôm nay chúng ta giải thích cơ chế vật lý lượng tử rất dễ hiểu"
+            ),
+            "vi",
+        )
+        self.assertEqual(
+            recommendations.detect_text_language("오늘은 양자역학의 원리를 쉽게 설명합니다"),
+            "ko",
+        )
+        self.assertEqual(
+            recommendations.detect_text_language("今日は物理の仕組みをわかりやすく解説します"),
+            "ja",
+        )
 
 
 if __name__ == "__main__":

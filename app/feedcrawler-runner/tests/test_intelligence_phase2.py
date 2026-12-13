@@ -163,6 +163,72 @@ class AdaptiveEvidenceAndOCRTests(unittest.TestCase):
                 self.assertEqual(ev_speech["sampled_frame_count"], 5)
                 self.assertEqual(len(scene_calls), prev_calls)
 
+    def test_collect_adaptive_evidence_never_collides_probe_and_final_frames(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bundle = root / "videos" / "youtube" / "vid900"
+            (bundle / "media").mkdir(parents=True)
+            (bundle / "media" / "video.mp4").write_bytes(b"fake-long-mp4")
+
+            manifest = {
+                "video_key": "youtube:vid900",
+                "platform": "youtube",
+                "post_id": "vid900",
+                "bundle_relpath": "videos/youtube/vid900",
+                "media_probe": {"duration_sec": 900.0},
+                "assets": [{"role": "video", "relpath": "videos/youtube/vid900/media/video.mp4"}],
+            }
+
+            # Mirror real extract_frames_at_points skip-if-exists behavior with unique payloads
+            def realistic_extract(_video_path, frames_dir, points):
+                frames_dir.mkdir(parents=True, exist_ok=True)
+                out = []
+                for label, ts in points:
+                    fp = frames_dir / f"{label}.jpg"
+                    if not (fp.is_file() and fp.stat().st_size > 0):
+                        fp.write_bytes(f"frame@{ts:.2f}".encode())
+                    out.append({"label": label, "time_seconds": ts, "path": fp})
+                return out
+
+            ocr_calls: list[int] = []
+
+            def fake_ocr(paths):
+                ocr_calls.append(len(paths))
+                return {str(p): [] for p in paths}
+
+            with patch(
+                "feedcrawler.intelligence.evidence.extract_frames_at_points",
+                side_effect=realistic_extract,
+            ):
+                ev = collect_adaptive_evidence(
+                    root,
+                    bundle,
+                    manifest,
+                    script_text=(
+                        "Đây là một bài giảng dài hơn bốn mươi ký tự để kích hoạt "
+                        "chế độ speech_talking_head 5 frame."
+                    ),
+                    extract_frames=True,
+                    enable_ocr=True,
+                    ocr_fn=fake_ocr,
+                )
+
+            self.assertEqual(ev["evidence_profile"], "speech_talking_head")
+            self.assertEqual(ev["sampled_frame_count"], 5)
+            frames_dir = bundle / "assessments" / "frames_adaptive"
+            # No leftover .probe-* temp dirs and exact 5 distinct files matching their timestamps
+            self.assertEqual([d for d in frames_dir.iterdir() if d.is_dir()], [])
+            payloads = []
+            for rec in ev["all_frame_records"]:
+                fp = root / rec["relpath"]
+                content = fp.read_bytes().decode("utf-8")
+                self.assertEqual(content, f"frame@{rec['time_seconds']:.2f}")
+                payloads.append(content)
+            self.assertEqual(len(payloads), len(set(payloads)))
+            # Step 1 probed 3 timestamps (hook + 2 points); Step 3 reused matching timestamps
+            self.assertEqual(ocr_calls[0], 3)
+            self.assertLess(ocr_calls[1], 5)
+
 
 class EngagementAndRankingTests(unittest.TestCase):
     def test_video_age_buckets_and_tiktok_snowflake_decode(self):
@@ -281,6 +347,150 @@ class EngagementAndRankingTests(unittest.TestCase):
         self.assertIsNone(eng_missing["engagement_score"])
         self.assertEqual(eng_missing["engagement_confidence"], "none")
         self.assertEqual(eng_missing["metrics_coverage"], 0.0)
+
+    def test_douyin_viewless_engagement_uses_like_ratios_and_cohort_priors(self):
+        # Build empirical Douyin viewless cohort priors (views is always None/0 on Douyin)
+        cohort_rows = [
+            {
+                "platform": "douyin",
+                "views": None,
+                "likes": 10_000,
+                "saves": 800,
+                "comments": 120,
+                "shares": 1_000,
+                "published_at": "2026-11-10T00:00:00Z",
+                "metrics_updated_at": "2026-12-01T00:00:00Z",
+            }
+            for _ in range(6)
+        ]
+        priors = build_cohort_priors(cohort_rows)
+        self.assertIn(("douyin", "gt_7d", "save_to_like"), priors)
+        self.assertIn(("douyin", "gt_7d", "comment_to_like"), priors)
+        self.assertIn(("douyin", "gt_7d", "share_to_like"), priors)
+        self.assertIn(("douyin", "gt_7d", "like_scale"), priors)
+        self.assertAlmostEqual(priors[("douyin", "gt_7d", "save_to_like")], 0.08, places=4)
+        self.assertAlmostEqual(priors[("douyin", "gt_7d", "like_scale")], 10_000.0, places=2)
+
+        # High-value niche Douyin video (3K likes, 30% save/like, 3% comment/like, 15% share/like)
+        eng_high_value = evaluate_video_engagement(
+            {
+                "platform": "douyin",
+                "views": None,
+                "likes": 3_000,
+                "saves": 900,
+                "comments": 90,
+                "shares": 450,
+                "published_at": "2026-11-10T00:00:00Z",
+                "metrics_updated_at": "2026-12-01T00:00:00Z",
+            },
+            priors,
+        )
+        # Shallow high-like Douyin video (50K likes, 2% save/like, 0.2% comment/like, 2% share/like)
+        eng_shallow = evaluate_video_engagement(
+            {
+                "platform": "douyin",
+                "views": 0,
+                "likes": 50_000,
+                "saves": 1_000,
+                "comments": 100,
+                "shares": 1_000,
+                "published_at": "2026-11-10T00:00:00Z",
+                "metrics_updated_at": "2026-12-01T00:00:00Z",
+            },
+            priors,
+        )
+        self.assertEqual(eng_high_value["engagement_basis"], "likes_viewless")
+        self.assertEqual(eng_high_value["metrics_coverage"], 1.0)
+        self.assertEqual(eng_high_value["engagement_confidence"], "high")
+        self.assertEqual(eng_shallow["engagement_basis"], "likes_viewless")
+        self.assertGreater(eng_high_value["engagement_score"], eng_shallow["engagement_score"])
+        self.assertGreater(eng_high_value["engagement_score"], 65.0)
+        self.assertLess(eng_shallow["engagement_score"], 40.0)
+
+        # Tiny sample Douyin video must not beat solid high-value video due to Bayesian smoothing
+        eng_tiny = evaluate_video_engagement(
+            {
+                "platform": "douyin",
+                "views": None,
+                "likes": 15,
+                "saves": 8,
+                "comments": 3,
+                "shares": 4,
+                "published_at": "2026-11-10T00:00:00Z",
+                "metrics_updated_at": "2026-12-01T00:00:00Z",
+            },
+            priors,
+        )
+        self.assertEqual(eng_tiny["engagement_confidence"], "low")
+        self.assertLess(eng_tiny["engagement_score"], eng_high_value["engagement_score"])
+
+        # Missing or zero likes returns None gracefully
+        eng_zero = evaluate_video_engagement(
+            {
+                "platform": "douyin",
+                "views": None,
+                "likes": 0,
+                "saves": 0,
+                "comments": 0,
+                "shares": 0,
+            },
+            priors,
+        )
+        self.assertIsNone(eng_zero["engagement_score"])
+        self.assertEqual(eng_zero["engagement_confidence"], "none")
+        self.assertEqual(eng_zero["engagement_basis"], "none")
+
+        # If a Douyin row happens to have positive views, standard views basis is still used
+        eng_with_views = evaluate_video_engagement(
+            {
+                "platform": "douyin",
+                "views": 20_000,
+                "likes": 2_000,
+                "saves": 400,
+                "comments": 80,
+                "shares": 200,
+                "published_at": "2026-11-10T00:00:00Z",
+                "metrics_updated_at": "2026-12-01T00:00:00Z",
+            },
+            priors,
+        )
+        self.assertEqual(eng_with_views["engagement_basis"], "views")
+        self.assertIsNotNone(eng_with_views["engagement_score"])
+
+    def test_disharmony_ads_gate_requires_comments_present_like_channel_baseline(self):
+        priors = build_cohort_priors([])
+        # Explicit 0 comments + collapsed like/view on 50K views -> flagged & capped at 35
+        eng_ads = evaluate_video_engagement(
+            {
+                "platform": "tiktok",
+                "views": 50_000,
+                "likes": 80,
+                "saves": 500,
+                "shares": 200,
+                "comments": 0,
+                "published_at": "2026-11-20T00:00:00Z",
+                "metrics_updated_at": "2026-12-01T00:00:00Z",
+            },
+            priors,
+        )
+        self.assertIn("disharmony_ads_suspect", eng_ads["flags"])
+        self.assertLessEqual(eng_ads["engagement_score"], 35.0)
+
+        # Disabled/missing comments (None) must NOT trigger disharmony ads suspect
+        eng_missing_comments = evaluate_video_engagement(
+            {
+                "platform": "tiktok",
+                "views": 50_000,
+                "likes": 80,
+                "saves": 500,
+                "shares": 200,
+                "comments": None,
+                "published_at": "2026-11-20T00:00:00Z",
+                "metrics_updated_at": "2026-12-01T00:00:00Z",
+            },
+            priors,
+        )
+        self.assertNotIn("disharmony_ads_suspect", eng_missing_comments["flags"])
 
     def test_ranking_engine_blend_attenuation_and_zero_penalty_on_missing_metrics(self):
         # Missing engagement -> 100% content, no penalty
@@ -465,6 +675,106 @@ class Phase2EndToEndWarehouseTests(unittest.TestCase):
             self.assertEqual(bl["score_basis"], "content_only")
 
             # Every asset (including ocr.txt & adaptive frames) passes sha256 checksum verification!
+            self.assertTrue(verify_warehouse(warehouse_dir=wh)["ok"])
+
+    def test_douyin_viewless_warehouse_rescore_persists_engagement_and_selection_score(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            wh = base / "warehouse"
+            probe = {
+                "ok": True,
+                "has_video": True,
+                "has_audio": True,
+                "video_codec": "h264",
+                "audio_codec": "aac",
+                "width": 720,
+                "height": 1280,
+                "duration_sec": 30.0,
+                "subtitle_streams": [],
+            }
+            dy_dir = base / "douyin" / "creator" / "7462730283964566888"
+            dy_dir.mkdir(parents=True)
+            dy_mp4 = dy_dir / "video.mp4"
+            dy_mp4.write_bytes(b"douyin-video-bytes")
+            (dy_dir / "subtitle_01_zh.srt").write_text(
+                "1\n00:00:00,000 --> 00:00:03,000\n今天分享一个非常实用的人形机器人分析。\n",
+                encoding="utf-8",
+            )
+            (dy_dir / "metadata.txt").write_text(
+                "Title: Douyin AI\nPublished at: 2026-11-15T00:00:00Z\n"
+                "Views: \nLikes: 10000\nSaves: 3000\nComments: 300\nShares: 1500\n",
+                encoding="utf-8",
+            )
+            (dy_dir / "crawl_status.json").write_text(
+                json.dumps(
+                    {
+                        "platform": "douyin",
+                        "post_id": "7462730283964566888",
+                        "updated_at": "2026-12-01T06:00:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch("feedcrawler.warehouse.probe_media", return_value=probe):
+                ingest_post(
+                    warehouse_dir=wh,
+                    data_dir=base,
+                    history_id="douyin:7462730283964566888",
+                    media_files=[dy_mp4],
+                    staging_dir=dy_dir,
+                    extract_audio=False,
+                )
+
+            def fake_v3(_manifest, _script, _frames, _taxonomy, ocr_text=""):
+                del ocr_text
+                return {
+                    "audio_type": "speech",
+                    "content_format": "talking_head",
+                    "topics": ["technology-ai-news"],
+                    "languages": ["zh"],
+                    "dimensions": {
+                        "content_clarity": 16,
+                        "information_value": 16,
+                        "structure_storytelling": 12,
+                        "audio_quality": 12,
+                        "visual_presentation": 12,
+                        "production": 12,
+                    },
+                    "dimension_evidence": {"content_clarity": "Clear."},
+                    "unassessable_dimensions": [],
+                    "confidence": "high",
+                    "reasoning": "Good.",
+                    "_meta": {"model": "test-v3", "used_vision": False},
+                }
+
+            res_v3 = assess_warehouse_videos_v3(
+                warehouse_dir=wh,
+                scope="ready",
+                concurrency=1,
+                extract_frames=False,
+                enable_ocr=False,
+                classify_fn=fake_v3,
+            )
+            self.assertEqual(res_v3["classified"], 1)
+
+            eng_stats = score_warehouse_engagement(warehouse_dir=wh)
+            self.assertEqual(eng_stats["scored_with_engagement"], 1)
+            self.assertEqual(eng_stats["by_basis"].get("likes_viewless"), 1)
+
+            with connect_db(wh) as conn:
+                dy = dict(
+                    conn.execute(
+                        "SELECT * FROM v_video_catalog "
+                        "WHERE video_key = 'douyin:7462730283964566888'"
+                    ).fetchone()
+                )
+            self.assertIsNone(dy["views"])
+            self.assertIsNotNone(dy["engagement_score"])
+            self.assertGreater(dy["engagement_score"], 65.0)
+            self.assertEqual(dy["engagement_confidence"], "high")
+            self.assertEqual(dy["metrics_coverage"], 1.0)
+            self.assertEqual(dy["score_basis"], "content_plus_engagement")
+            self.assertNotEqual(dy["selection_score"], dy["content_score"])
             self.assertTrue(verify_warehouse(warehouse_dir=wh)["ok"])
 
     def test_telegram_caption_model2_shows_selection_content_and_engagement(self):

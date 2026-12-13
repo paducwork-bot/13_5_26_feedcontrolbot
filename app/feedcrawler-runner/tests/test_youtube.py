@@ -62,7 +62,7 @@ class YouTubeCrawlerTest(unittest.TestCase):
                     self.assertIn("--format-sort", args)
                     self.assertEqual(
                         args[args.index("--format-sort") + 1],
-                        "res,fps,hdr:12,vbr,abr,ext:mp4:m4a",
+                        "lang,res,fps,hdr:12,vbr,abr,ext:mp4:m4a",
                     )
                 else:
                     self.assertNotIn("--format-sort", args)

@@ -148,14 +148,14 @@ RUBRIC_SPEECH_EDU = RubricSpec(
         ),
         DimensionSpec(
             key="audio_quality",
-            title="Audio quality",
+            title="Audio & speech delivery quality",
             max_score=15,
             anchors=_anchors_15(
-                "Unintelligible, severe noise, or broken transcript",
-                "Audible but noisy, muffled, or rushed delivery",
-                "Clear voice and readable transcript",
-                "Clean voice, good pacing and articulation",
-                "Studio-grade clarity, expressive tone, balanced mix",
+                "Broken/garbled transcript, unintelligible speech, or severe audio issues",
+                "Rough transcript or rushed, rambling, or muffled spoken delivery",
+                "Clear readable transcript and steady understandable delivery",
+                "Clean well-paced spoken delivery, crisp phrasing, high transcript fidelity",
+                "Effortlessly clear, expressive, well-paced delivery with spotless transcript",
             ),
         ),
         DimensionSpec(
@@ -410,22 +410,131 @@ def grade_from_score(score: int | float) -> str:
     return "D"
 
 
-def select_rubric(audio_type: str, content_format: str) -> RubricSpec:
-    """Select content assessment rubric from content_format + audio_type."""
+ENTERTAINMENT_TOPIC_PREFIXES = frozenset(
+    {
+        "entertainment",
+        "personal-daily-life",
+        "personal-vlog",
+        "relationship-love",
+        "pets",
+        "music",
+        "dance",
+        "comedy",
+    }
+)
+
+
+def is_entertainment_topic(topics: list[str] | tuple[str, ...] | None) -> bool:
+    for raw in topics or []:
+        tid = str(raw or "").strip().lower()
+        if not tid:
+            continue
+        if tid in ENTERTAINMENT_TOPIC_PREFIXES or tid.split("-", 1)[0] in {
+            "entertainment",
+            "music",
+            "dance",
+            "comedy",
+            "pets",
+        }:
+            return True
+    return False
+
+
+def select_rubric(
+    audio_type: str,
+    content_format: str,
+    topics: list[str] | tuple[str, ...] | None = None,
+) -> RubricSpec:
+    """Select content assessment rubric from content_format, audio_type, and optional topics."""
     fmt = (content_format or "").strip().lower()
     aud = (audio_type or "").strip().lower()
 
     if fmt in {"text_overlay", "infographic"}:
         return RUBRIC_TEXT_INFO
+    if fmt == "slideshow" or aud in {"silent", "ambient_only"}:
+        return RUBRIC_SLIDE_SILENT
     if fmt in {"performance", "visual_montage", "cinematic"}:
         return RUBRIC_PERF_ENT
-    if fmt == "slideshow":
-        return RUBRIC_SLIDE_SILENT
-    if aud in {"silent", "ambient_only"}:
-        return RUBRIC_SLIDE_SILENT
+    if fmt == "tutorial":
+        return RUBRIC_SPEECH_EDU
     if aud == "music_only":
         return RUBRIC_PERF_ENT
+    # Comedy/entertainment/vlog talking-head clips should be graded on hook/energy/replay
+    # (perf-ent.v3) rather than penalized for lacking textbook information_value (speech-edu.v3).
+    if is_entertainment_topic(topics):
+        return RUBRIC_PERF_ENT
     return RUBRIC_SPEECH_EDU
+
+
+def resolve_rubric_for_dimensions(
+    default_rubric: RubricSpec,
+    raw_dimensions: dict[str, Any] | None,
+) -> RubricSpec:
+    """Fall back to the rubric matching LLM-returned dimension keys when default has 0 overlap.
+
+    Prevents silent 0-score assessments when the LLM graded valid dimensions under a
+    sibling rubric (e.g., silent visual_montage graded with silent-slide.v3).
+    """
+    if not isinstance(raw_dimensions, dict) or not raw_dimensions:
+        return default_rubric
+    provided_keys = {
+        str(k).strip()
+        for k, v in raw_dimensions.items()
+        if v is not None and not (isinstance(v, str) and not v.strip())
+    }
+    if not provided_keys:
+        return default_rubric
+    if provided_keys & set(default_rubric.maxima_map):
+        return default_rubric
+
+    best_rubric = default_rubric
+    best_overlap = 0
+    for candidate in ALL_RUBRICS:
+        overlap = len(provided_keys & set(candidate.maxima_map))
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_rubric = candidate
+    return best_rubric if best_overlap >= 2 else default_rubric
+
+
+def extract_value_dimension_score(
+    rubric_version: str | None,
+    dimensions: dict[str, Any] | None,
+) -> float | None:
+    """Extract normalized 0..100 core content-value score across all v3 rubrics."""
+    if not isinstance(dimensions, dict) or not dimensions:
+        return None
+    rub = str(rubric_version or "").strip()
+
+    def _pct(key: str, max_val: float) -> float | None:
+        raw = dimensions.get(key)
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return max(0.0, min(100.0, 100.0 * val / max_val))
+
+    if rub == RUBRIC_SPEECH_EDU.version or ("information_value" in dimensions and rub == ""):
+        score = _pct("information_value", 20.0)
+        return round(score, 2) if score is not None else None
+    if rub == RUBRIC_TEXT_INFO.version:
+        score = _pct("information_value", 25.0)
+        return round(score, 2) if score is not None else None
+    if rub == RUBRIC_SLIDE_SILENT.version:
+        score = _pct("info_or_emotional_value", 25.0)
+        return round(score, 2) if score is not None else None
+    if rub == RUBRIC_PERF_ENT.version:
+        replay = _pct("replay_value", 15.0)
+        energy = _pct("energy_expression", 20.0)
+        if replay is not None and energy is not None:
+            return round(0.65 * replay + 0.35 * energy, 2)
+        if replay is not None:
+            return round(replay, 2)
+        if energy is not None:
+            return round(energy, 2)
+    return None
 
 
 def derive_legacy_music_subtype(audio_type: str, content_format: str) -> str | None:

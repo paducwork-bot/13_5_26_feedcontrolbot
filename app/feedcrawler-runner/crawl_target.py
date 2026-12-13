@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import os
 import signal
 import sys
@@ -17,12 +18,14 @@ from feedcrawler.config import (
 from feedcrawler.ingestion import history_ids_from_env
 from feedcrawler.platforms import bilibili as crawl_bilibili
 from feedcrawler.platforms import douyin as crawl_douyin
-from feedcrawler.platforms import facebook as crawl_facebook
-from feedcrawler.platforms import instagram as crawl_instagram
-from feedcrawler.platforms import threads as crawl_threads
 from feedcrawler.platforms import tiktok as crawl_tiktok
 from feedcrawler.platforms import youtube as crawl_youtube
 from feedcrawler.urls import validate_supported_social_url
+
+
+def _load_optional_platform(name: str):
+    return importlib.import_module(f"feedcrawler.platforms.{name}")
+
 
 SCRIPT_DIR = str(RUNNER_ROOT)
 
@@ -77,47 +80,48 @@ if "unittest" not in sys.modules:
 refresh_config_from_env()
 
 
-def configure_platform_modules(args):
-    modules = (
-        crawl_facebook,
-        crawl_youtube,
-        crawl_tiktok,
-        crawl_instagram,
-        crawl_threads,
-        crawl_douyin,
-    )
-    for module in modules:
-        if hasattr(module, "PROFILE_DIR"):
-            module.PROFILE_DIR = args.profile_dir or PROFILE_DIR
-        if hasattr(module, "DATA_DIR"):
-            module.DATA_DIR = args.output_dir or DATA_DIR
-        if hasattr(module, "CHROME_BIN"):
-            module.CHROME_BIN = CHROME_BIN
-        if hasattr(module, "CHROME_RUNTIME_TEMP_DIR"):
-            module.CHROME_RUNTIME_TEMP_DIR = CHROME_RUNTIME_TEMP_DIR
+def _configure_single_platform_module(module, args):
+    if hasattr(module, "PROFILE_DIR"):
+        module.PROFILE_DIR = args.profile_dir or PROFILE_DIR
+    if hasattr(module, "DATA_DIR"):
+        module.DATA_DIR = args.output_dir or DATA_DIR
+    if hasattr(module, "CHROME_BIN"):
+        module.CHROME_BIN = CHROME_BIN
+    if hasattr(module, "CHROME_RUNTIME_TEMP_DIR"):
+        module.CHROME_RUNTIME_TEMP_DIR = CHROME_RUNTIME_TEMP_DIR
 
-    if hasattr(crawl_facebook, "TELEGRAM_BOT_TOKEN"):
-        crawl_facebook.TELEGRAM_BOT_TOKEN = os.environ.get(
+    if hasattr(module, "TELEGRAM_BOT_TOKEN"):
+        module.TELEGRAM_BOT_TOKEN = os.environ.get(
             "BOT_TOKEN",
             os.environ.get("TELEGRAM_BOT_TOKEN", ""),
         ).strip()
-        crawl_facebook.TELEGRAM_CHAT_ID = os.environ.get(
+        module.TELEGRAM_CHAT_ID = os.environ.get(
             "GROUP_CHAT_ID",
-            os.environ.get("TELEGRAM_CHAT_ID", crawl_facebook.TELEGRAM_CHAT_ID),
+            os.environ.get("TELEGRAM_CHAT_ID", module.TELEGRAM_CHAT_ID),
         ).strip()
-        crawl_facebook.TELEGRAM_MESSAGE_THREAD_ID = os.environ.get(
+        module.TELEGRAM_MESSAGE_THREAD_ID = os.environ.get(
             "TELEGRAM_MESSAGE_THREAD_ID",
             os.environ.get("MESSAGE_THREAD_ID", ""),
         ).strip()
-        crawl_facebook.TELEGRAM_SEND_ENABLED = os.environ.get(
+        module.TELEGRAM_SEND_ENABLED = os.environ.get(
             "TELEGRAM_SEND_ENABLED",
             "true",
         ).strip().lower() in {"1", "true", "yes", "y", "on"}
-        crawl_facebook.TELEGRAM_SEND_MEDIA = os.environ.get(
+        module.TELEGRAM_SEND_MEDIA = os.environ.get(
             "TELEGRAM_SEND_MEDIA",
             "true",
         ).strip().lower() in {"1", "true", "yes", "y", "on"}
-        crawl_facebook.TELEGRAM_MAX_MEDIA_FILES = env_int("TELEGRAM_MAX_MEDIA_FILES", 10)
+        module.TELEGRAM_MAX_MEDIA_FILES = env_int("TELEGRAM_MAX_MEDIA_FILES", 10)
+
+
+def configure_platform_modules(args):
+    modules = (
+        crawl_youtube,
+        crawl_tiktok,
+        crawl_douyin,
+    )
+    for module in modules:
+        _configure_single_platform_module(module, args)
 
 
 def crawler_history_ids():
@@ -244,6 +248,8 @@ def main():
         signal.alarm(alarm_seconds)
     try:
         if platform == "facebook":
+            crawl_facebook = _load_optional_platform("facebook")
+            _configure_single_platform_module(crawl_facebook, args)
             args.debug_port = args.debug_port or platform_debug_port("facebook", DEBUG_PORT)
             results = crawl_facebook.crawl_fb_targets(
                 normalized_url,
@@ -274,6 +280,8 @@ def main():
             )
             return _exit_code(results)
         if platform == "instagram":
+            crawl_instagram = _load_optional_platform("instagram")
+            _configure_single_platform_module(crawl_instagram, args)
             results = crawl_instagram.crawl_ig_targets(
                 normalized_url,
                 history_ids=history_ids,
@@ -283,6 +291,8 @@ def main():
             )
             return _exit_code(results)
         if platform == "threads":
+            crawl_threads = _load_optional_platform("threads")
+            _configure_single_platform_module(crawl_threads, args)
             args.debug_port = args.debug_port or platform_debug_port("threads", 9225)
             results = crawl_threads.crawl_threads_targets(
                 normalized_url,

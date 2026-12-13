@@ -1,12 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { AbrCacheManager, DEFAULT_ABR_CACHE_MAX_GB, isEligibleForAbr } from "./abr.js";
+import { loadAuthAccountsFromEnv } from "./auth.js";
+import { defaultLocalDictionaryDir, LocalDictionaryStore } from "./local-dictionary.js";
+import { resolveWarehouseFileAsync } from "./media.js";
 import { RecoStore } from "./reco-store.js";
 import { createServer } from "./server.js";
 import { defaultTaxonomyPath, TaxonomyLookup } from "./taxonomy.js";
 import { WarehouseStore } from "./warehouse.js";
 
-function loadEnvFile(envPath: string): void {
+function loadEnvFile(envPath: string, allowKeys?: ReadonlySet<string>): void {
   if (!fs.existsSync(envPath)) return;
   try {
     const content = fs.readFileSync(envPath, "utf8");
@@ -15,6 +19,7 @@ function loadEnvFile(envPath: string): void {
       if (!line || line.startsWith("#") || !line.includes("=")) continue;
       const idx = line.indexOf("=");
       const key = line.slice(0, idx).trim();
+      if (allowKeys && !allowKeys.has(key)) continue;
       let value = line.slice(idx + 1).trim();
       if (
         (value.startsWith('"') && value.endsWith('"')) ||
@@ -43,6 +48,19 @@ const rubAppRoot = currentDir.endsWith(path.join("dist", "server", "server"))
 loadEnvFile(path.join(rubAppRoot, ".env"));
 
 const repoRoot = path.resolve(rubAppRoot, "../..");
+loadEnvFile(
+  path.join(repoRoot, "app/feedcrawler-runner/.env"),
+  new Set([
+    "LLM_API_KEY",
+    "LLM_BASE_URL",
+    "LLM_MODEL",
+    "SUBTITLE_LLM_MODEL",
+    "LLM_AGY_MODEL",
+    "SUBTITLE_AGY_MODEL",
+    "LLM_AGY_FAILOVER",
+    "AGY_BIN",
+  ]),
+);
 
 const warehouseDir = path.resolve(
   process.env.WAREHOUSE_DIR ||
@@ -52,36 +70,103 @@ const recoDbPath = path.resolve(
   process.env.RUB_RECO_DB ||
     path.join(path.dirname(warehouseDir), "rub-web", "rub_reco.sqlite3"),
 );
+const abrEnabledRaw = (process.env.RUB_ABR_ENABLED ?? "1").trim().toLowerCase();
+const abrEnabled = abrEnabledRaw !== "0" && abrEnabledRaw !== "false" && abrEnabledRaw !== "off";
+const abrMaxGbParsed = Number(process.env.RUB_ABR_CACHE_MAX_GB ?? DEFAULT_ABR_CACHE_MAX_GB);
+const abrMaxGb =
+  Number.isFinite(abrMaxGbParsed) && abrMaxGbParsed >= 1
+    ? abrMaxGbParsed
+    : DEFAULT_ABR_CACHE_MAX_GB;
+const abrCacheDir = path.resolve(
+  process.env.RUB_ABR_CACHE_DIR ||
+    path.join(path.dirname(warehouseDir), "rub-web", "abr-cache"),
+);
 const staticDir = path.resolve(
   process.env.RUB_STATIC_DIR || path.join(rubAppRoot, "dist/web"),
 );
 const host = process.env.RUB_HOST || "127.0.0.1";
 const port = Number(process.env.RUB_PORT || 3220);
-const accessToken = (process.env.RUB_ACCESS_TOKEN || "").trim();
+const authAccounts = loadAuthAccountsFromEnv(process.env);
 const publicAppUrl = (process.env.PUBLIC_APP_URL || "").trim() || undefined;
 
 const taxonomy = new TaxonomyLookup(defaultTaxonomyPath(repoRoot));
-const store = new WarehouseStore({ warehouseDir, taxonomy });
+const catalogMetaCachePath = path.join(path.dirname(recoDbPath), "catalog-meta-cache.json");
+const store = new WarehouseStore({ warehouseDir, taxonomy, metaCachePath: catalogMetaCachePath });
 const recoStore = new RecoStore(recoDbPath);
+const abrCache = new AbrCacheManager({
+  cacheDir: abrCacheDir,
+  enabled: abrEnabled,
+  maxBytes: Math.round(abrMaxGb * 1024 * 1024 * 1024),
+});
+const localDictDir = defaultLocalDictionaryDir(repoRoot);
+const localDict = localDictDir ? new LocalDictionaryStore(localDictDir) : null;
 const app = await createServer({
   store,
   recoStore,
+  abrCache,
+  localDict,
   staticDir,
   logger: true,
-  accessToken,
+  accounts: authAccounts,
   publicAppUrl,
 });
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, async () => {
     await app.close();
+    localDict?.close();
     recoStore.close();
     process.exit(0);
   });
 }
 
-await app.listen({ host, port });
 const info = store.health();
+await app.listen({ host, port });
+const abrStats = abrCache.getStats();
 console.log(
-  `[rub-web] listening on http://${host}:${port} (${info.totalVideos} playable warehouse videos, active profile: ${recoStore.getActiveDefaultUserId()}, auth: ${accessToken ? "enabled" : "disabled"})`,
+  `[rub-web] listening on http://${host}:${port} (${info.totalVideos} playable warehouse videos, active default profile: ${recoStore.getActiveDefaultUserId()}, auth: ${authAccounts.length > 0 ? `${authAccounts.length} account(s)` : "disabled"}, abr: ${abrStats.enabled ? `${(abrStats.usedBytes / 1024 ** 3).toFixed(2)}/${(abrStats.maxBytes / 1024 ** 3).toFixed(0)} GiB (${abrStats.entryCount} cached)` : "off"}, localDict: ${localDictDir ?? "off"})`,
 );
+
+// Gently warm the top 30 heavy catalog videos in background after boot so the opening feed starts in HLS ABR!
+if (abrCache.enabled) {
+  setTimeout(() => {
+    const topHeavy = store
+      .getAllIndexedVideos()
+      .filter(
+        (entry) =>
+          entry.videoAssetRelpath &&
+          entry.videoAssetSha256 &&
+          !abrCache.hasReady(entry.videoAssetSha256) &&
+          isEligibleForAbr({
+            sizeBytes: entry.video.videoSizeBytes ?? null,
+            durationSec: entry.video.durationSec,
+            width: entry.video.width,
+            height: entry.video.height,
+            videoCodec: entry.video.videoCodec,
+          }),
+      )
+      .slice(0, 30);
+
+    for (const entry of topHeavy) {
+      const relpath = entry.videoAssetRelpath!;
+      const sha256 = entry.videoAssetSha256!;
+      void resolveWarehouseFileAsync(store.warehouseDir, relpath).then((resolved) => {
+        if (!resolved) return;
+        abrCache.enqueue(
+          {
+            videoKey: entry.video.key,
+            sha256,
+            sourcePath: resolved.filePath,
+            sizeBytes: resolved.size,
+            durationSec: entry.video.durationSec,
+            width: entry.video.width,
+            height: entry.video.height,
+            videoCodec: entry.video.videoCodec,
+            hasAudioStream: entry.hasAudioStream,
+          },
+          "background",
+        );
+      });
+    }
+  }, 4_000).unref();
+}

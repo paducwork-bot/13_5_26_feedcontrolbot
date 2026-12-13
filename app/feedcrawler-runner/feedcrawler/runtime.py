@@ -12,6 +12,9 @@ from pathlib import Path
 DEFAULT_LOCK_PATH = (
     Path.home() / "Library/Application Support/FeedControlBot/logs/feedcrawler-runner.lock"
 )
+DEFAULT_ML_LOCK_PATH = (
+    Path.home() / "Library/Application Support/FeedControlBot/logs/feedcrawler-ml.lock"
+)
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"bot\d+:[A-Za-z0-9_-]{20,}"), "bot<redacted>"),
@@ -83,11 +86,18 @@ def acquire_lock(lock_dir: Path, stale_without_pid_seconds: int = 60) -> bool:
     if not stale:
         return False
 
+    # Atomically move stale lock aside before removing so two racing waiters can
+    # never unlink a newly acquired winner's PID file.
+    stale_dir = lock_dir.with_name(f"{lock_dir.name}.stale.{os.getpid()}.{time.time_ns()}")
     try:
-        pid_file.unlink(missing_ok=True)
-        lock_dir.rmdir()
+        lock_dir.rename(stale_dir)
     except OSError:
         return False
+    try:
+        (stale_dir / "pid").unlink(missing_ok=True)
+        stale_dir.rmdir()
+    except OSError:
+        pass
 
     try:
         lock_dir.mkdir()
@@ -98,8 +108,16 @@ def acquire_lock(lock_dir: Path, stale_without_pid_seconds: int = 60) -> bool:
 
 
 def release_lock(lock_dir: Path) -> None:
+    pid_file = lock_dir / "pid"
     try:
-        (lock_dir / "pid").unlink(missing_ok=True)
+        if pid_file.exists():
+            holder = pid_file.read_text(encoding="utf-8").strip()
+            if holder and holder != str(os.getpid()):
+                return
+    except OSError:
+        return
+    try:
+        pid_file.unlink(missing_ok=True)
     except OSError:
         pass
     try:

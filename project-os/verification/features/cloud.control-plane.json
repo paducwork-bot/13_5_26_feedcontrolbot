@@ -1,9 +1,24 @@
 {
   "version": 1,
   "id": "cloud.control-plane",
+  "title": "Telegram Admin Bot & Cloud Control Plane",
+  "description": "Central Cloudflare Worker and D1 database that receives Telegram admin commands, routes monitored creator profiles to forum topics, serves target/history feeds to the local runner, and persists delivery sync and account-pool reviews without handling media files.",
+  "capabilities": [
+    "Verify Telegram webhook secrets (constant-time) and internal runner Bearer / x-api-secret authentication",
+    "Create and delete Telegram forum topics while normalizing TikTok, YouTube, Douyin, and Bilibili links",
+    "Serve active crawl targets (GET /api/targets), paginated sent history (GET /api/history), and chunked delivery sync (POST /api/sync)",
+    "Manage D1 account-pool reviews, interactive /label wizard flows, 50-member pool capacity guards, and review notifications"
+  ],
+  "entryPoints": [
+    "Telegram Bot (Admin private chat)",
+    "POST /webhook",
+    "GET /api/targets · GET /api/history · POST /api/sync",
+    "/api/catalog/*"
+  ],
   "owner": "feedcontrol-cloud",
   "status": "covered",
   "context": "project-os/architecture.md",
+  "test": "app/feedcontrol-cloud/tests/core-worker.test.mjs",
   "repairPaths": [
     "app/feedcontrol-cloud/src/index.ts",
     "app/feedcontrol-cloud/src/auth.ts",
@@ -25,31 +40,54 @@
   ],
   "flow": [
     {
-      "id": "worker-entry",
+      "id": "webhook-auth",
+      "label": "Auth & Webhook Guard",
+      "path": "app/feedcontrol-cloud/src/auth.ts",
+      "next": ["url-normalize", "worker-router"],
+      "check": "Verify Telegram webhook secret token and internal runner API credentials fail-closed"
+    },
+    {
+      "id": "url-normalize",
+      "label": "URL & Platform Guard",
+      "path": "app/feedcontrol-cloud/src/urls.ts",
+      "next": ["worker-router"],
+      "check": "Normalize profile URLs and enforce the active social platform allowlist"
+    },
+    {
+      "id": "worker-router",
+      "label": "Admin & Runner API",
       "path": "app/feedcontrol-cloud/src/index.ts",
-      "next": ["account-pools"],
-      "check": "Handle Telegram admin commands, /api/targets, paginated /api/history, and chunked /api/sync"
+      "next": ["telegram-client", "account-pools"],
+      "check": "Dispatch admin commands, /api/targets, paginated /api/history, and chunked /api/sync"
+    },
+    {
+      "id": "telegram-client",
+      "label": "Telegram Bot Client",
+      "path": "app/feedcontrol-cloud/src/telegram.ts",
+      "next": [],
+      "check": "Create/delete Telegram forum topics and send admin command replies"
     },
     {
       "id": "account-pools",
+      "label": "Account Pool Reviews",
       "path": "app/feedcontrol-cloud/src/account-pools.ts",
       "next": [],
-      "check": "Manage D1 account pool reviews, capacity guards, and review messages"
+      "check": "Manage D1 intake jobs, interactive /label wizard, 50-member capacity guard, and review cards"
     }
   ],
   "scenarios": [
     {
       "id": "cloud-routing-sync",
       "lane": "contract",
-      "nodes": ["worker-entry"],
-      "expect": "Runner fetches monitored targets/history and posts chunked idempotent delivery sync to D1",
+      "nodes": ["webhook-auth", "url-normalize", "worker-router", "telegram-client"],
+      "expect": "Authenticated admin commands manage topics/links and the runner fetches targets/history and posts chunked idempotent syncs to D1",
       "test": "app/feedcontrol-cloud/tests/core-worker.test.mjs"
     },
     {
       "id": "account-pool-review",
       "lane": "contract",
-      "nodes": ["worker-entry", "account-pools"],
-      "expect": "Admin reviews account pool labels and capacity guards cleanly in D1",
+      "nodes": ["worker-router", "account-pools"],
+      "expect": "Admin reviews account pool labels, enforces 50-member pool limits atomically, and preserves audit history in D1",
       "test": "app/feedcontrol-cloud/tests/account-pools.test.mjs"
     }
   ],

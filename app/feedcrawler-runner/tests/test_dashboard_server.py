@@ -184,6 +184,73 @@ class DashboardServerTest(unittest.TestCase):
             ai_row = next(r for r in sd if r["topic_id"] == "technology-ai-tools")
             self.assertEqual(ai_row["signal"], "Nên săn thêm kênh")
 
+    def test_dashboard_url_sanitization_csp_nonce_and_newest_run_wins(self):
+        self.assertEqual(
+            dashboard.safe_http_url("javascript:alert(1)", "https://rub.mexxai.com"),
+            "https://rub.mexxai.com",
+        )
+        self.assertEqual(
+            dashboard.safe_http_url("https://rub.mexxai.com/feed"),
+            "https://rub.mexxai.com/feed",
+        )
+        self.assertIn('class="badge neutral"', dashboard.render_badge("ok", 'good" onclick="x'))
+
+        base_state = {
+            "generated_at": "2026-12-11T00:00:00+07:00",
+            "data_dir": "/tmp/data",
+            "active_tab": "viewer",
+            "local": {
+                "runs": [],
+                "sent_items": [],
+                "failed_items": [],
+                "totals": {"sent_unique": 0, "failed_unique": 0},
+            },
+            "cloud": {"ok": True, "targets": 0, "history": 0, "by_platform": {}, "error": ""},
+            "profile": {
+                "path": "/tmp/profile",
+                "cookies": False,
+                "login_data": False,
+                "running": False,
+            },
+            "viewer": {
+                "online": True,
+                "activeUserId": "owner",
+                "selectedUserId": "owner",
+                "profiles": [
+                    {
+                        "userId": "owner",
+                        "displayName": "Owner",
+                        "isActiveDefault": True,
+                        "totalWatchSec": 60,
+                    }
+                ],
+                "inspect": {},
+            },
+        }
+        rendered = dashboard.render_dashboard(base_state, csp_nonce="nonce-abc123")
+        self.assertNotIn("onsubmit=", rendered)
+        self.assertIn("data-confirm=", rendered)
+        self.assertIn('<script nonce="nonce-abc123">', rendered)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir)
+            older = data_dir / "_runs" / "2026-12-10_060000"
+            newer = data_dir / "_runs" / "2026-12-11_060000"
+            older.mkdir(parents=True)
+            newer.mkdir(parents=True)
+            (older / "delivery_results.json").write_text(
+                json.dumps({"sent": [{"video_id": "tiktok:1", "title": "older"}]}),
+                encoding="utf-8",
+            )
+            (newer / "delivery_results.json").write_text(
+                json.dumps({"sent": [{"video_id": "tiktok:1", "title": "newer"}]}),
+                encoding="utf-8",
+            )
+            result = dashboard.collect_local_runs(data_dir)
+            self.assertEqual(len(result["sent_items"]), 1)
+            self.assertEqual(result["sent_items"][0]["run_id"], "2026-12-11_060000")
+            self.assertEqual(result["sent_items"][0]["title"], "newer")
+
 
 if __name__ == "__main__":
     unittest.main()

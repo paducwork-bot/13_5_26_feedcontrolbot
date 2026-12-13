@@ -160,9 +160,17 @@ CREATE TABLE IF NOT EXISTS video_metrics_snapshots (
 CREATE INDEX IF NOT EXISTS idx_videos_platform ON videos(platform);
 CREATE INDEX IF NOT EXISTS idx_videos_audio_gate ON videos(audio_gate_status);
 CREATE INDEX IF NOT EXISTS idx_videos_classification ON videos(classification_status);
+CREATE INDEX IF NOT EXISTS idx_videos_source_status ON videos(source_status);
+CREATE INDEX IF NOT EXISTS idx_videos_profile_url ON videos(profile_url);
+CREATE INDEX IF NOT EXISTS idx_videos_account_handle ON videos(account_handle);
+CREATE INDEX IF NOT EXISTS idx_videos_primary_topic ON videos(primary_topic);
 CREATE INDEX IF NOT EXISTS idx_assets_video_key ON assets(video_key);
+CREATE INDEX IF NOT EXISTS idx_assets_video_role ON assets(video_key, role);
 CREATE INDEX IF NOT EXISTS idx_transcripts_video_key ON transcripts(video_key);
 CREATE INDEX IF NOT EXISTS idx_assessments_video_key ON video_assessments(video_key);
+CREATE INDEX IF NOT EXISTS idx_assessments_version_video ON video_assessments(version, video_key);
+CREATE INDEX IF NOT EXISTS idx_telegram_replicas_video_fidelity
+  ON telegram_replicas(video_key, fidelity);
 CREATE INDEX IF NOT EXISTS idx_metrics_snapshots_video
   ON video_metrics_snapshots(video_key, observed_at DESC);
 """
@@ -208,6 +216,18 @@ CREATE INDEX IF NOT EXISTS idx_videos_audio_type ON videos(audio_type);
 CREATE INDEX IF NOT EXISTS idx_videos_content_format ON videos(content_format);
 CREATE INDEX IF NOT EXISTS idx_videos_likes ON videos(likes DESC);
 CREATE INDEX IF NOT EXISTS idx_videos_saves ON videos(saves DESC);
+CREATE INDEX IF NOT EXISTS idx_videos_selection_score ON videos(selection_score DESC);
+CREATE INDEX IF NOT EXISTS idx_videos_published_ingested
+  ON videos(published_at DESC, ingested_at DESC);
+CREATE INDEX IF NOT EXISTS idx_videos_lyrics_status ON videos(lyrics_status, has_vocals);
+CREATE INDEX IF NOT EXISTS idx_telegram_replicas_video_fidelity
+  ON telegram_replicas(video_key, fidelity);
+CREATE INDEX IF NOT EXISTS idx_assets_video_role ON assets(video_key, role);
+CREATE INDEX IF NOT EXISTS idx_assessments_version_video ON video_assessments(version, video_key);
+CREATE INDEX IF NOT EXISTS idx_videos_source_status ON videos(source_status);
+CREATE INDEX IF NOT EXISTS idx_videos_profile_url ON videos(profile_url);
+CREATE INDEX IF NOT EXISTS idx_videos_account_handle ON videos(account_handle);
+CREATE INDEX IF NOT EXISTS idx_videos_primary_topic ON videos(primary_topic);
 DROP VIEW IF EXISTS v_speech_videos;
 CREATE VIEW v_speech_videos AS
   SELECT * FROM videos WHERE audio_type IN ('speech', 'speech_with_music');
@@ -326,6 +346,30 @@ def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
 _SCHEMA_INIT_LOCK = threading.Lock()
 _INITIALIZED_DB_KEYS: set[tuple[str, int, int]] = set()
 DEFAULT_SQLITE_TIMEOUT_SECONDS = 30.0
+SCHEMA_USER_VERSION = 2
+
+
+def _apply_common_read_pragmas(conn: sqlite3.Connection, timeout: float) -> None:
+    conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    try:
+        conn.execute("PRAGMA cache_size = -32000")
+        conn.execute("PRAGMA mmap_size = 268435456")
+    except sqlite3.Error:
+        pass
+
+
+def _apply_common_write_pragmas(conn: sqlite3.Connection, timeout: float) -> None:
+    conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    try:
+        conn.execute("PRAGMA cache_size = -64000")
+        conn.execute("PRAGMA mmap_size = 268435456")
+        conn.execute("PRAGMA journal_size_limit = 67108864")
+    except sqlite3.Error:
+        pass
 
 
 def _db_file_identity(db_path: Path) -> tuple[str, int, int] | None:
@@ -343,17 +387,26 @@ def connect_db(root: Path, *, timeout: float = DEFAULT_SQLITE_TIMEOUT_SECONDS):
     db_path = warehouse_db_path(root)
     conn = sqlite3.connect(str(db_path), timeout=timeout)
     conn.row_factory = sqlite3.Row
-    conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
-    conn.execute("PRAGMA foreign_keys = ON")
+    _apply_common_write_pragmas(conn, timeout)
     try:
         ident = _db_file_identity(db_path)
         if ident is None or ident not in _INITIALIZED_DB_KEYS:
             with _SCHEMA_INIT_LOCK:
                 ident = _db_file_identity(db_path)
                 if ident is None or ident not in _INITIALIZED_DB_KEYS:
-                    conn.executescript(SCHEMA_SQL)
-                    _ensure_schema_migrations(conn)
-                    conn.commit()
+                    current_ver = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+                    has_catalog_view = (
+                        conn.execute(
+                            "SELECT 1 FROM sqlite_master "
+                            "WHERE type = 'view' AND name = 'v_video_catalog'"
+                        ).fetchone()
+                        is not None
+                    )
+                    if current_ver < SCHEMA_USER_VERSION or not has_catalog_view:
+                        conn.executescript(SCHEMA_SQL)
+                        _ensure_schema_migrations(conn)
+                        conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
+                        conn.commit()
                     new_ident = _db_file_identity(db_path)
                     if new_ident is not None:
                         _INITIALIZED_DB_KEYS.add(new_ident)
@@ -372,11 +425,33 @@ def connect_db_readonly(root: Path, *, timeout: float = DEFAULT_SQLITE_TIMEOUT_S
     db_path = warehouse_db_path(root)
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=timeout)
     conn.row_factory = sqlite3.Row
-    conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+    _apply_common_read_pragmas(conn, timeout)
     try:
         yield conn
     finally:
         conn.close()
+
+
+def update_video_scores_batch(
+    conn: sqlite3.Connection,
+    updates: list[tuple[Any, ...]],
+) -> None:
+    """Update only engagement/ranking scalar columns without rewriting child tables."""
+    if not updates:
+        return
+    conn.executemany(
+        """
+        UPDATE videos
+        SET engagement_score = ?,
+            engagement_confidence = ?,
+            metrics_coverage = ?,
+            selection_score = ?,
+            score_basis = ?,
+            updated_at = ?
+        WHERE video_key = ?
+        """,
+        updates,
+    )
 
 
 def init_warehouse(
@@ -641,17 +716,261 @@ def subtitle_to_script_text(raw_text: str) -> str:
     return "\n".join(lines).strip()
 
 
+_ISO3_TO_ISO2_LANG: dict[str, str] = {
+    "eng": "en",
+    "vie": "vi",
+    "cmn": "zh",
+    "zho": "zh",
+    "jpn": "ja",
+    "kor": "ko",
+    "deu": "de",
+    "ger": "de",
+    "fra": "fr",
+    "fre": "fr",
+    "spa": "es",
+    "rus": "ru",
+    "por": "pt",
+    "ita": "it",
+    "tha": "th",
+    "ind": "id",
+    "ara": "ar",
+    "hin": "hi",
+}
+
+
+def _normalize_base_lang(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = str(raw).strip().replace("_", "-").lower()
+    if not cleaned or cleaned in {"und", "unknown", "none", "auto"}:
+        return None
+    if "/" in cleaned:
+        cleaned = cleaned.split("/", 1)[0].strip()
+    base = cleaned.split("-", 1)[0]
+    base = _ISO3_TO_ISO2_LANG.get(base, base)
+    return base or None
+
+
 def infer_subtitle_language(filename: str) -> str | None:
     stem = Path(filename).stem
-    # Matches patterns like subtitle_01_vi, video.en, subtitle_1_zh-Hans, asr_mlx_whisper
+    # Matches patterns like subtitle_01_vi, video.en, subtitle_1_zh-Hans, subtitle_02_eng-US
     for pattern in (
-        r"(?:^|[._-])(zh-Hans|zh-Hant|zh-CN|zh-TW|zh|vi|en|ja|ko|es|fr|de)(?:$|[._-])",
-        r"\.([a-z]{2}(?:-[A-Za-z]{2,4})?)$",
+        r"(?:^|[._-])(zh-Hans|zh-Hant|zh-CN|zh-TW|zh|vi|en|ja|ko|es|fr|de|ru|pt|it|th|id|ar|hi)(?:$|[._-])",
+        r"^subtitle_\d+_([a-z]{2,3}(?:-[A-Za-z0-9]+)?)$",
+        r"\.([a-z]{2,3}(?:-[A-Za-z]{2,4})?)$",
     ):
         match = re.search(pattern, stem, flags=re.IGNORECASE)
         if match:
-            return match.group(1)
+            raw = match.group(1)
+            low = raw.lower()
+            if low in {"zh-hans", "zh-hant", "zh-cn", "zh-tw"}:
+                return raw
+            base = _normalize_base_lang(raw)
+            if base:
+                return base
+            return raw
     return None
+
+
+def _count_vtt_mt_signals(path: Path) -> tuple[int, int]:
+    """Return `(cue_count, trailing_space_lines)` for a WebVTT/SRT file."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0, 0
+    cue_count = 0
+    trailing_spaces = 0
+    for line in raw.splitlines():
+        if "-->" in line:
+            cue_count += 1
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.isdigit():
+            continue
+        upper = stripped.upper()
+        if upper.startswith(("WEBVTT", "NOTE", "STYLE", "REGION", "KIND:", "LANGUAGE:")):
+            continue
+        if line.endswith(" "):
+            trailing_spaces += 1
+    return cue_count, trailing_spaces
+
+
+def _infer_unlabeled_translated_subtitle_names(
+    bundle_dir: Path,
+    subtitle_files: list[Path],
+) -> set[str]:
+    """Detect TikTok machine-translated subtitle tracks when `subtitles.json` is absent.
+
+    TikTok MT tracks consistently split cues into shorter segments with trailing
+    spaces (`line.endswith(" ")`), unlike original ASR/creator tracks (`0` trailing
+    spaces). Only activates when a bundle has >= 2 `subtitle_XX_<lang>` tracks in
+    different languages.
+    """
+    vtt_by_stem: dict[str, Path] = {}
+    all_by_stem: dict[str, list[str]] = {}
+    for p in subtitle_files:
+        name = p.name
+        if not name.lower().startswith("subtitle_"):
+            continue
+        if p.suffix.lower() not in {".vtt", ".srt"}:
+            continue
+        stem = p.stem.lower()
+        all_by_stem.setdefault(stem, []).append(name)
+        if p.suffix.lower() == ".vtt" or stem not in vtt_by_stem:
+            vtt_by_stem[stem] = p
+
+    if len(vtt_by_stem) < 2:
+        return set()
+
+    entries: list[dict[str, Any]] = []
+    for stem, path in sorted(vtt_by_stem.items()):
+        lang = _normalize_base_lang(infer_subtitle_language(path.name))
+        if not lang:
+            continue
+        cues, trailing_spaces = _count_vtt_mt_signals(path)
+        entries.append(
+            {
+                "stem": stem,
+                "lang": lang,
+                "cues": cues,
+                "trailing_spaces": trailing_spaces,
+            }
+        )
+
+    distinct_langs = {e["lang"] for e in entries}
+    if len(distinct_langs) < 2:
+        return set()
+
+    translated_stems: set[str] = set()
+    max_ts = max(e["trailing_spaces"] for e in entries)
+    min_ts = min(e["trailing_spaces"] for e in entries)
+    if max_ts > 0 and min_ts == 0:
+        translated_stems = {e["stem"] for e in entries if e["trailing_spaces"] > 0}
+    else:
+        max_cues = max(e["cues"] for e in entries)
+        min_cues = min(e["cues"] for e in entries)
+        if max_cues > min_cues:
+            translated_stems = {e["stem"] for e in entries if e["cues"] == max_cues}
+        else:
+            # Exact tie on trailing spaces & cue count: consult assessment on_screen_languages
+            on_screen_langs: set[str] = set()
+            for candidate_asmt in (
+                bundle_dir / "assessments" / "auto_v3.json",
+                bundle_dir / "assessments" / "auto_v2.json",
+            ):
+                if not candidate_asmt.is_file():
+                    continue
+                try:
+                    asmt = json.loads(candidate_asmt.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                cls_block = asmt.get("classification") if isinstance(asmt, dict) else None
+                raw_os = (
+                    (cls_block or {}).get("on_screen_languages")
+                    if isinstance(cls_block, dict)
+                    else None
+                )
+                if isinstance(raw_os, list):
+                    for item in raw_os:
+                        norm = _normalize_base_lang(str(item))
+                        if norm:
+                            on_screen_langs.add(norm)
+                if on_screen_langs:
+                    break
+
+            if on_screen_langs:
+                matched = [e for e in entries if e["lang"] in on_screen_langs]
+                unmatched = [e for e in entries if e["lang"] not in on_screen_langs]
+                if matched and unmatched:
+                    translated_stems = {e["stem"] for e in unmatched}
+                elif "vi" in distinct_langs and "vi" not in on_screen_langs:
+                    translated_stems = {e["stem"] for e in entries if e["lang"] == "vi"}
+
+    if not translated_stems or len(translated_stems) >= len(entries):
+        return set()
+
+    translated_names: set[str] = set()
+    for stem in translated_stems:
+        translated_names.update(all_by_stem.get(stem) or [])
+    return translated_names
+
+
+def load_bundle_subtitle_sources(
+    bundle_dir: Path,
+    subtitle_relpaths: list[str] | None = None,
+) -> dict[str, str]:
+    """Map subtitle basenames in a bundle or staging dir to normalized transcript sources.
+
+    Returns a dict mapping filename (e.g. `subtitle_01_vi.vtt`) to
+    `"platform_translated"` or `"platform_automatic"`.
+    """
+    subtitles_json_path: Path | None = None
+    for candidate in (bundle_dir / "metadata" / "subtitles.json", bundle_dir / "subtitles.json"):
+        if candidate.is_file():
+            subtitles_json_path = candidate
+            break
+
+    candidate_files: list[Path] = []
+    if subtitle_relpaths:
+        for rel in subtitle_relpaths:
+            name = Path(str(rel)).name
+            for base_dir in (bundle_dir / "transcripts", bundle_dir):
+                p = base_dir / name
+                if p.is_file():
+                    candidate_files.append(p)
+                    break
+    else:
+        for base_dir in (bundle_dir / "transcripts", bundle_dir):
+            if base_dir.is_dir():
+                for p in sorted(base_dir.iterdir()):
+                    if p.is_file() and p.suffix.lower() in SUBTITLE_EXTENSIONS:
+                        candidate_files.append(p)
+                if candidate_files:
+                    break
+
+    sources: dict[str, str] = {}
+    if subtitles_json_path is not None:
+        try:
+            payload = json.loads(subtitles_json_path.read_text(encoding="utf-8"))
+        except Exception:
+            payload = None
+        tracks = payload.get("tracks") if isinstance(payload, dict) else None
+        if isinstance(tracks, list) and tracks:
+            translated_langs: set[str] = set()
+            original_langs: set[str] = set()
+            for track in tracks:
+                if not isinstance(track, dict):
+                    continue
+                raw_src = str(track.get("source") or "").strip().lower()
+                norm_src = (
+                    "platform_translated" if raw_src == "translated" else "platform_automatic"
+                )
+                lang_base = _normalize_base_lang(track.get("language"))
+                if lang_base:
+                    if norm_src == "platform_translated":
+                        translated_langs.add(lang_base)
+                    else:
+                        original_langs.add(lang_base)
+                for fname in track.get("files") or []:
+                    if isinstance(fname, str) and fname.strip():
+                        sources[Path(fname).name] = norm_src
+
+            # Propagate translated provenance to leftover duplicate-crawl files of the same
+            # purely-translated language (e.g. subtitle_01_vi.vtt + subtitle_02_vi.vtt).
+            pure_translated_langs = translated_langs - original_langs
+            if pure_translated_langs:
+                for p in candidate_files:
+                    if p.name in sources or not p.name.lower().startswith("subtitle_"):
+                        continue
+                    lang_base = _normalize_base_lang(infer_subtitle_language(p.name))
+                    if lang_base and lang_base in pure_translated_langs:
+                        sources[p.name] = "platform_translated"
+            return sources
+
+    inferred_translated = _infer_unlabeled_translated_subtitle_names(bundle_dir, candidate_files)
+    for name in inferred_translated:
+        sources[name] = "platform_translated"
+    return sources
 
 
 def _parse_optional_int(raw: object) -> int | None:
@@ -821,6 +1140,7 @@ def _choose_primary_transcript(transcripts: list[dict[str, Any]]) -> dict[str, A
         "platform_manual": 1,
         "platform_automatic": 2,
         "local_asr": 3,
+        "platform_translated": 4,
     }
     return sorted(
         transcripts,
@@ -843,8 +1163,11 @@ def _sync_manifest_to_db(conn: sqlite3.Connection, root: Path, manifest: dict[st
     has_audio_stream = int(bool(probe.get("has_audio")))
     has_extracted_audio = int(any(a.get("role") == "audio" for a in assets))
     has_transcript = int(any(int(t.get("char_count") or 0) > 0 for t in transcripts))
+    asr_checked_empty = any(
+        t.get("source") == "local_asr" and t.get("coverage") == "empty" for t in transcripts
+    )
 
-    if manifest.get("source_status") == "missing_source_media":
+    if manifest.get("source_status") in {"missing_source_media", "pruned_low_value"}:
         audio_gate = "media_missing"
     elif not has_video:
         audio_gate = "no_audio"
@@ -852,6 +1175,8 @@ def _sync_manifest_to_db(conn: sqlite3.Connection, root: Path, manifest: dict[st
         audio_gate = "no_audio"
     elif has_transcript:
         audio_gate = "transcript_ready"
+    elif asr_checked_empty:
+        audio_gate = "no_speech_detected"
     elif has_audio_stream:
         audio_gate = "pending_audio_transcript"
     else:
@@ -946,7 +1271,10 @@ def _sync_manifest_to_db(conn: sqlite3.Connection, root: Path, manifest: dict[st
 
     if cls_status == "unclassified" and audio_gate == "pending_audio_transcript":
         cls_status = "pending_audio_transcript"
-    elif cls_status == "pending_audio_transcript" and audio_gate == "transcript_ready":
+    elif cls_status == "pending_audio_transcript" and audio_gate in {
+        "transcript_ready",
+        "no_speech_detected",
+    }:
         cls_status = "ready_for_classification"
 
     primary_topic = labels[0] if isinstance(labels, list) and labels else None
@@ -1319,6 +1647,9 @@ def _rebuild_script_file(root: Path, bundle_dir: Path, manifest: dict[str, Any],
     script_path = bundle_dir / "transcripts" / "script.txt"
     sha, size = _write_text_atomic(script_path, script_text + "\n")
     script_rel = relpath_posix(root, script_path)
+    for t in transcripts:
+        if t is not primary and t.get("script_relpath") == script_rel:
+            t["script_relpath"] = None
     primary["script_relpath"] = script_rel
     primary["char_count"] = len(script_text)
     _upsert_asset_entry(
@@ -1562,9 +1893,8 @@ def ingest_post(
             a["sha256"]: a["relpath"] for a in assets if a.get("role") == "audio"
         }
 
-        for entry in sorted(staging_dir.iterdir()):
-            if not entry.is_file():
-                continue
+        staging_entries = [entry for entry in sorted(staging_dir.iterdir()) if entry.is_file()]
+        for entry in staging_entries:
             if entry.name in METADATA_FILENAMES:
                 target = meta_dir / entry.name
                 sha, size = copy_verified(entry, target, move=move)
@@ -1577,6 +1907,10 @@ def ingest_post(
                     media_type="application/json" if entry.suffix == ".json" else "text/plain",
                     verified_at=now,
                 )
+
+        for entry in staging_entries:
+            if entry.name in METADATA_FILENAMES:
+                continue
             elif entry.suffix.lower() in SUBTITLE_EXTENSIONS:
                 target = tr_dir / entry.name
                 sha, size = copy_verified(entry, target, move=move)
@@ -1636,6 +1970,18 @@ def ingest_post(
                     existing_audio_shas[sha] = rel
                 if target not in audio_targets:
                     audio_targets.append(target)
+
+        # Reconcile platform subtitle provenance (translated vs original) after all
+        # sidecars and metadata/subtitles.json are in place.
+        subtitle_sources = load_bundle_subtitle_sources(
+            bundle_dir,
+            [str(t.get("relpath") or "") for t in transcripts],
+        )
+        for tr in transcripts:
+            if str(tr.get("source") or "") in {"platform_automatic", "platform_translated"}:
+                fname = Path(str(tr.get("relpath") or "")).name
+                if fname in subtitle_sources:
+                    tr["source"] = subtitle_sources[fname]
 
     # 3. Probe primary media & extract audio if present
     if video_targets:
@@ -2289,13 +2635,9 @@ def segments_to_srt(segments: list[dict[str, Any]]) -> str:
 
 
 def _default_mlx_transcribe(audio_path: Path, model: str) -> dict[str, Any]:
-    import mlx_whisper  # type: ignore[import-not-found]
+    from feedcrawler.asr_filter import transcribe_audio_with_vad
 
-    return mlx_whisper.transcribe(
-        str(audio_path),
-        path_or_hf_repo=model,
-        condition_on_previous_text=False,
-    )
+    return transcribe_audio_with_vad(audio_path, model)
 
 
 def extract_missing_audio(
@@ -2379,7 +2721,14 @@ def transcribe_pending(
     if limit is not None:
         rows = rows[:limit]
 
-    results = {"model": chosen_model, "transcribed": 0, "skipped": 0, "failed": []}
+    results: dict[str, Any] = {
+        "model": chosen_model,
+        "transcribed": 0,
+        "no_speech": 0,
+        "filtered_cues": 0,
+        "skipped": 0,
+        "failed": [],
+    }
     for row in rows:
         vk = row["video_key"]
         bundle_dir = resolve_relpath(root, row["bundle_relpath"])
@@ -2407,46 +2756,90 @@ def transcribe_pending(
             now = utc_now_iso()
             tr_dir = bundle_dir / "transcripts"
             tr_dir.mkdir(parents=True, exist_ok=True)
-            segments = output.get("segments") or []
-            full_text = str(output.get("text") or "").strip()
+            raw_segments = [s for s in (output.get("segments") or []) if isinstance(s, dict)]
+            raw_full_text = str(output.get("text") or "").strip()
             detected_lang = output.get("language") or None
+            vad_meta = output.get("vad") if isinstance(output.get("vad"), dict) else None
 
-            srt_text = (
-                segments_to_srt(segments) if segments else (full_text + "\n" if full_text else "")
+            from feedcrawler.asr_filter import sanitize_asr_segments
+            from feedcrawler.zh_simplified import is_chinese_context, to_simplified_chinese
+
+            probe = manifest.get("media_probe") or {}
+            duration_sec = probe.get("duration_sec")
+            if (not duration_sec or float(duration_sec) <= 0) and vad_meta:
+                duration_sec = vad_meta.get("audio_duration_sec")
+            audio_type = manifest.get("audio_type")
+
+            if not raw_segments and raw_full_text:
+                raw_segments = [
+                    {
+                        "start": 0.0,
+                        "end": float(duration_sec) if duration_sec else 5.0,
+                        "text": raw_full_text,
+                    }
+                ]
+
+            sample_asr = raw_full_text or " ".join(
+                str(s.get("text") or "") for s in raw_segments[:20]
             )
+            if is_chinese_context(detected_lang, sample_asr):
+                raw_segments = [
+                    {**s, "text": to_simplified_chinese(str(s.get("text") or ""))}
+                    for s in raw_segments
+                ]
+
+            sanitized = sanitize_asr_segments(
+                raw_segments,
+                duration_sec=float(duration_sec) if duration_sec else None,
+                audio_type=str(audio_type) if audio_type else None,
+            )
+            segments = sanitized.segments
+            full_text = " ".join(str(s.get("text") or "").strip() for s in segments).strip()
+            if not segments:
+                detected_lang = None
+                results["no_speech"] += 1
+            results["filtered_cues"] += sanitized.dropped_count
+
+            srt_text = segments_to_srt(segments) if segments else ""
             srt_path = tr_dir / "asr_mlx_whisper.srt"
             srt_sha, srt_size = _write_text_atomic(srt_path, srt_text)
             srt_rel = relpath_posix(root, srt_path)
 
-            json_path = tr_dir / "asr_mlx_whisper.json"
-            _write_json_atomic(
-                json_path,
-                {
-                    "model": chosen_model,
-                    "language": detected_lang,
-                    "text": full_text,
-                    "segments": [
-                        {
-                            "start": s.get("start"),
-                            "end": s.get("end"),
-                            "text": s.get("text"),
-                            **(
-                                {"no_speech_prob": s["no_speech_prob"]}
-                                if "no_speech_prob" in s
-                                else {}
-                            ),
-                            **({"avg_logprob": s["avg_logprob"]} if "avg_logprob" in s else {}),
-                            **(
-                                {"compression_ratio": s["compression_ratio"]}
-                                if "compression_ratio" in s
-                                else {}
-                            ),
-                        }
-                        for s in segments
-                    ],
-                    "created_at": now,
+            def _compact_seg(s: dict[str, Any]) -> dict[str, Any]:
+                return {
+                    "start": s.get("start"),
+                    "end": s.get("end"),
+                    "text": s.get("text"),
+                    **({"no_speech_prob": s["no_speech_prob"]} if "no_speech_prob" in s else {}),
+                    **({"avg_logprob": s["avg_logprob"]} if "avg_logprob" in s else {}),
+                    **(
+                        {"compression_ratio": s["compression_ratio"]}
+                        if "compression_ratio" in s
+                        else {}
+                    ),
+                }
+
+            asr_json_payload: dict[str, Any] = {
+                "model": chosen_model,
+                "language": detected_lang,
+                "text": full_text,
+                "segments": [_compact_seg(s) for s in segments],
+                "filter_summary": {
+                    "raw_count": sanitized.raw_count,
+                    "dropped_count": sanitized.dropped_count,
+                    "reasons": sanitized.reasons,
+                    "whole_transcript_rejected": sanitized.whole_transcript_rejected,
                 },
-            )
+                **({"vad": vad_meta} if vad_meta else {}),
+                **(
+                    {"raw_segments_before_filter": [_compact_seg(s) for s in raw_segments[:200]]}
+                    if sanitized.dropped_count > 0
+                    else {}
+                ),
+                "created_at": now,
+            }
+            json_path = tr_dir / "asr_mlx_whisper.json"
+            _write_json_atomic(json_path, asr_json_payload)
             json_sha = checksum(json_path)
             json_rel = relpath_posix(root, json_path)
 
@@ -2568,6 +2961,134 @@ def verify_warehouse(
         "checked_manifests": checked_manifests,
         "checked_assets": checked_assets,
         "errors": errors,
+    }
+
+
+def _directory_size_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for child in path.rglob("*"):
+        try:
+            if child.is_file() and not child.is_symlink():
+                total += child.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def purge_channel_videos_from_warehouse(
+    *,
+    platform: str,
+    profile_url: str,
+    handle: str | None = None,
+    warehouse_dir: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Delete all local warehouse videos and DB rows belonging to one archived channel.
+
+    Preserves channel metadata/assessments outside warehouse video bundles (such as
+    ``_catalog/jobs/*.json`` and cloud D1 ``Accounts`` / ``Account_Assessments``).
+    """
+    from feedcrawler.taste_profile import extract_handle_key, normalize_account_url
+
+    root = warehouse_root(warehouse_dir=warehouse_dir, data_dir=data_dir)
+    db_path = warehouse_db_path(root)
+    if not db_path.is_file():
+        return {
+            "ok": True,
+            "skipped": "warehouse_db_missing",
+            "deleted_videos": 0,
+            "freed_bytes": 0,
+            "video_keys": [],
+        }
+
+    target_plat = str(platform or "").strip().lower()
+    target_norm_url = normalize_account_url(profile_url)
+    target_clean_handle = str(handle or "").strip().lstrip("@").lower()
+    if any(ch.isspace() for ch in target_clean_handle) or len(target_clean_handle) < 2:
+        target_clean_handle = ""
+    target_hk = extract_handle_key(profile_url, target_plat, target_clean_handle or None)
+    if not target_plat or not (target_norm_url or target_hk or target_clean_handle):
+        return {
+            "ok": False,
+            "error": "invalid_channel_identity",
+            "deleted_videos": 0,
+            "freed_bytes": 0,
+            "video_keys": [],
+        }
+
+    videos_root = (root / "videos").resolve()
+    matched_keys: list[str] = []
+    bundle_dirs: list[Path] = []
+    freed_bytes = 0
+
+    with connect_db(root) as conn:
+        rows = conn.execute(
+            "SELECT video_key, platform, profile_url, account_handle, bundle_relpath "
+            "FROM videos WHERE LOWER(platform) = ?",
+            (target_plat,),
+        ).fetchall()
+        for row in rows:
+            row_norm_url = normalize_account_url(row["profile_url"])
+            row_handle = str(row["account_handle"] or "").strip().lstrip("@").lower()
+            row_hk = extract_handle_key(row["profile_url"], target_plat, row["account_handle"])
+            is_match = bool(
+                (target_norm_url and row_norm_url == target_norm_url)
+                or (target_hk and row_hk == target_hk)
+                or (target_clean_handle and row_handle == target_clean_handle)
+            )
+            if not is_match:
+                continue
+            rel = str(row["bundle_relpath"] or "").strip()
+            if not rel:
+                continue
+            resolved_bundle = resolve_relpath(root, rel).resolve()
+            if (
+                resolved_bundle == videos_root
+                or resolved_bundle.parent == videos_root
+                or not resolved_bundle.is_relative_to(videos_root)
+            ):
+                raise ValueError(f"unsafe_bundle_path:{rel}")
+            matched_keys.append(str(row["video_key"]))
+            bundle_dirs.append(resolved_bundle)
+
+        for bdir in bundle_dirs:
+            freed_bytes += _directory_size_bytes(bdir)
+
+        if matched_keys and not dry_run:
+            chunk_size = 200
+            for idx in range(0, len(matched_keys), chunk_size):
+                chunk = matched_keys[idx : idx + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                for table in (
+                    "video_metrics_snapshots",
+                    "video_assessments",
+                    "transcripts",
+                    "telegram_replicas",
+                    "assets",
+                    "videos",
+                ):
+                    conn.execute(
+                        f"DELETE FROM {table} WHERE video_key IN ({placeholders})",
+                        chunk,
+                    )
+
+    removed_dirs = 0
+    if bundle_dirs and not dry_run:
+        for bdir in bundle_dirs:
+            if bdir.exists():
+                shutil.rmtree(bdir)
+                removed_dirs += 1
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "deleted_videos": len(matched_keys),
+        "removed_bundle_dirs": removed_dirs,
+        "freed_bytes": freed_bytes,
+        "video_keys": matched_keys,
     }
 
 
@@ -2777,25 +3298,68 @@ def backfill_metrics(
     updated = 0
     with_metrics = 0
     now = utc_now_iso()
-    with connect_db(root) as conn:
-        for mf in sorted((root / "videos").glob("*/*/manifest.json")):
-            scanned += 1
-            bundle_dir = mf.parent
-            manifest = _load_manifest(bundle_dir)
-            if not manifest:
-                continue
-            meta_dir = bundle_dir / "metadata"
-            changed = False
-            if meta_dir.is_dir():
-                meta_info = parse_staging_metadata(meta_dir)
-                changed = _apply_metadata_metrics(manifest, meta_info, now)
-            _sync_manifest_to_db(conn, root, manifest)
-            if changed:
-                manifest["updated_at"] = now
-                _write_json_atomic(mf, manifest)
-                updated += 1
-            if manifest.get("metrics"):
-                with_metrics += 1
+
+    # Load current DB metric scalars read-only so unchanged bundles skip redundant rewrites.
+    existing_db_metrics: dict[str, tuple[Any, ...]] = {}
+    with connect_db_readonly(root) as ro_conn:
+        for row in ro_conn.execute(
+            """
+            SELECT video_key, views, likes, saves, comments, shares,
+                   published_at, metrics_updated_at
+            FROM videos
+            """
+        ).fetchall():
+            existing_db_metrics[str(row["video_key"])] = (
+                row["views"],
+                row["likes"],
+                row["saves"],
+                row["comments"],
+                row["shares"],
+                row["published_at"],
+                row["metrics_updated_at"],
+            )
+
+    manifests_to_sync: list[dict[str, Any]] = []
+    for mf in sorted((root / "videos").glob("*/*/manifest.json")):
+        scanned += 1
+        bundle_dir = mf.parent
+        manifest = _load_manifest(bundle_dir)
+        if not manifest:
+            continue
+        meta_dir = bundle_dir / "metadata"
+        changed = False
+        if meta_dir.is_dir():
+            meta_info = parse_staging_metadata(meta_dir)
+            changed = _apply_metadata_metrics(manifest, meta_info, now)
+        if changed:
+            manifest["updated_at"] = now
+            _write_json_atomic(mf, manifest)
+            updated += 1
+            manifests_to_sync.append(manifest)
+        else:
+            vkey = str(manifest.get("video_key") or "")
+            m = manifest.get("metrics") or {}
+            cur_sig = (
+                m.get("views"),
+                m.get("likes"),
+                m.get("saves"),
+                m.get("comments"),
+                m.get("shares"),
+                manifest.get("published_at"),
+                manifest.get("metrics_updated_at"),
+            )
+            if vkey not in existing_db_metrics or existing_db_metrics[vkey] != cur_sig:
+                manifests_to_sync.append(manifest)
+        if manifest.get("metrics"):
+            with_metrics += 1
+
+    chunk_size = 100
+    for idx in range(0, len(manifests_to_sync), chunk_size):
+        chunk = manifests_to_sync[idx : idx + chunk_size]
+        with connect_db(root) as conn:
+            for manifest in chunk:
+                _sync_manifest_to_db(conn, root, manifest)
+
     return {
         "scanned_bundles": scanned,
         "updated_manifests": updated,
@@ -2864,14 +3428,38 @@ def _build_parser() -> argparse.ArgumentParser:
     lyr.add_argument("--delay", type=float, default=0.25, help="Delay between videos (seconds).")
     lyr.add_argument("--quiet", action="store_true", help="Suppress per-video stderr progress.")
 
+    rep_a = sub.add_parser(
+        "repair-audio",
+        help=(
+            "Re-crawl & repair truncated /note/ Live Photo albums and "
+            "no-audio/silent warehouse video bundles via shared Chrome/Direct API."
+        ),
+    )
+    rep_a.add_argument(
+        "--platforms",
+        default="douyin,tiktok",
+        help="Comma-separated platforms to scan (default: douyin,tiktok).",
+    )
+    rep_a.add_argument(
+        "--check-silent",
+        action="store_true",
+        help="Also scan audio tracks with ffmpeg volumedetect for -70dB dead silence.",
+    )
+    rep_a.add_argument(
+        "--dry-run", action="store_true", help="List broken bundles without crawling."
+    )
+    rep_a.add_argument("--limit", type=int, default=None)
+    rep_a.add_argument("--video-key", action="append", default=None)
+
     cl = sub.add_parser("classify", help="Extract keyframes and classify/grade videos via LLM.")
     cl.add_argument("--scope", choices=("ready", "media", "all"), default="ready")
     cl.add_argument(
         "--version",
         choices=("auto_v2", "auto_v3"),
-        default="auto_v2",
+        default="auto_v3",
         help=(
-            "Assessment engine version (default: auto_v2; auto_v3 runs Video Intelligence Engine)."
+            "Assessment engine version (default: auto_v3 Video Intelligence Engine; "
+            "auto_v2 legacy)."
         ),
     )
     cl.add_argument(
@@ -2883,7 +3471,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--force", action="store_true", help="Re-classify videos that already have this version."
     )
     cl.add_argument("--limit", type=int, default=None)
-    cl.add_argument("--concurrency", type=int, default=4)
+    cl.add_argument("--concurrency", type=int, default=2)
     cl.add_argument("--no-frames", action="store_true", help="Skip ffmpeg keyframe extraction.")
     cl.add_argument(
         "--no-ocr", action="store_true", help="For auto_v3: skip local Apple Vision OCR."
@@ -2894,8 +3482,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "score-engagement",
         help="Compute platform-normalized engagement_score and selection_score (0 LLM tokens).",
     )
-    eng_p.add_argument("--content-weight", type=float, default=0.85)
-    eng_p.add_argument("--engagement-weight", type=float, default=0.15)
+    eng_p.add_argument("--content-weight", type=float, default=0.65)
+    eng_p.add_argument("--value-weight", type=float, default=0.15)
+    eng_p.add_argument("--engagement-weight", type=float, default=0.20)
     eng_p.add_argument("--prior-strength", type=float, default=500.0)
     eng_p.add_argument("--video-key", action="append", default=None)
 
@@ -2974,14 +3563,65 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     enr.add_argument("--version", choices=("auto_v2", "auto_v3"), default="auto_v3")
     enr.add_argument("--scope", choices=("ready", "media", "all"), default="all")
-    enr.add_argument("--concurrency", type=int, default=4)
+    enr.add_argument("--concurrency", type=int, default=2)
     enr.add_argument("--transcribe-limit", type=int, default=None)
     enr.add_argument("--classify-limit", type=int, default=None)
     enr.add_argument("--no-transcribe", action="store_true")
     enr.add_argument("--no-classify", action="store_true")
+    enr.add_argument("--no-translate-subtitles", action="store_true")
     enr.add_argument("--no-frames", action="store_true")
     enr.add_argument("--no-ocr", action="store_true")
     enr.add_argument("--video-key", action="append", default=None)
+
+    tsub = sub.add_parser(
+        "translate-subtitles",
+        help=(
+            "Pre-generate multi-language subtitle packs (onlydict.subtitle_pack.v1) with "
+            "Vietnamese (or custom target languages) translations & non-Latin transliteration."
+        ),
+    )
+    tsub.add_argument(
+        "--target-lang",
+        action="append",
+        default=None,
+        help="Target language code (repeatable, default: SUBTITLE_TARGET_LANGS or 'vi').",
+    )
+    tsub.add_argument("--limit", type=int, default=None)
+    tsub.add_argument("--concurrency", type=int, default=6)
+    tsub.add_argument(
+        "--provider",
+        choices=("auto", "google", "llm", "agy"),
+        default="auto",
+        help="Translation engine ('auto' uses Google -> HTTP LLM -> agy CLI failover).",
+    )
+    tsub.add_argument("--force", action="store_true")
+    tsub.add_argument("--quiet", action="store_true")
+    tsub.add_argument("--video-key", action="append", default=None)
+
+    rsub = sub.add_parser(
+        "repair-subtitles",
+        help=(
+            "Tag platform_translated subtitle tracks in manifests/DB, rebuild poisoned "
+            "script.txt from original tracks, and fix poisoned video_language."
+        ),
+    )
+    rsub.add_argument(
+        "--dry-run", action="store_true", help="Report fixes without modifying files."
+    )
+    rsub.add_argument("--video-key", action="append", default=None)
+
+    csub = sub.add_parser(
+        "clean-subtitles",
+        help=(
+            "Sanitize hallucinated Whisper ASR cues and standalone non-speech SFX tags "
+            "across existing warehouse bundles while preserving valid translations."
+        ),
+    )
+    csub.add_argument(
+        "--dry-run", action="store_true", help="Report changes without modifying files."
+    )
+    csub.add_argument("--limit", type=int, default=None)
+    csub.add_argument("--video-key", action="append", default=None)
 
     sub.add_parser("verify", help="Verify sha256 checksums for all warehouse assets.")
 
@@ -3004,6 +3644,757 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def repair_translated_subtitles(
+    warehouse_dir: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    *,
+    video_keys: list[str] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Repair manifests, transcripts, scripts, and language metadata poisoned by MT tracks.
+
+    Non-destructive: keeps all existing subtitle files on disk, marks translated platform
+    tracks as `source = "platform_translated"`, rebuilds `script.txt` from the true primary
+    original track, and repairs `video_language` when it was mis-inferred from a translated
+    track on a non-music video.
+    """
+    root = init_warehouse(warehouse_dir=warehouse_dir, data_dir=data_dir)
+    with connect_db(root) as conn:
+        query = "SELECT video_key, bundle_relpath FROM videos"
+        params: list[Any] = []
+        if video_keys:
+            placeholders = ",".join("?" for _ in video_keys)
+            query += f" WHERE video_key IN ({placeholders})"
+            params.extend(video_keys)
+        query += " ORDER BY video_key ASC"
+        rows = [dict(r) for r in conn.execute(query, tuple(params)).fetchall()]
+
+    repaired_keys: list[str] = []
+    tagged_transcripts = 0
+    rebuilt_scripts = 0
+    fixed_languages = 0
+    stale_sub_pack_keys: list[str] = []
+
+    now = utc_now_iso()
+    with connect_db(root) as conn:
+        for row in rows:
+            vk = str(row["video_key"])
+            bundle_dir = resolve_relpath(root, str(row["bundle_relpath"]))
+            manifest = _load_manifest(bundle_dir)
+            if not manifest:
+                continue
+            transcripts = manifest.get("transcripts") or []
+            if not transcripts:
+                continue
+
+            sub_rels = [str(t.get("relpath") or "") for t in transcripts]
+            sub_sources = load_bundle_subtitle_sources(bundle_dir, sub_rels)
+            translated_names = {
+                name for name, src in sub_sources.items() if src == "platform_translated"
+            }
+            if not translated_names:
+                continue
+
+            changed = False
+            script_was_translated = False
+            tr_langs: set[str] = set()
+            orig_langs: set[str] = set()
+            for tr in transcripts:
+                rel = str(tr.get("relpath") or "")
+                fname = Path(rel).name
+                inferred_lang = infer_subtitle_language(fname)
+                if inferred_lang and not tr.get("language"):
+                    tr["language"] = inferred_lang
+                    changed = True
+                lang_base = _normalize_base_lang(tr.get("language") or inferred_lang)
+                if fname in translated_names:
+                    if lang_base:
+                        tr_langs.add(lang_base)
+                    if tr.get("source") != "platform_translated":
+                        tr["source"] = "platform_translated"
+                        tagged_transcripts += 1
+                        changed = True
+                    if tr.get("script_relpath"):
+                        script_was_translated = True
+                        tr["script_relpath"] = None
+                        changed = True
+                else:
+                    if lang_base:
+                        orig_langs.add(lang_base)
+
+            # Check if sub_pack.json was built from a translated track
+            pack_path = bundle_dir / "transcripts" / "sub_pack.json"
+            if pack_path.is_file():
+                try:
+                    pack_data = json.loads(pack_path.read_text(encoding="utf-8"))
+                    pack_src = Path(str(pack_data.get("source_relpath") or "")).name
+                    if pack_src in translated_names:
+                        stale_sub_pack_keys.append(vk)
+                except Exception:
+                    pass
+
+            primary_after = _choose_primary_transcript(transcripts)
+            need_rebuild_script = bool(
+                primary_after
+                and primary_after.get("source") != "platform_translated"
+                and (script_was_translated or not any(t.get("script_relpath") for t in transcripts))
+            )
+            if need_rebuild_script:
+                rebuilt_scripts += 1
+                changed = True
+
+            # Fix video_language if poisoned by translated track (e.g. 'vi' on foreign video)
+            pure_translated_langs = tr_langs - orig_langs
+            primary_orig_lang = (
+                _normalize_base_lang(primary_after.get("language"))
+                if primary_after and primary_after.get("source") != "platform_translated"
+                else None
+            )
+            assessments = manifest.get("assessments") or []
+            active_ver = manifest.get("active_assessment_version")
+            latest_asmt = None
+            for asmt in assessments:
+                if active_ver and asmt.get("version") == active_ver:
+                    latest_asmt = asmt
+                    break
+            if latest_asmt is None and assessments:
+                latest_asmt = assessments[-1]
+
+            audio_type = (
+                (latest_asmt.get("audio_type") if isinstance(latest_asmt, dict) else None)
+                or manifest.get("audio_type")
+                or "unknown"
+            )
+            current_vl = _normalize_base_lang(
+                (latest_asmt.get("video_language") if isinstance(latest_asmt, dict) else None)
+                or manifest.get("video_language")
+            )
+            need_fix_lang = bool(
+                audio_type != "music_only"
+                and primary_orig_lang
+                and current_vl
+                and current_vl in pure_translated_langs
+            )
+            if need_fix_lang:
+                fixed_languages += 1
+                changed = True
+
+            if not changed:
+                continue
+
+            repaired_keys.append(vk)
+            if dry_run:
+                continue
+
+            if need_rebuild_script:
+                _rebuild_script_file(root, bundle_dir, manifest, now)
+
+            if need_fix_lang and primary_orig_lang:
+                manifest["video_language"] = primary_orig_lang
+                manifest["languages"] = [primary_orig_lang]
+                if _normalize_base_lang(
+                    manifest.get("instruction_language")
+                ) in pure_translated_langs and not manifest.get("target_language"):
+                    manifest["instruction_language"] = primary_orig_lang
+                if isinstance(latest_asmt, dict):
+                    latest_asmt["video_language"] = primary_orig_lang
+                    latest_asmt["languages"] = [primary_orig_lang]
+                    if _normalize_base_lang(
+                        latest_asmt.get("instruction_language")
+                    ) in pure_translated_langs and not latest_asmt.get("target_language"):
+                        latest_asmt["instruction_language"] = primary_orig_lang
+                    asmt_rel = latest_asmt.get("relpath")
+                    if isinstance(asmt_rel, str) and asmt_rel:
+                        asmt_path = resolve_relpath(root, asmt_rel)
+                        if asmt_path.is_file():
+                            try:
+                                asmt_doc = json.loads(asmt_path.read_text(encoding="utf-8"))
+                                cls_block = (
+                                    asmt_doc.get("classification")
+                                    if isinstance(asmt_doc, dict)
+                                    else None
+                                )
+                                if isinstance(cls_block, dict):
+                                    cls_block["video_language"] = primary_orig_lang
+                                    cls_block["languages"] = [primary_orig_lang]
+                                    if _normalize_base_lang(
+                                        cls_block.get("instruction_language")
+                                    ) in pure_translated_langs and not cls_block.get(
+                                        "target_language"
+                                    ):
+                                        cls_block["instruction_language"] = primary_orig_lang
+                                    asmt_sha, asmt_size = _write_text_atomic(
+                                        asmt_path,
+                                        json.dumps(asmt_doc, indent=2, ensure_ascii=False) + "\n",
+                                    )
+                                    _upsert_asset_entry(
+                                        manifest.setdefault("assets", []),
+                                        role="assessment",
+                                        relpath=asmt_rel,
+                                        sha256=asmt_sha,
+                                        size_bytes=asmt_size,
+                                        media_type="application/json",
+                                        verified_at=now,
+                                    )
+                            except Exception:
+                                pass
+
+            manifest["updated_at"] = now
+            _write_text_atomic(
+                bundle_dir / "manifest.json",
+                json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+            )
+            _sync_manifest_to_db(conn, root, manifest)
+        if not dry_run:
+            conn.commit()
+
+    return {
+        "dry_run": dry_run,
+        "scanned": len(rows),
+        "repaired_videos": len(repaired_keys),
+        "tagged_transcripts": tagged_transcripts,
+        "rebuilt_scripts": rebuilt_scripts,
+        "fixed_languages": fixed_languages,
+        "stale_sub_pack_videos": len(stale_sub_pack_keys),
+        "repaired_video_keys": repaired_keys,
+        "stale_sub_pack_keys": stale_sub_pack_keys,
+    }
+
+
+def _sync_sub_pack_after_cleaning(
+    *,
+    root: Path,
+    bundle_dir: Path,
+    manifest: dict[str, Any],
+    cleaned_asr_rel: str | None,
+    cleaned_asr_srt: str | None,
+    cleaned_asr_sha: str | None,
+    now: str,
+    dry_run: bool,
+) -> tuple[bool, bool, int]:
+    """Keep `sub_pack.json` and `sub_translated_*.vtt` synced after ASR/SFX cleaning.
+
+    Returns `(pack_updated, pack_removed, sfx_cues_dropped)`.
+    """
+    from collections import deque
+
+    from feedcrawler.asr_filter import is_non_speech_sfx_cue, normalize_for_hallucination_check
+    from feedcrawler.subtitle_translate import (
+        SubtitleCue,
+        build_webvtt,
+        parse_subtitle_cues,
+    )
+    from feedcrawler.zh_simplified import is_chinese_context, to_simplified_chinese
+
+    tr_dir = bundle_dir / "transcripts"
+    pack_path = tr_dir / "sub_pack.json"
+    if not pack_path.is_file():
+        return False, False, 0
+
+    try:
+        pack = json.loads(pack_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, False, 0
+    if not isinstance(pack, dict) or not isinstance(pack.get("cues"), list):
+        return False, False, 0
+
+    pack_src = str(pack.get("source_relpath") or "")
+    old_cues: list[dict[str, Any]] = [c for c in pack["cues"] if isinstance(c, dict)]
+    old_translations: dict[str, Any] = (
+        pack.get("translations") if isinstance(pack.get("translations"), dict) else {}
+    )
+    src_lang = str(pack.get("source_language") or "auto")
+
+    def _remove_stale_pack_files() -> None:
+        if dry_run:
+            return
+        removed_rels = {relpath_posix(root, pack_path)}
+        pack_path.unlink(missing_ok=True)
+        for vtt_file in tr_dir.glob("sub_translated_*.vtt"):
+            removed_rels.add(relpath_posix(root, vtt_file))
+            vtt_file.unlink(missing_ok=True)
+        manifest["assets"] = [
+            a for a in manifest.get("assets", []) if str(a.get("relpath") or "") not in removed_rels
+        ]
+
+    # Case A: sub_pack.json was generated from the cleaned asr_mlx_whisper.srt
+    if cleaned_asr_rel and pack_src == cleaned_asr_rel:
+        if not cleaned_asr_srt or not cleaned_asr_srt.strip():
+            _remove_stale_pack_files()
+            return False, True, 0
+
+        new_parsed = parse_subtitle_cues(cleaned_asr_srt)
+        if not new_parsed:
+            _remove_stale_pack_files()
+            return False, True, 0
+
+        sample = "\n".join(c.text for c in new_parsed[:40])
+        if is_chinese_context(src_lang, sample):
+            for cue in new_parsed:
+                cue.text = to_simplified_chinese(cue.text)
+
+        # Preserve existing transliterations, translations, and glosses by (start, text) or text
+        exact_map: dict[tuple[float, str], deque[int]] = {}
+        text_map: dict[str, deque[int]] = {}
+        for idx, oc in enumerate(old_cues):
+            norm_t = normalize_for_hallucination_check(str(oc.get("text") or ""))
+            key_exact = (round(float(oc.get("start") or 0.0), 1), norm_t)
+            exact_map.setdefault(key_exact, deque()).append(idx)
+            text_map.setdefault(norm_t, deque()).append(idx)
+
+        matched_indices: list[int | None] = []
+        used_indices: set[int] = set()
+        for nc in new_parsed:
+            norm_t = normalize_for_hallucination_check(nc.text)
+            key_exact = (round(nc.start, 1), norm_t)
+            chosen: int | None = None
+            q = exact_map.get(key_exact)
+            while q:
+                cand = q.popleft()
+                if cand not in used_indices:
+                    chosen = cand
+                    break
+            if chosen is None:
+                q2 = text_map.get(norm_t)
+                while q2:
+                    cand = q2.popleft()
+                    if cand not in used_indices:
+                        chosen = cand
+                        break
+            if chosen is not None:
+                used_indices.add(chosen)
+            matched_indices.append(chosen)
+
+        new_pack_cues: list[dict[str, Any]] = []
+        for idx, nc in enumerate(new_parsed):
+            entry: dict[str, Any] = {
+                "id": f"c{idx}",
+                "start": nc.start,
+                "end": nc.end,
+                "text": nc.text,
+            }
+            oidx = matched_indices[idx]
+            if oidx is not None and old_cues[oidx].get("sourceTransliteration"):
+                entry["sourceTransliteration"] = old_cues[oidx]["sourceTransliteration"]
+            new_pack_cues.append(entry)
+
+        new_translations: dict[str, Any] = {}
+        for tl, tr_bucket in old_translations.items():
+            if not isinstance(tr_bucket, dict):
+                continue
+            tr_cues = tr_bucket.get("cues")
+            if not isinstance(tr_cues, list) or len(tr_cues) != len(old_cues):
+                continue
+            if all(oidx is not None for oidx in matched_indices):
+                aligned_cues = [tr_cues[oidx] for oidx in matched_indices if oidx is not None]
+                new_bucket = dict(tr_bucket)
+                new_bucket["cues"] = aligned_cues
+                old_glosses = tr_bucket.get("glosses")
+                if isinstance(old_glosses, list) and len(old_glosses) == len(old_cues):
+                    new_bucket["glosses"] = [
+                        old_glosses[oidx] for oidx in matched_indices if oidx is not None
+                    ]
+                new_translations[tl] = new_bucket
+
+        updated_pack = dict(pack)
+        if cleaned_asr_sha:
+            updated_pack["source_sha256"] = cleaned_asr_sha
+        updated_pack["cues"] = new_pack_cues
+        updated_pack["translations"] = new_translations
+
+        if not dry_run:
+            pack_sha, pack_size = _write_text_atomic(
+                pack_path,
+                json.dumps(updated_pack, ensure_ascii=False, separators=(",", ":")) + "\n",
+            )
+            _upsert_asset_entry(
+                manifest.setdefault("assets", []),
+                role="subtitle_pack",
+                relpath=relpath_posix(root, pack_path),
+                sha256=pack_sha,
+                size_bytes=pack_size,
+                media_type="application/json",
+                verified_at=now,
+            )
+            cues_objs = [
+                SubtitleCue(
+                    id=str(c["id"]),
+                    start=float(c["start"]),
+                    end=float(c["end"]),
+                    text=str(c["text"]),
+                    source_transliteration=c.get("sourceTransliteration"),
+                )
+                for c in new_pack_cues
+            ]
+            # Remove VTTs whose language bucket could not be aligned cleanly
+            for vtt_file in tr_dir.glob("sub_translated_*.vtt"):
+                lang_key = vtt_file.stem[len("sub_translated_") :]
+                if lang_key not in new_translations:
+                    vtt_rel = relpath_posix(root, vtt_file)
+                    vtt_file.unlink(missing_ok=True)
+                    manifest["assets"] = [
+                        a for a in manifest.get("assets", []) if a.get("relpath") != vtt_rel
+                    ]
+            for tl, tr_bucket in new_translations.items():
+                vtt_text = build_webvtt(cues_objs, [str(x) for x in tr_bucket["cues"]], tl)
+                vtt_path = tr_dir / f"sub_translated_{tl}.vtt"
+                vtt_sha, vtt_size = _write_text_atomic(vtt_path, vtt_text)
+                _upsert_asset_entry(
+                    manifest.setdefault("assets", []),
+                    role="subtitle_translation",
+                    relpath=relpath_posix(root, vtt_path),
+                    sha256=vtt_sha,
+                    size_bytes=vtt_size,
+                    media_type="text/vtt",
+                    verified_at=now,
+                )
+        return True, False, 0
+
+    # Case B: Non-ASR sub_pack.json (e.g. YouTube/TikTok captions) — strip pure SFX cues (`[musik]`)
+    keep_indices = [
+        idx
+        for idx, oc in enumerate(old_cues)
+        if not is_non_speech_sfx_cue(str(oc.get("text") or ""))
+    ]
+    dropped_sfx = len(old_cues) - len(keep_indices)
+    if dropped_sfx <= 0:
+        return False, False, 0
+
+    if not keep_indices:
+        _remove_stale_pack_files()
+        return False, True, dropped_sfx
+
+    new_pack_cues = []
+    for new_idx, old_idx in enumerate(keep_indices):
+        entry = dict(old_cues[old_idx])
+        entry["id"] = f"c{new_idx}"
+        new_pack_cues.append(entry)
+
+    new_translations = {}
+    for tl, tr_bucket in old_translations.items():
+        if not isinstance(tr_bucket, dict):
+            continue
+        tr_cues = tr_bucket.get("cues")
+        if not isinstance(tr_cues, list) or len(tr_cues) != len(old_cues):
+            continue
+        new_bucket = dict(tr_bucket)
+        new_bucket["cues"] = [tr_cues[i] for i in keep_indices]
+        old_glosses = tr_bucket.get("glosses")
+        if isinstance(old_glosses, list) and len(old_glosses) == len(old_cues):
+            new_bucket["glosses"] = [old_glosses[i] for i in keep_indices]
+        new_translations[tl] = new_bucket
+
+    updated_pack = dict(pack)
+    updated_pack["cues"] = new_pack_cues
+    updated_pack["translations"] = new_translations
+
+    if not dry_run:
+        pack_sha, pack_size = _write_text_atomic(
+            pack_path,
+            json.dumps(updated_pack, ensure_ascii=False, separators=(",", ":")) + "\n",
+        )
+        _upsert_asset_entry(
+            manifest.setdefault("assets", []),
+            role="subtitle_pack",
+            relpath=relpath_posix(root, pack_path),
+            sha256=pack_sha,
+            size_bytes=pack_size,
+            media_type="application/json",
+            verified_at=now,
+        )
+        cues_objs = [
+            SubtitleCue(
+                id=str(c["id"]),
+                start=float(c["start"]),
+                end=float(c["end"]),
+                text=str(c["text"]),
+                source_transliteration=c.get("sourceTransliteration"),
+            )
+            for c in new_pack_cues
+        ]
+        for tl, tr_bucket in new_translations.items():
+            vtt_text = build_webvtt(cues_objs, [str(x) for x in tr_bucket["cues"]], tl)
+            vtt_path = tr_dir / f"sub_translated_{tl}.vtt"
+            vtt_sha, vtt_size = _write_text_atomic(vtt_path, vtt_text)
+            _upsert_asset_entry(
+                manifest.setdefault("assets", []),
+                role="subtitle_translation",
+                relpath=relpath_posix(root, vtt_path),
+                sha256=vtt_sha,
+                size_bytes=vtt_size,
+                media_type="text/vtt",
+                verified_at=now,
+            )
+    return True, False, dropped_sfx
+
+
+def clean_warehouse_subtitles(
+    warehouse_dir: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    *,
+    video_keys: list[str] | None = None,
+    limit: int | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Retroactively sanitize hallucinated Whisper ASR tracks and SFX-only cues across bundles.
+
+    Preserves raw pre-filter ASR segments in `asr_mlx_whisper.json` (`raw_segments_before_filter`)
+    on first clean, syncs `sub_pack.json` and `sub_translated_*.vtt` in-place to preserve valid
+    translations, rebuilds `script.txt`, and updates `manifest.json` + `warehouse.sqlite3`.
+    """
+    from collections import Counter
+
+    from feedcrawler.asr_filter import sanitize_asr_segments
+    from feedcrawler.music_lyrics import parse_srt_segments
+
+    root = init_warehouse(warehouse_dir=warehouse_dir, data_dir=data_dir)
+    with connect_db(root) as conn:
+        query = "SELECT video_key, bundle_relpath, duration_sec, audio_type FROM videos"
+        params: list[Any] = []
+        if video_keys:
+            placeholders = ",".join("?" for _ in video_keys)
+            query += f" WHERE video_key IN ({placeholders})"
+            params.extend(video_keys)
+        query += " ORDER BY video_key ASC"
+        rows = [dict(r) for r in conn.execute(query, tuple(params)).fetchall()]
+
+        if limit is not None and limit >= 0:
+            rows = rows[:limit]
+
+        asr_cleaned_keys: list[str] = []
+        asr_emptied_keys: list[str] = []
+        pack_updated_count = 0
+        pack_removed_count = 0
+        sfx_packs_cleaned = 0
+        sfx_cues_dropped = 0
+        song_match_cleaned = 0
+        reason_totals: Counter[str] = Counter()
+
+        for row in rows:
+            vk = str(row["video_key"])
+            bundle_dir = resolve_relpath(root, str(row["bundle_relpath"]))
+            manifest = _load_manifest(bundle_dir)
+            if not manifest:
+                continue
+
+            tr_dir = bundle_dir / "transcripts"
+            if not tr_dir.is_dir():
+                continue
+
+            now = utc_now_iso()
+            duration_sec = row.get("duration_sec") or (manifest.get("media_probe") or {}).get(
+                "duration_sec"
+            )
+            audio_type = row.get("audio_type") or manifest.get("audio_type")
+            bundle_changed = False
+            cleaned_asr_rel: str | None = None
+            cleaned_asr_srt: str | None = None
+            cleaned_asr_sha: str | None = None
+
+            asr_json_path = tr_dir / "asr_mlx_whisper.json"
+            asr_srt_path = tr_dir / "asr_mlx_whisper.srt"
+
+            asr_payload: dict[str, Any] | None = None
+            raw_segs: list[dict[str, Any]] = []
+            if asr_json_path.is_file():
+                try:
+                    loaded = json.loads(asr_json_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        asr_payload = loaded
+                        raw_segs = [
+                            s for s in (loaded.get("segments") or []) if isinstance(s, dict)
+                        ]
+                except Exception:
+                    asr_payload = None
+            elif asr_srt_path.is_file() and asr_srt_path.stat().st_size > 0:
+                raw_segs = parse_srt_segments(
+                    asr_srt_path.read_text(encoding="utf-8", errors="replace")
+                )
+
+            if raw_segs:
+                res = sanitize_asr_segments(
+                    raw_segs,
+                    duration_sec=float(duration_sec) if duration_sec else None,
+                    audio_type=str(audio_type) if audio_type else None,
+                )
+                # Detect either dropped cues or clamped out-of-bounds timestamps
+                timestamps_clamped = (
+                    res.dropped_count == 0
+                    and len(res.segments) == len(raw_segs)
+                    and any(
+                        abs(float(n.get("end") or 0.0) - float(o.get("end") or 0.0)) > 0.25
+                        for n, o in zip(res.segments, raw_segs, strict=False)
+                    )
+                )
+                if res.dropped_count > 0 or timestamps_clamped:
+                    bundle_changed = True
+                    asr_cleaned_keys.append(vk)
+                    for rkey, rcnt in res.reasons.items():
+                        reason_totals[rkey] += rcnt
+
+                    clean_segs = res.segments
+                    clean_text = " ".join(
+                        str(s.get("text") or "").strip() for s in clean_segs
+                    ).strip()
+                    new_srt = segments_to_srt(clean_segs) if clean_segs else ""
+                    srt_rel = relpath_posix(root, asr_srt_path)
+                    cleaned_asr_rel = srt_rel
+                    cleaned_asr_srt = new_srt
+                    if not clean_segs:
+                        asr_emptied_keys.append(vk)
+
+                    if not dry_run:
+                        srt_sha, srt_size = _write_text_atomic(asr_srt_path, new_srt)
+                        cleaned_asr_sha = srt_sha
+                        _upsert_asset_entry(
+                            manifest.setdefault("assets", []),
+                            role="subtitle",
+                            relpath=srt_rel,
+                            sha256=srt_sha,
+                            size_bytes=srt_size,
+                            media_type="application/x-subrip",
+                            verified_at=now,
+                        )
+
+                        if asr_payload is not None:
+                            updated_asr = dict(asr_payload)
+                            if "raw_segments_before_filter" not in updated_asr:
+                                updated_asr["raw_segments_before_filter"] = raw_segs[:200]
+                            updated_asr["segments"] = clean_segs
+                            updated_asr["text"] = clean_text
+                            if not clean_segs:
+                                updated_asr["language"] = None
+                            updated_asr["filter_summary"] = {
+                                "raw_count": res.raw_count,
+                                "dropped_count": res.dropped_count,
+                                "reasons": res.reasons,
+                                "whole_transcript_rejected": res.whole_transcript_rejected,
+                                "cleaned_at": now,
+                            }
+                            _write_json_atomic(asr_json_path, updated_asr)
+                            json_rel = relpath_posix(root, asr_json_path)
+                            _upsert_asset_entry(
+                                manifest.setdefault("assets", []),
+                                role="transcript",
+                                relpath=json_rel,
+                                sha256=checksum(asr_json_path),
+                                size_bytes=asr_json_path.stat().st_size,
+                                media_type="application/json",
+                                verified_at=now,
+                            )
+
+                        # Update local_asr transcript entry in manifest
+                        clean_script = subtitle_to_script_text(new_srt) or clean_text
+                        updated_transcripts: list[dict[str, Any]] = []
+                        found_asr_tr = False
+                        for tr in manifest.get("transcripts") or []:
+                            if tr.get("relpath") == srt_rel or tr.get("source") == "local_asr":
+                                tr_copy = dict(tr)
+                                tr_copy["coverage"] = "full" if clean_script else "empty"
+                                tr_copy["char_count"] = len(clean_script)
+                                if not clean_script:
+                                    tr_copy["language"] = None
+                                updated_transcripts.append(tr_copy)
+                                found_asr_tr = True
+                            else:
+                                updated_transcripts.append(tr)
+                        if not found_asr_tr:
+                            updated_transcripts.append(
+                                {
+                                    "source": "local_asr",
+                                    "language": None
+                                    if not clean_script
+                                    else (asr_payload or {}).get("language"),
+                                    "coverage": "full" if clean_script else "empty",
+                                    "relpath": srt_rel,
+                                    "script_relpath": None,
+                                    "char_count": len(clean_script),
+                                    "model_version": (asr_payload or {}).get("model")
+                                    or DEFAULT_WHISPER_MODEL,
+                                    "created_at": now,
+                                }
+                            )
+                        manifest["transcripts"] = updated_transcripts
+                        _rebuild_script_file(root, bundle_dir, manifest, now)
+
+            # Clean hallucinated cached_vocal_segments inside song_match.json if present
+            song_match_path = tr_dir / "song_match.json"
+            if song_match_path.is_file():
+                try:
+                    sm = json.loads(song_match_path.read_text(encoding="utf-8"))
+                    cached_vs = sm.get("cached_vocal_segments") if isinstance(sm, dict) else None
+                    if isinstance(cached_vs, list) and cached_vs:
+                        sm_res = sanitize_asr_segments(
+                            cached_vs,
+                            duration_sec=float(duration_sec) if duration_sec else None,
+                            audio_type=str(audio_type) if audio_type else None,
+                        )
+                        if sm_res.dropped_count > 0:
+                            song_match_cleaned += 1
+                            bundle_changed = True
+                            if not dry_run:
+                                sm["cached_vocal_segments"] = sm_res.segments
+                                sm["updated_at"] = now
+                                _write_json_atomic(song_match_path, sm)
+                                _upsert_asset_entry(
+                                    manifest.setdefault("assets", []),
+                                    role="lyrics_meta",
+                                    relpath=relpath_posix(root, song_match_path),
+                                    sha256=checksum(song_match_path),
+                                    size_bytes=song_match_path.stat().st_size,
+                                    media_type="application/json",
+                                    verified_at=now,
+                                )
+                except Exception:
+                    pass
+
+            # Sync sub_pack.json & sub_translated_*.vtt (both cleaned ASR and non-ASR SFX tags)
+            p_upd, p_rem, sfx_drop = _sync_sub_pack_after_cleaning(
+                root=root,
+                bundle_dir=bundle_dir,
+                manifest=manifest,
+                cleaned_asr_rel=cleaned_asr_rel,
+                cleaned_asr_srt=cleaned_asr_srt,
+                cleaned_asr_sha=cleaned_asr_sha,
+                now=now,
+                dry_run=dry_run,
+            )
+            if p_upd:
+                pack_updated_count += 1
+                bundle_changed = True
+            if p_rem:
+                pack_removed_count += 1
+                bundle_changed = True
+            if sfx_drop > 0:
+                sfx_packs_cleaned += 1
+                sfx_cues_dropped += sfx_drop
+
+            if bundle_changed and not dry_run:
+                manifest["updated_at"] = now
+                _write_text_atomic(
+                    bundle_dir / "manifest.json",
+                    json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+                )
+                _sync_manifest_to_db(conn, root, manifest)
+
+        if not dry_run:
+            conn.commit()
+
+    return {
+        "dry_run": dry_run,
+        "scanned": len(rows),
+        "asr_cleaned_videos": len(asr_cleaned_keys),
+        "asr_emptied_videos": len(asr_emptied_keys),
+        "sub_packs_updated": pack_updated_count,
+        "sub_packs_removed": pack_removed_count,
+        "sfx_packs_cleaned": sfx_packs_cleaned,
+        "sfx_cues_dropped": sfx_cues_dropped,
+        "song_match_cleaned": song_match_cleaned,
+        "reasons": dict(reason_totals),
+        "sample_emptied_keys": asr_emptied_keys[:25],
+    }
+
+
 def enrich_warehouse_videos(
     warehouse_dir: str | Path | None = None,
     data_dir: str | Path | None = None,
@@ -3011,7 +4402,7 @@ def enrich_warehouse_videos(
     video_keys: list[str] | None = None,
     version: str = "auto_v3",
     scope: str = "all",
-    concurrency: int = 4,
+    concurrency: int = 2,
     transcribe_limit: int | None = None,
     classify_limit: int | None = None,
     extract_frames: bool = True,
@@ -3022,8 +4413,11 @@ def enrich_warehouse_videos(
     run_transcribe: bool = True,
     run_classify: bool = True,
     run_engagement: bool = True,
+    run_translate_subtitles: bool = True,
+    subtitle_target_langs: list[str] | None = None,
     transcribe_fn: Callable[[Path, str], dict[str, Any]] | None = None,
     classify_fn: Callable[..., dict[str, Any]] | None = None,
+    translate_subtitles_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run full local + LLM enrichment for newly ingested or unenriched warehouse videos.
 
@@ -3032,7 +4426,8 @@ def enrich_warehouse_videos(
     2. Backfill local metadata.txt metrics & TikTok snowflake published_at
     3. Local mlx-whisper ASR for videos with audio_gate_status = 'pending_audio_transcript'
     4. Multimodal LLM classification & grading (auto_v3 by default, skipping already-done items)
-    5. Platform-normalized Bayesian engagement & 85/15 selection_score computation
+    5. Platform-normalized Bayesian engagement & ranking.v2 selection_score (65/15/20 + calibration)
+    6. Multi-language subtitle translation & non-Latin transliteration (`sub_pack.json`)
     """
     root = init_warehouse(warehouse_dir=warehouse_dir, data_dir=data_dir)
     summary: dict[str, Any] = {
@@ -3045,18 +4440,21 @@ def enrich_warehouse_videos(
         "transcribe": None,
         "classify": None,
         "score_engagement": None,
+        "translate_subtitles": None,
     }
 
     if run_extract_audio and not video_keys:
-        summary["extract_audio"] = extract_missing_audio(warehouse_dir=root)
+        summary["extract_audio"] = extract_missing_audio(warehouse_dir=root, data_dir=data_dir)
 
     if run_backfill_metrics and not video_keys:
-        summary["backfill_metrics"] = backfill_metrics(warehouse_dir=root)
+        summary["backfill_metrics"] = backfill_metrics(warehouse_dir=root, data_dir=data_dir)
 
     if run_published_at:
         from feedcrawler.intelligence.engagement import backfill_tiktok_published_at
 
-        summary["backfill_published_at"] = backfill_tiktok_published_at(warehouse_dir=root)
+        summary["backfill_published_at"] = backfill_tiktok_published_at(
+            warehouse_dir=root, data_dir=data_dir
+        )
 
     if run_transcribe:
         pending_keys: list[str] | None = None
@@ -3076,6 +4474,7 @@ def enrich_warehouse_videos(
         if video_keys is None or pending_keys:
             summary["transcribe"] = transcribe_pending(
                 warehouse_dir=root,
+                data_dir=data_dir,
                 limit=transcribe_limit,
                 video_keys=pending_keys,
                 transcribe_fn=transcribe_fn,
@@ -3084,7 +4483,9 @@ def enrich_warehouse_videos(
             summary["transcribe"] = {"transcribed": 0, "skipped": 0, "failed": []}
 
     if run_classify:
-        has_llm_key = bool(os.environ.get("LLM_API_KEY", "").strip())
+        from feedcrawler.intelligence.content_assessor import agy_fallback_enabled
+
+        has_llm_key = bool(os.environ.get("LLM_API_KEY", "").strip()) or agy_fallback_enabled()
         if classify_fn is None and not has_llm_key:
             summary["classify"] = {
                 "version": version,
@@ -3097,6 +4498,7 @@ def enrich_warehouse_videos(
 
             summary["classify"] = classify_warehouse_videos(
                 warehouse_dir=root,
+                data_dir=data_dir,
                 scope=scope,
                 version=version,
                 activate=True,
@@ -3114,7 +4516,20 @@ def enrich_warehouse_videos(
 
         summary["score_engagement"] = score_warehouse_engagement(
             warehouse_dir=root,
+            data_dir=data_dir,
             video_keys=video_keys,
+        )
+
+    if run_translate_subtitles:
+        from feedcrawler.subtitle_translate import translate_warehouse_subtitles
+
+        summary["translate_subtitles"] = translate_warehouse_subtitles(
+            warehouse_dir=root,
+            data_dir=data_dir,
+            target_langs=subtitle_target_langs,
+            video_keys=video_keys,
+            concurrency=concurrency,
+            translate_fn=translate_subtitles_fn,
         )
 
     return summary
@@ -3163,6 +4578,23 @@ def main(argv: list[str] | None = None) -> int:
             delay_sec=args.delay,
             verbose=not args.quiet,
         )
+    elif args.command == "repair-audio":
+        from feedcrawler.warehouse_upgrade import repair_audio_bundles
+
+        plats = tuple(
+            p.strip().lower()
+            for p in str(args.platforms or "").split(",")
+            if p.strip().lower() in {"douyin", "tiktok"}
+        ) or ("douyin", "tiktok")
+        out = repair_audio_bundles(
+            warehouse_dir=args.warehouse_dir,
+            data_dir=args.data_dir,
+            platforms=plats,
+            video_keys=args.video_key,
+            check_silent=args.check_silent,
+            dry_run=args.dry_run,
+            limit=args.limit,
+        )
     elif args.command == "classify":
         from feedcrawler.video_classifier import classify_warehouse_videos
 
@@ -3187,6 +4619,7 @@ def main(argv: list[str] | None = None) -> int:
             data_dir=args.data_dir,
             video_keys=args.video_key,
             content_weight=args.content_weight,
+            value_weight=args.value_weight,
             engagement_weight=args.engagement_weight,
             prior_strength_m=args.prior_strength,
         )
@@ -3268,6 +4701,36 @@ def main(argv: list[str] | None = None) -> int:
             enable_ocr=not args.no_ocr,
             run_transcribe=not args.no_transcribe,
             run_classify=not args.no_classify,
+            run_translate_subtitles=not args.no_translate_subtitles,
+        )
+    elif args.command == "translate-subtitles":
+        from feedcrawler.subtitle_translate import translate_warehouse_subtitles
+
+        out = translate_warehouse_subtitles(
+            warehouse_dir=args.warehouse_dir,
+            data_dir=args.data_dir,
+            target_langs=args.target_lang,
+            video_keys=args.video_key,
+            limit=args.limit,
+            concurrency=args.concurrency,
+            provider=args.provider,
+            force=args.force,
+            verbose=not args.quiet,
+        )
+    elif args.command == "repair-subtitles":
+        out = repair_translated_subtitles(
+            warehouse_dir=args.warehouse_dir,
+            data_dir=args.data_dir,
+            video_keys=args.video_key,
+            dry_run=args.dry_run,
+        )
+    elif args.command == "clean-subtitles":
+        out = clean_warehouse_subtitles(
+            warehouse_dir=args.warehouse_dir,
+            data_dir=args.data_dir,
+            video_keys=args.video_key,
+            limit=args.limit,
+            dry_run=args.dry_run,
         )
     elif args.command == "verify":
         out = verify_warehouse(warehouse_dir=args.warehouse_dir, data_dir=args.data_dir)

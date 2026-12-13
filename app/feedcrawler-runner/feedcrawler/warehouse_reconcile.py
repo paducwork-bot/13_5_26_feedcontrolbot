@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 from datetime import UTC, datetime
@@ -16,6 +17,7 @@ from feedcrawler.warehouse import (
     init_warehouse,
     utc_now_iso,
     warehouse_db_path,
+    warehouse_root,
 )
 
 VERIFIED_FIDELITIES = {"warehouse_v2", "verified_manifest", "verified_cloud"}
@@ -196,15 +198,21 @@ def backup_sqlite_databases(
 ) -> dict[str, Any]:
     """Create WAL-safe online hot backups of warehouse.sqlite3 and rub_reco.sqlite3."""
     resolved_data_dir = runner_data_dir(data_dir)
-    root = init_warehouse(warehouse_dir=warehouse_dir, data_dir=resolved_data_dir)
+    root = warehouse_root(warehouse_dir=warehouse_dir, data_dir=resolved_data_dir)
+    if not warehouse_db_path(root).is_file():
+        root = init_warehouse(warehouse_dir=warehouse_dir, data_dir=resolved_data_dir)
     target_root = (
         Path(backup_dir).expanduser().resolve()
         if backup_dir
         else (resolved_data_dir / "backups" / "sqlite").resolve()
     )
+    target_root.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     snapshot_dir = target_root / stamp
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    tmp_snapshot_dir = target_root / f".{stamp}.{os.getpid()}.tmp"
+    if tmp_snapshot_dir.exists():
+        shutil.rmtree(tmp_snapshot_dir, ignore_errors=True)
+    tmp_snapshot_dir.mkdir(parents=True, exist_ok=True)
 
     candidates = [
         ("warehouse.sqlite3", warehouse_db_path(root)),
@@ -212,34 +220,48 @@ def backup_sqlite_databases(
     ]
     backed_up: list[dict[str, Any]] = []
 
-    for label, src_path in candidates:
-        if not src_path.is_file():
-            continue
-        dst_path = snapshot_dir / label
-        src_conn = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True, timeout=30.0)
-        dst_conn = sqlite3.connect(str(dst_path))
-        try:
-            src_conn.backup(dst_conn)
-        finally:
-            dst_conn.close()
-            src_conn.close()
-        backed_up.append(
-            {
-                "name": label,
-                "size_bytes": dst_path.stat().st_size,
-                "sha256": checksum(dst_path),
-            }
-        )
+    try:
+        for label, src_path in candidates:
+            if not src_path.is_file():
+                continue
+            dst_path = tmp_snapshot_dir / label
+            src_conn = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True, timeout=30.0)
+            dst_conn = sqlite3.connect(str(dst_path), timeout=30.0)
+            try:
+                src_conn.execute("PRAGMA busy_timeout = 30000")
+                dst_conn.execute("PRAGMA busy_timeout = 30000")
+                src_conn.backup(dst_conn, pages=256, sleep=0.05)
+                check_row = dst_conn.execute("PRAGMA quick_check(1)").fetchone()
+                check_ok = bool(check_row and str(check_row[0]).lower() == "ok")
+                if not check_ok:
+                    raise RuntimeError(f"backup_quick_check_failed:{label}:{check_row}")
+            finally:
+                dst_conn.close()
+                src_conn.close()
+            backed_up.append(
+                {
+                    "name": label,
+                    "size_bytes": dst_path.stat().st_size,
+                    "sha256": checksum(dst_path),
+                    "integrity": "ok",
+                }
+            )
 
-    manifest = {
-        "created_at": utc_now_iso(),
-        "snapshot_dir": str(snapshot_dir),
-        "databases": backed_up,
-    }
-    (snapshot_dir / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+        manifest = {
+            "created_at": utc_now_iso(),
+            "snapshot_dir": str(snapshot_dir),
+            "databases": backed_up,
+        }
+        (tmp_snapshot_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        if snapshot_dir.exists():
+            shutil.rmtree(snapshot_dir, ignore_errors=True)
+        tmp_snapshot_dir.rename(snapshot_dir)
+    except Exception:
+        shutil.rmtree(tmp_snapshot_dir, ignore_errors=True)
+        raise
 
     pruned: list[str] = []
     keep = max(1, int(keep_last))

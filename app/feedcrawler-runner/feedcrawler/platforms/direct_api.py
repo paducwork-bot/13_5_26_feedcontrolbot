@@ -25,7 +25,7 @@ import httpx
 
 from feedcrawler._vendor.dtk.core.types import BrowserFamily, Platform
 from feedcrawler._vendor.dtk.media.domains import allowed_mirrors, is_media_url
-from feedcrawler._vendor.dtk.media.plan import IMAGE_MAX_BYTES, PlannedItem
+from feedcrawler._vendor.dtk.media.plan import IMAGE_MAX_BYTES, Plan, PlannedItem
 from feedcrawler._vendor.dtk.media.plan import build as build_plan
 from feedcrawler._vendor.dtk.platforms.douyin import endpoints as dy_endpoints
 from feedcrawler._vendor.dtk.platforms.douyin import params as dy_params
@@ -39,6 +39,15 @@ from feedcrawler._vendor.dtk.signing.native.signer import NativeSigner
 from feedcrawler._vendor.dtk.transport.base import Fingerprint, RequestSpec
 from feedcrawler._vendor.dtk.transport.wreq_transport import WreqTransport
 from feedcrawler.cdp import CDPClient
+from feedcrawler.channel_baseline import (
+    baseline_filter_enabled,
+    baseline_max_videos,
+    baseline_window_days,
+    is_past_window_cutoff,
+    low_freq_fallback_max,
+    save_channel_baseline,
+    select_channel_quality_candidates,
+)
 from feedcrawler.chrome import (
     DEFAULT_CHROME_BIN,
     DEFAULT_RUNTIME_TEMP_DIR,
@@ -54,10 +63,10 @@ from feedcrawler.config import (
     runner_data_dir,
     use_runtime_chrome_profile,
 )
-from feedcrawler.ingestion import filter_new_candidates, history_ids_from_env, print_ingestion_plan
+from feedcrawler.ingestion import history_ids_from_env, print_ingestion_plan
 from feedcrawler.media_quality import (
     build_low_quality_warning,
-    is_below_min_quality,
+    needs_quality_warning,
     notify_low_video_quality,
     probe_video_quality,
     rank_direct_api_video_streams,
@@ -69,6 +78,7 @@ from feedcrawler.platform_guard import (
     detect_waf_challenge_html,
     is_risk_error,
     is_waf_error,
+    post_min_age_hours,
     request_delay_seconds,
     risk_failure_threshold,
     risk_pause_seconds,
@@ -79,6 +89,11 @@ from feedcrawler.urls import classify_social_url
 
 ORIGINS = {"tiktok": "https://www.tiktok.com/", "douyin": "https://www.douyin.com/"}
 SHORT_HOSTS = frozenset({"vt.tiktok.com", "vm.tiktok.com", "v.douyin.com"})
+_SHORT_URL_KEEP_QUERY_KEYS = frozenset({"modal_id", "aweme_id", "v", "p"})
+_SHORT_URL_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+)
 MAX_MEDIA_BYTES = 512 * 1024 * 1024
 SLOW_MIRROR_GRACE_SECONDS = 6.0
 SLOW_MIRROR_MIN_BYTES_PER_SEC = 512 * 1024
@@ -160,9 +175,83 @@ def _tab_already_on_target(
     return False
 
 
+def _strip_shortlink_tracking_query(url: str) -> str:
+    parsed = urlsplit(url)
+    if not parsed.query:
+        return url
+    kept_pairs = []
+    for key, values in parse_qs(parsed.query, keep_blank_values=False).items():
+        if key in _SHORT_URL_KEEP_QUERY_KEYS:
+            for val in values:
+                kept_pairs.append(f"{key}={val}")
+    query = "&".join(kept_pairs)
+    return parsed._replace(query=query, fragment="").geturl()
+
+
+def _resolve_short_url(url: str, platform: str, *, timeout: float = 8.0) -> str:
+    """Resolve TikTok/Douyin shortlinks via cookie-less HTTP redirects before opening Chrome.
+
+    Avoids browser-side shortlink stalls (`about:blank` / `chrome-error://`) after high-volume
+    session activity while preserving fallback to the original short URL on any network error.
+    """
+    raw = str(url or "").strip()
+    host = (urlsplit(raw).hostname or "").lower()
+    if not raw or host not in SHORT_HOSTS:
+        return raw
+
+    current = raw
+    headers = {
+        "User-Agent": _SHORT_URL_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+            for _ in range(5):
+                resp = client.get(current, headers=headers)
+                if resp.status_code not in {301, 302, 303, 307, 308}:
+                    break
+                location = (resp.headers.get("location") or "").strip()
+                if not location:
+                    break
+                next_url = urljoin(current, location)
+                parsed_next = urlsplit(next_url)
+                if parsed_next.scheme not in {"http", "https"}:
+                    break
+                current = next_url
+                next_host = (parsed_next.hostname or "").lower()
+                if classify_social_url(current) == platform and next_host not in SHORT_HOSTS:
+                    return _strip_shortlink_tracking_query(current)
+    except Exception:
+        return raw
+
+    final_host = (urlsplit(current).hostname or "").lower()
+    if classify_social_url(current) == platform and final_host not in SHORT_HOSTS:
+        return _strip_shortlink_tracking_query(current)
+    return raw
+
+
+def _fallback_navigation_urls(url: str, platform: str) -> list[str]:
+    """Return ordered fallback URLs when Chrome lands on chrome-error:// (e.g. HTTP 403)."""
+    candidates: list[str] = []
+    raw = str(url or "").strip()
+    if platform == "tiktok" and raw:
+        parsed = urlsplit(raw)
+        match = re.match(r"^/(@[^/]+)/(?:video|photo)/\d+", parsed.path or "")
+        if match:
+            candidates.append(f"https://www.tiktok.com/{match.group(1)}")
+    origin = ORIGINS.get(platform)
+    if origin and origin not in candidates:
+        candidates.append(origin)
+    if raw and raw not in candidates:
+        candidates.append(raw)
+    return candidates
+
+
 class BrowserSession:
     def __init__(self, platform, url, args):
         self.platform, self.url, self.args = platform, url, args
+        self.pre_resolved_url: str = ""
         self.cdp = self.process = self.runtime_profile = None
         self.debug_port: int | None = None
         self.attached_existing = False
@@ -170,6 +259,11 @@ class BrowserSession:
         self.last_html_waf_detected = False
 
     def open(self):
+        if (urlsplit(self.url or "").hostname or "").lower() in SHORT_HOSTS:
+            resolved = _resolve_short_url(self.url, self.platform)
+            if resolved != self.url:
+                self.pre_resolved_url = resolved
+                self.url = resolved
         port = int(
             getattr(self.args, "debug_port", None) or (9227 if self.platform == "tiktok" else 9228)
         )
@@ -270,14 +364,49 @@ class BrowserSession:
 
         deadline = start + max(initial_wait, effective_max_wait)
         last_identity = None
+        fallback_urls = _fallback_navigation_urls(self.url, self.platform)
+        nav_retries = 0
+        last_nav_retry = 0.0
         while True:
             try:
                 identity = self.read_identity()
                 last_identity = identity
             except CrawlError as exc:
-                if exc.args == ("platform_page_redirected_away",) and time.monotonic() < deadline:
+                if exc.args == ("browser_evaluation_failed",) and time.monotonic() < deadline:
                     time.sleep(0.5)
                     continue
+                if exc.args == ("platform_page_redirected_away",):
+                    bad_url = str(getattr(self, "resolved_url", None) or "")
+                    if time.monotonic() < deadline:
+                        now_mono = time.monotonic()
+                        is_chrome_error = bad_url.startswith(("chrome-error://", "chrome://"))
+                        is_blank = not bad_url or bad_url == "about:blank"
+                        min_gap = 2.0 if is_chrome_error else 5.0
+                        if (
+                            (is_chrome_error or is_blank)
+                            and self.cdp is not None
+                            and nav_retries < len(fallback_urls)
+                            and (last_nav_retry == 0.0 or (now_mono - last_nav_retry) >= min_gap)
+                        ):
+                            next_target = (
+                                fallback_urls[nav_retries]
+                                if is_chrome_error
+                                else (self.url or fallback_urls[nav_retries])
+                            )
+                            try:
+                                self.cdp.call("Page.navigate", {"url": next_target})
+                            except Exception:
+                                pass
+                            nav_retries += 1
+                            last_nav_retry = now_mono
+                        time.sleep(0.5)
+                        continue
+                    parsed_bad = urlsplit(bad_url)
+                    sys.stderr.write(
+                        f"Browser redirected away from {self.platform} "
+                        f"(scheme={parsed_bad.scheme or 'none'}, "
+                        f"host={parsed_bad.hostname or 'none'})\n"
+                    )
                 raise
 
             host = (urlsplit(getattr(self, "resolved_url", None) or "").hostname or "").lower()
@@ -304,7 +433,8 @@ class BrowserSession:
             screen:screen.width+'x'+screen.height,
             timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,
             cpu:navigator.hardwareConcurrency, memory:navigator.deviceMemory,
-            html:document.documentElement.outerHTML, url:location.href}))()""",
+            html:(document.documentElement && document.documentElement.outerHTML) || '',
+            url:location.href}))()""",
         )
         major = re.search(r"Chrome/(\d+)", nav["ua"])
         if not major:
@@ -692,17 +822,109 @@ class DirectClient:
             raise CrawlError(f"{self.platform}_profile_requires_login_or_verification")
         raise CrawlError(f"api_refused_or_invalid_http_{response.status}")
 
-    async def discover(self, url, limit):
+    async def fetch_author_posts_window(
+        self,
+        author_id: str,
+        *,
+        max_videos: int = 50,
+        window_days: int | None = 30,
+        max_pages: int = 4,
+        author_uid: str | None = None,
+    ) -> tuple[list, bool, bool]:
+        """Fetch up to ``max_videos`` author posts via cursor pagination covering ``window_days``.
+
+        Returns ``(own_posts, complete_visible_profile, rejected_foreign)``.
+        Pinned old posts at the top of page 1 never trigger an early stop; early stop only
+        triggers when the trailing posts of a page are all past ``window_days`` AND enough
+        posts (>= ``low_freq_fallback_max``) have been collected for fallback baselines.
+        """
+        target_count = max(1, min(int(max_videos), 100))
+        page_size = min(target_count, 35 if self.platform == "tiktok" else 20)
+        id_key = "sec_uid" if self.platform == "tiktok" else "sec_user_id"
+        eff_window_days = int(window_days) if window_days is not None and window_days > 0 else None
+        min_before_early_stop = max(15, low_freq_fallback_max())
+
+        collected: list = []
+        seen_ids: set[str] = set()
+        cursor: str | None = None
+        total_raw_items = 0
+        rejected_foreign = False
+        complete_visible = False
+        now_utc = datetime.now(UTC)
+
+        for _page_idx in range(max(1, int(max_pages))):
+            req_params: dict[str, object] = {id_key: author_id, "count": page_size}
+            if cursor is not None:
+                req_params["cursor"] = cursor
+            payload = await self.request(
+                self.endpoints.AUTHOR_POSTS,
+                browser_fallback=True,
+                **req_params,
+            )
+            page = self.parser.parse_author_posts(payload, fetched_at=datetime.now(UTC))
+            total_raw_items += len(page.items)
+            page_own: list = []
+            for item in page.items:
+                if item.author.sec_uid != author_id or (
+                    author_uid and item.author.uid and item.author.uid != author_uid
+                ):
+                    rejected_foreign = True
+                    continue
+                cid = str(item.content_id)
+                if cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                collected.append(item)
+                page_own.append(item)
+                if len(collected) >= target_count:
+                    break
+
+            has_more = bool(getattr(page, "has_more", False))
+            next_cursor = getattr(page, "cursor", None)
+            if not has_more:
+                complete_visible = not rejected_foreign
+                break
+            if len(collected) >= target_count:
+                break
+            if not next_cursor or next_cursor == cursor or not page.items:
+                break
+
+            # Pinned-safe early stop: check trailing posts on this page only after we already
+            # have enough posts to support the low-frequency channel fallback baseline.
+            if eff_window_days is not None and len(collected) >= min_before_early_stop:
+                tail = page_own[-3:] if len(page_own) >= 3 else page_own
+                if tail and all(
+                    is_past_window_cutoff(
+                        getattr(c, "created_at", None), window_days=eff_window_days, now=now_utc
+                    )
+                    for c in tail
+                ):
+                    break
+
+            cursor = str(next_cursor)
+
+        if total_raw_items > 0 and not collected and rejected_foreign:
+            raise CrawlError("author_posts_identity_mismatch")
+        return collected[:target_count], complete_visible, rejected_foreign
+
+    async def discover(self, url, limit, *, window_days: int | None = None):
+        raw_pre = getattr(self.browser, "pre_resolved_url", "")
+        pre_resolved = raw_pre if isinstance(raw_pre, str) else ""
         resolved = getattr(self.browser, "resolved_url", url) or url
         url_is_short = (urlsplit(url or "").hostname or "").lower() in SHORT_HOSTS
-        effective_url = resolved if url_is_short else (url or resolved)
-        post_id = post_id_from_url(url) or (post_id_from_url(resolved) if url_is_short else "")
+        effective_url = (pre_resolved or resolved) if url_is_short else (url or resolved)
+        post_id = (
+            post_id_from_url(url)
+            or post_id_from_url(pre_resolved)
+            or (post_id_from_url(resolved) if url_is_short else "")
+        )
         if post_id:
             return [
                 {
                     "url": effective_url if post_id_from_url(effective_url) else url,
                     "post_id": post_id,
                     "kind": "video",
+                    "is_single_post": True,
                 }
             ]
         if self.platform == "tiktok":
@@ -718,12 +940,6 @@ class DirectClient:
             if not author.sec_uid:
                 raise CrawlError("missing_author_sec_uid")
             author_id = author.sec_uid
-            payload = await self.request(
-                self.endpoints.AUTHOR_POSTS,
-                browser_fallback=True,
-                sec_uid=author.sec_uid,
-                count=limit,
-            )
         else:
             match = re.search(r"/user/([^/]+)", urlsplit(effective_url).path) or re.search(
                 r"/user/([^/]+)", urlsplit(resolved).path
@@ -731,20 +947,50 @@ class DirectClient:
             if not match:
                 raise CrawlError("unsupported_douyin_target")
             author_id = match.group(1)
-            payload = await self.request(
-                self.endpoints.AUTHOR_POSTS,
-                browser_fallback=True,
-                sec_user_id=match.group(1),
-                count=limit,
+
+        eff_window = window_days if window_days is not None else baseline_window_days()
+        own_posts, _, _ = await self.fetch_author_posts_window(
+            author_id,
+            max_videos=limit,
+            window_days=eff_window,
+        )
+        candidates: list[dict] = []
+        for c in own_posts[:limit]:
+            stats = getattr(c, "stats", None)
+            raw_dur_ms = getattr(c, "duration_ms", None)
+            dur_ms = (
+                int(raw_dur_ms)
+                if isinstance(raw_dur_ms, (int, float))
+                and not isinstance(raw_dur_ms, bool)
+                and raw_dur_ms > 0
+                else None
             )
-        page = self.parser.parse_author_posts(payload, fetched_at=datetime.now(UTC))
-        own_posts = [c for c in page.items if c.author.sec_uid == author_id]
-        if page.items and not own_posts:
-            raise CrawlError("author_posts_identity_mismatch")
-        return [
-            {"url": c.web_url, "post_id": c.content_id, "kind": c.kind.value}
-            for c in own_posts[:limit]
-        ]
+            desc = str(getattr(c, "description", None) or getattr(c, "title", None) or "").strip()
+            candidates.append(
+                {
+                    "url": c.web_url,
+                    "post_id": c.content_id,
+                    "kind": c.kind.value,
+                    "title": str(getattr(c, "title", None) or "")[:300],
+                    "caption": desc[:2000],
+                    "duration_ms": dur_ms,
+                    "duration_sec": round(dur_ms / 1000.0, 2) if dur_ms is not None else None,
+                    "published_at": (
+                        c.created_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
+                        if getattr(c, "created_at", None) is not None
+                        and hasattr(c.created_at, "isoformat")
+                        else None
+                    ),
+                    "views": getattr(stats, "play_count", None) if stats is not None else None,
+                    "likes": getattr(stats, "digg_count", None) if stats is not None else None,
+                    "saves": getattr(stats, "collect_count", None) if stats is not None else None,
+                    "comments": (
+                        getattr(stats, "comment_count", None) if stats is not None else None
+                    ),
+                    "shares": getattr(stats, "share_count", None) if stats is not None else None,
+                }
+            )
+        return candidates
 
     async def content(self, post_id):
         argument = "item_id" if self.platform == "tiktok" else "aweme_id"
@@ -792,29 +1038,32 @@ class DirectClient:
 
         images = media.get("images", [])
         ranking = None
-        preferred_video_plan = None
-        fallback_video_plan = None
+        video_tier_plans: list[tuple[int, Plan]] = []
         if not images:
             ranking = rank_direct_api_video_streams(self.platform, media, content)
             ranked_streams = ranking["ranked_streams"]
             if ranked_streams:
                 media["video"] = ranked_streams[0]
                 media["streams"] = ranked_streams[1:]
-                if ranking["preferred_streams"] and ranking["fallback_streams"]:
-                    pref = ranking["preferred_streams"]
-                    fall = ranking["fallback_streams"]
-                    preferred_video_plan = build_plan(
-                        {"video": pref[0], "streams": pref[1:], "images": []},
+                # Group streams by resolution tier (2160p -> 1440p -> 1080p -> 720p -> <720p)
+                # so every mirror of a higher resolution tier (including slow-mirror retries) is
+                # exhausted before ever falling back to a lower resolution.
+                grouped_buckets: list[tuple[int, list[dict]]] = []
+                for stream in [*ranking["preferred_streams"], *ranking["fallback_streams"]]:
+                    ss = int(stream.get("short_side") or 0)
+                    if grouped_buckets and grouped_buckets[-1][0] == ss:
+                        grouped_buckets[-1][1].append(stream)
+                    else:
+                        grouped_buckets.append((ss, [stream]))
+                for ss, bucket in grouped_buckets:
+                    tier_plan = build_plan(
+                        {"video": bucket[0], "streams": bucket[1:], "images": []},
                         Platform(self.platform),
                         max_file_bytes=maximum,
                         include_cover=False,
                     )
-                    fallback_video_plan = build_plan(
-                        {"video": fall[0], "streams": fall[1:], "images": []},
-                        Platform(self.platform),
-                        max_file_bytes=maximum,
-                        include_cover=False,
-                    )
+                    if tier_plan.items:
+                        video_tier_plans.append((ss, tier_plan))
 
         plan = build_plan(
             media, Platform(self.platform), max_file_bytes=maximum, include_cover=False
@@ -843,33 +1092,26 @@ class DirectClient:
         for item in plan.items:
             if item.kind == "video" and not images:
                 downloaded_video: Path | None = None
-                if (
-                    preferred_video_plan is not None
-                    and preferred_video_plan.items
-                    and fallback_video_plan is not None
-                    and fallback_video_plan.items
-                ):
-                    # Exhaust all >=720p mirrors (including slow mirrors) before ever
-                    # falling back to a <720p stream.
-                    pref_item = preferred_video_plan.items[0]
-                    try:
-                        downloaded_video = await transfer_file(
-                            self.http,
-                            self.platform,
-                            self.identity,
-                            pref_item,
-                            staging / pref_item.name,
-                        )
-                    except (httpx.HTTPError, CrawlError, ValueError) as error:
-                        high_quality_errors.append(safe_error(error))
-                        fall_item = fallback_video_plan.items[0]
-                        downloaded_video = await transfer_file(
-                            self.http,
-                            self.platform,
-                            self.identity,
-                            fall_item,
-                            staging / fall_item.name,
-                        )
+                if video_tier_plans:
+                    last_tier_error: Exception | None = None
+                    for tier_idx, (_tier_ss, tier_plan) in enumerate(video_tier_plans):
+                        tier_item = tier_plan.items[0]
+                        try:
+                            downloaded_video = await transfer_file(
+                                self.http,
+                                self.platform,
+                                self.identity,
+                                tier_item,
+                                staging / tier_item.name,
+                            )
+                            break
+                        except (httpx.HTTPError, CrawlError, ValueError) as error:
+                            last_tier_error = error
+                            if tier_idx < len(video_tier_plans) - 1:
+                                high_quality_errors.append(safe_error(error))
+                    if downloaded_video is None:
+                        assert last_tier_error is not None
+                        raise last_tier_error
                 else:
                     downloaded_video = await transfer_file(
                         self.http, self.platform, self.identity, item, staging / item.name
@@ -940,7 +1182,7 @@ class DirectClient:
                 if high_quality_errors:
                     quality_record["high_quality_errors"] = list(dict.fromkeys(high_quality_errors))
                 self.last_video_quality = quality_record
-                if is_below_min_quality(quality):
+                if needs_quality_warning(quality):
                     self.last_low_quality_warning = build_low_quality_warning(
                         platform=self.platform,
                         quality=quality,
@@ -970,6 +1212,36 @@ class DirectClient:
             else:
                 self.last_album_audio_result = {"status": "unavailable"}
         return names
+
+    async def download_album_audio(self, content, output: Path) -> Path | None:
+        """Download only the optional background music track for a photo/live-photo album."""
+        maximum = int(os.environ.get("CRAWLER_MAX_MEDIA_BYTES", MAX_MEDIA_BYTES))
+        if maximum <= 0:
+            raise CrawlError("invalid_media_byte_limit")
+        self.last_album_audio_result = None
+        music_item = _extract_album_music_item(content, self.platform, maximum)
+        if music_item is None:
+            self.last_album_audio_result = {"status": "unavailable"}
+            return None
+        staging = output / ".pending"
+        staging.mkdir(parents=True, exist_ok=True)
+        music_staged = staging / music_item.name
+        try:
+            await transfer_file(self.http, self.platform, self.identity, music_item, music_staged)
+            dest = output / music_staged.name
+            music_staged.replace(dest)
+            self.last_album_audio_result = {
+                "status": "downloaded",
+                "file": dest.name,
+            }
+            return dest
+        except (httpx.HTTPError, CrawlError, ValueError, OSError) as error:
+            music_staged.unlink(missing_ok=True)
+            self.last_album_audio_result = {
+                "status": "failed",
+                "error": safe_error(error),
+            }
+            raise
 
 
 AUDIO_ACCEPT = ("audio/", "video/", "application/octet-stream")
@@ -1197,11 +1469,38 @@ async def _crawl_single_target_with_client(client, platform, profile_url, histor
             browser.cdp.call("Page.navigate", {"url": profile_url})
             client.identity = browser._wait_for_identity()
 
-    discover_op = client.discover(profile_url, limit)
-    discover_timeout = max(60, min(timeout, 180)) if timeout > 0 else 120
+    is_single_post_target = bool(post_id_from_url(profile_url))
+    arg_min_age = getattr(args, "min_post_age_hours", None)
+    effective_min_age = (
+        0
+        if is_single_post_target
+        else (int(arg_min_age) if arg_min_age is not None else post_min_age_hours())
+    )
+    use_baseline = baseline_filter_enabled() and not is_single_post_target
+    scan_target = max(limit, baseline_max_videos()) if use_baseline else limit
+    discover_limit = min(60, scan_target) if not is_single_post_target else 1
+    discover_op = client.discover(profile_url, discover_limit)
+    discover_timeout = max(90, min(timeout, 240)) if timeout > 0 else 180
     candidates = await asyncio.wait_for(discover_op, discover_timeout)
-    fresh, skipped = filter_new_candidates(platform, candidates, history, limit)
-    print_ingestion_plan(platform, candidates, fresh, skipped)
+    fresh, skipped, baseline_report = select_channel_quality_candidates(
+        platform,
+        candidates,
+        history,
+        download_limit=limit,
+        min_post_age_hours=effective_min_age,
+        apply_baseline=use_baseline,
+        profile_url=profile_url,
+        data_dir=output_base,
+    )
+    if use_baseline and baseline_report.get("baseline_available"):
+        save_channel_baseline(profile_url, baseline_report, data_dir=output_base)
+    print_ingestion_plan(
+        platform,
+        candidates,
+        fresh,
+        skipped,
+        baseline_report=baseline_report if use_baseline else None,
+    )
     for candidate in fresh:
         output = post_output_dir(output_base, platform, profile_url, candidate["post_id"])
         write_crawl_marker(
@@ -1285,7 +1584,8 @@ async def _crawl_single_target_with_client(client, platform, profile_url, histor
 async def crawl_targets_async(
     platform, profile_url, history_ids=None, limit=5, args=None, client_factory=DirectClient
 ):
-    limit = max(1, min(int(limit), 35 if platform == "tiktok" else 20))
+    max_allowed = max(50, baseline_max_videos())
+    limit = max(1, min(int(limit), min(60, max_allowed)))
     history = history_ids_from_env() if history_ids is None else set(history_ids)
     client = client_factory(platform, profile_url, args)
     try:
@@ -1334,7 +1634,8 @@ async def crawl_targets_batch_async(
             "consecutive_risk_failures": 0,
         }
 
-    capped_limit = max(1, min(int(limit), 35 if platform == "tiktok" else 20))
+    max_allowed = max(50, baseline_max_videos())
+    capped_limit = max(1, min(int(limit), min(60, max_allowed)))
     history = history_ids_from_env() if history_ids is None else set(history_ids)
     threshold = max(
         1, int(risk_threshold if risk_threshold is not None else risk_failure_threshold())

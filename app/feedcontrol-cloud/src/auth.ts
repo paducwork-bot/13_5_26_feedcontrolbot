@@ -6,28 +6,54 @@ export type AuthEnv = {
   REQUIRE_WEBHOOK_SECRET?: string;
 };
 
-export function constantTimeEqual(left: string, right: string): boolean {
+type SubtleWithTimingSafe = SubtleCrypto & {
+  timingSafeEqual?: (a: ArrayBuffer | ArrayBufferView, b: ArrayBuffer | ArrayBufferView) => boolean;
+};
+
+export async function constantTimeEqual(left: string, right: string): Promise<boolean> {
+  if (!left || !right) return false;
   const encoder = new TextEncoder();
-  const a = encoder.encode(left);
-  const b = encoder.encode(right);
-  const maxLen = Math.max(a.length, b.length);
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < maxLen; i++) {
-    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  const [digestA, digestB] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(left)),
+    crypto.subtle.digest("SHA-256", encoder.encode(right)),
+  ]);
+  const subtle = crypto.subtle as SubtleWithTimingSafe;
+  if (typeof subtle.timingSafeEqual === "function") {
+    return subtle.timingSafeEqual(digestA, digestB);
   }
-  return maxLen > 0 && diff === 0;
+  const a = new Uint8Array(digestA);
+  const b = new Uint8Array(digestB);
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+export function isConfiguredAdminId(
+  actualId: string | number | null | undefined,
+  expectedId: string | number | null | undefined,
+): boolean {
+  const expected = String(expectedId ?? "").trim();
+  const actual = String(actualId ?? "").trim();
+  return Boolean(expected && actual && actual === expected);
 }
 
 export function extractBearerToken(authHeader: string): string {
   return authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
 }
 
-export function assertInternalAuth(request: Request, env: Pick<AuthEnv, "INTERNAL_API_SECRET">) {
-  const expected = env.INTERNAL_API_SECRET || "";
+export async function assertInternalAuth(
+  request: Request,
+  env: Pick<AuthEnv, "INTERNAL_API_SECRET">,
+): Promise<boolean> {
+  const expected = (env.INTERNAL_API_SECRET || "").trim();
   if (!expected) return false;
   const headerSecret = request.headers.get("x-api-secret") || "";
   const bearer = extractBearerToken(request.headers.get("authorization") || "");
-  return constantTimeEqual(headerSecret, expected) || constantTimeEqual(bearer, expected);
+  return (
+    (await constantTimeEqual(headerSecret, expected)) || (await constantTimeEqual(bearer, expected))
+  );
 }
 
 export function isWebhookSecretRequired(env: Pick<AuthEnv, "REQUIRE_WEBHOOK_SECRET">): boolean {
@@ -38,10 +64,10 @@ export function isWebhookSecretRequired(env: Pick<AuthEnv, "REQUIRE_WEBHOOK_SECR
   );
 }
 
-export function assertWebhookAuth(
+export async function assertWebhookAuth(
   request: Request,
   env: Pick<AuthEnv, "WEBHOOK_SECRET" | "REQUIRE_WEBHOOK_SECRET">,
-): boolean {
+): Promise<boolean> {
   const expected = (env.WEBHOOK_SECRET || "").trim();
   if (!expected) {
     return !isWebhookSecretRequired(env);
@@ -53,7 +79,7 @@ export function assertWebhookAuth(
 export async function internalApiAuthMiddleware<
   E extends { Bindings: { INTERNAL_API_SECRET: string } },
 >(c: Context<E>, next: Next) {
-  if (!assertInternalAuth(c.req.raw, c.env)) {
+  if (!(await assertInternalAuth(c.req.raw, c.env))) {
     return c.json({ error: "unauthorized" }, 401);
   }
   await next();

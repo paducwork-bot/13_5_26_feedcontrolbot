@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import random
+import re
 import subprocess
 import tempfile
 import urllib.error
@@ -55,9 +56,16 @@ from feedcrawler.platform_guard import (
 from feedcrawler.platforms import direct_api
 from feedcrawler.platforms import youtube as yt
 from feedcrawler.warehouse import (
+    MEDIA_AUDIO_EXTENSIONS,
+    MEDIA_IMAGE_EXTENSIONS,
     MEDIA_VIDEO_EXTENSIONS,
+    _load_manifest,
+    _sync_manifest_to_db,
+    _write_json_atomic,
     connect_db,
+    ingest_post,
     init_warehouse,
+    probe_media,
     refresh_bundle_audio,
     replace_bundle_video,
     resolve_relpath,
@@ -1168,15 +1176,13 @@ def build_upgrade_report(root: Path, state: dict[str, Any]) -> dict[str, Any]:
     items_state = state.get("items") or {}
 
     with connect_db(root) as conn:
-        rows = conn.execute(
-            """
+        rows = conn.execute("""
             SELECT video_key, platform, post_id, post_url, width, height,
                    video_codec, audio_codec, has_audio_stream, has_extracted_audio
             FROM videos
             WHERE has_video = 1
             ORDER BY platform, video_key
-            """
-        ).fetchall()
+            """).fetchall()
 
     by_platform_res: dict[str, dict[str, int]] = {}
     below_720_videos: list[dict[str, Any]] = []
@@ -1445,6 +1451,547 @@ def main(argv: list[str] | None = None) -> int:
         sent_chunks = send_upgrade_telegram_summary(report)
         print(f"Telegram summary sent ({sent_chunks} message(s)).", flush=True)
     return 0
+
+
+_VOL_MAX_RE = re.compile(r"max_volume:\s*([-\d.]+)\s*dB")
+
+
+def probe_max_volume_db(path: Path, *, max_seconds: int = 20) -> float | None:
+    """Measure peak audio level in dB via ffmpeg volumedetect (<= -90 means digital silence)."""
+    if not path.is_file():
+        return None
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-t",
+            str(max_seconds),
+            "-i",
+            str(path),
+            "-af",
+            "volumedetect",
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=25,
+    )
+    match = _VOL_MAX_RE.search(proc.stderr or "")
+    return float(match.group(1)) if match else None
+
+
+def find_audio_repair_targets(
+    root: Path,
+    *,
+    platforms: tuple[str, ...] = ("douyin", "tiktok"),
+    video_keys: list[str] | None = None,
+    check_silent: bool = False,
+    include_album_audio: bool = True,
+) -> list[dict[str, Any]]:
+    """Find warehouse bundles broken by truncated /note/ albums or missing/silent audio."""
+    with connect_db(root) as conn:
+        if video_keys:
+            placeholders = ",".join("?" for _ in video_keys)
+            rows = conn.execute(
+                f"""
+                SELECT v.video_key, v.platform, v.post_id, v.bundle_relpath,
+                       v.profile_url, v.post_url, v.account_handle, v.has_video,
+                       v.has_audio_stream, v.source_status,
+                       (SELECT COUNT(*) FROM assets a
+                        WHERE a.video_key = v.video_key AND a.role = 'image') AS img_count,
+                       (SELECT COUNT(*) FROM assets a
+                        WHERE a.video_key = v.video_key AND a.role = 'live_video') AS live_count,
+                       (SELECT relpath FROM assets a
+                        WHERE a.video_key = v.video_key AND a.role = 'audio' LIMIT 1) AS aud_rel
+                FROM videos v
+                WHERE v.video_key IN ({placeholders})
+                ORDER BY v.platform, v.video_key
+                """,
+                tuple(video_keys),
+            ).fetchall()
+            explicit_targets: list[dict[str, Any]] = []
+            for r in rows:
+                row = dict(r)
+                post_url = str(row.get("post_url") or "")
+                is_note = "/note/" in post_url or "/photo/" in post_url
+                has_video = int(row.get("has_video") or 0)
+                has_album_media = (
+                    int(row.get("img_count") or 0) > 0 or int(row.get("live_count") or 0) > 0
+                )
+                if is_note and has_video == 1 and int(row.get("img_count") or 0) == 0:
+                    issue = "truncated_note_album"
+                elif has_video == 0 and has_album_media and not row.get("aud_rel"):
+                    issue = "missing_album_audio"
+                elif has_video == 1 and not int(row.get("has_audio_stream") or 0):
+                    issue = "no_audio_stream"
+                else:
+                    issue = "explicit"
+                row["issue"] = issue
+                explicit_targets.append(row)
+            return explicit_targets
+
+        placeholders = ",".join("?" for _ in platforms)
+        rows = conn.execute(
+            f"""
+            SELECT v.video_key, v.platform, v.post_id, v.bundle_relpath,
+                   v.profile_url, v.post_url, v.account_handle, v.has_video,
+                   v.has_audio_stream, v.source_status,
+                   (SELECT COUNT(*) FROM assets a
+                    WHERE a.video_key = v.video_key AND a.role = 'image') AS img_count,
+                   (SELECT COUNT(*) FROM assets a
+                    WHERE a.video_key = v.video_key AND a.role = 'live_video') AS live_count,
+                   (SELECT relpath FROM assets a
+                    WHERE a.video_key = v.video_key AND a.role = 'audio' LIMIT 1) AS aud_rel
+            FROM videos v
+            WHERE v.platform IN ({placeholders})
+              AND (
+                  v.has_video = 1
+                  OR (
+                      v.has_video = 0
+                      AND v.source_status NOT IN (
+                          'media_missing', 'missing_source_media', 'pruned_low_value'
+                      )
+                  )
+              )
+            ORDER BY v.platform, v.video_key
+            """,
+            tuple(platforms),
+        ).fetchall()
+
+    targets: list[dict[str, Any]] = []
+    for raw in rows:
+        row = dict(raw)
+        has_video = int(row.get("has_video") or 0)
+        if has_video == 1:
+            post_url = str(row.get("post_url") or "")
+            is_note = "/note/" in post_url or "/photo/" in post_url
+            if is_note and int(row.get("img_count") or 0) == 0:
+                row["issue"] = "truncated_note_album"
+                targets.append(row)
+            elif not int(row.get("has_audio_stream") or 0):
+                row["issue"] = "no_audio_stream"
+                targets.append(row)
+            elif check_silent and row.get("aud_rel"):
+                vol = probe_max_volume_db(resolve_relpath(root, row["aud_rel"]))
+                if vol is not None and vol <= -70.0:
+                    row["issue"] = "dead_silent_audio"
+                    row["max_volume_db"] = vol
+                    targets.append(row)
+        elif include_album_audio:
+            has_album_media = (
+                int(row.get("img_count") or 0) > 0 or int(row.get("live_count") or 0) > 0
+            )
+            if has_album_media and not row.get("aud_rel"):
+                manifest = _load_manifest(resolve_relpath(root, row["bundle_relpath"]))
+                if manifest.get("album_audio_repair_status") != "unavailable":
+                    row["issue"] = "missing_album_audio"
+                    targets.append(row)
+    return targets
+
+
+def _attach_album_audio_to_bundle(
+    root: Path,
+    bundle_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    platform: str,
+    post_id: str,
+    profile_url: str | None,
+    post_url: str | None,
+    account_handle: str | None,
+    audio_staging_dir: Path,
+    audio_max_db: float | None = None,
+) -> dict[str, Any]:
+    """Attach downloaded album background music to an existing photo/live-photo bundle."""
+    manifest.pop("album_audio_repair_status", None)
+    manifest["album_audio_repair"] = {
+        "status": "repaired",
+        "repaired_at": utc_now_iso(),
+        "audio_max_db": audio_max_db,
+    }
+    if manifest.get("audio_type") in {None, "", "unknown", "silent"}:
+        manifest["audio_type"] = "music_only"
+    manifest["updated_at"] = utc_now_iso()
+    _write_json_atomic(bundle_dir / "manifest.json", manifest)
+
+    return ingest_post(
+        warehouse_dir=root,
+        platform=platform,
+        post_id=post_id,
+        media_files=[],
+        staging_dir=audio_staging_dir,
+        profile_url=profile_url,
+        post_url=post_url,
+        account_handle=account_handle,
+        extract_audio=False,
+        move=False,
+    )
+
+
+def _replace_truncated_album_bundle(
+    root: Path,
+    bundle_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    platform: str,
+    post_id: str,
+    profile_url: str | None,
+    post_url: str | None,
+    account_handle: str | None,
+    dl_dir: Path,
+    dl_media: list[Path],
+    has_album_audio: bool,
+) -> dict[str, Any]:
+    """Replace a truncated single-video /note/ bundle with full album images, live clips & music."""
+    stale_roles = {"video", "audio", "subtitle", "transcript", "script", "lyrics_meta"}
+    kept_assets = []
+    for asset in manifest.get("assets", []):
+        if asset.get("role") in stale_roles:
+            resolve_relpath(root, asset["relpath"]).unlink(missing_ok=True)
+        else:
+            kept_assets.append(asset)
+    manifest["assets"] = kept_assets
+    manifest["transcripts"] = []
+    manifest["lyrics_status"] = None
+    manifest["has_vocals"] = None
+    manifest["song_title"] = None
+    manifest["song_artist"] = None
+    manifest["audio_type"] = "music_only" if has_album_audio else "silent"
+    manifest["updated_at"] = utc_now_iso()
+    _write_json_atomic(bundle_dir / "manifest.json", manifest)
+
+    return ingest_post(
+        warehouse_dir=root,
+        platform=platform,
+        post_id=post_id,
+        media_files=dl_media,
+        staging_dir=dl_dir,
+        profile_url=profile_url,
+        post_url=post_url,
+        account_handle=account_handle,
+        extract_audio=False,
+        move=False,
+    )
+
+
+async def _repair_platform_audio_async(
+    platform: str,
+    root: Path,
+    targets: list[dict[str, Any]],
+    *,
+    data_dir: Path,
+    dry_run: bool = False,
+    delay_min: float = 1.6,
+    delay_max: float = 3.0,
+) -> dict[str, Any]:
+    counts: Counter[str] = Counter()
+    items: list[dict[str, Any]] = []
+    if is_platform_in_cooldown(platform, data_dir=data_dir):
+        return {"counts": {"skipped_cooldown": len(targets)}, "items": items, "tripped": True}
+
+    origin = DEFAULT_PLATFORM_ORIGINS[platform]
+    debug_port = DEFAULT_PLATFORM_DEBUG_PORTS[platform]
+    chrome_bin = os.environ.get(
+        "CHROME_BIN", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    )
+    profile_dir = runner_chrome_profile_dir()
+
+    tripped = False
+    with shared_chrome_session(
+        platform,
+        profile_dir=profile_dir,
+        debug_port=debug_port,
+        start_url=origin,
+    ) as session_info:
+        active_port = session_info.get("port") or debug_port
+        args = SimpleNamespace(
+            profile=str(profile_dir),
+            debug_port=active_port,
+            chrome_bin=chrome_bin,
+            debug=False,
+        )
+        client = direct_api.DirectClient(platform, origin, args)
+        await client.open()
+        try:
+            for idx, target in enumerate(targets, start=1):
+                vk = str(target["video_key"])
+                post_id = str(target["post_id"])
+                bundle_dir = resolve_relpath(root, target["bundle_relpath"])
+                manifest = _load_manifest(bundle_dir)
+                profile_url = target.get("profile_url") or manifest.get("profile_url") or ""
+
+                if dry_run:
+                    counts["dry_run"] += 1
+                    items.append(
+                        {"video_key": vk, "issue": target.get("issue"), "status": "dry_run"}
+                    )
+                    continue
+
+                try:
+                    content = await client.content(post_id)
+                    if target.get("issue") == "missing_album_audio":
+                        with tempfile.TemporaryDirectory(
+                            prefix=f"repair-album-audio-{post_id}-"
+                        ) as tmp:
+                            dl_dir = Path(tmp)
+                            audio_path = await client.download_album_audio(content, dl_dir)
+                            if (
+                                audio_path is not None
+                                and audio_path.is_file()
+                                and audio_path.stat().st_size > 0
+                            ):
+                                audio_probe = probe_media(audio_path)
+                                if (audio_probe.get("ok") and not audio_probe.get("has_audio")) or (
+                                    not audio_probe.get("ok")
+                                    and audio_probe.get("error") != "ffprobe_missing"
+                                ):
+                                    counts["failed"] += 1
+                                    reason = str(audio_probe.get("error") or "corrupt_album_audio")
+                                    items.append(
+                                        {
+                                            "video_key": vk,
+                                            "status": "failed",
+                                            "error": reason,
+                                        }
+                                    )
+                                    print(
+                                        f"[{idx}/{len(targets)}] {vk} -> FAILED: {reason}",
+                                        flush=True,
+                                    )
+                                else:
+                                    vol = probe_max_volume_db(audio_path)
+                                    _attach_album_audio_to_bundle(
+                                        root,
+                                        bundle_dir,
+                                        manifest,
+                                        platform=platform,
+                                        post_id=post_id,
+                                        profile_url=profile_url,
+                                        post_url=target.get("post_url"),
+                                        account_handle=target.get("account_handle"),
+                                        audio_staging_dir=dl_dir,
+                                        audio_max_db=vol,
+                                    )
+                                    counts["repaired_album_audio"] += 1
+                                    items.append(
+                                        {
+                                            "video_key": vk,
+                                            "status": "repaired_album_audio",
+                                            "audio_file": audio_path.name,
+                                            "audio_max_db": vol,
+                                        }
+                                    )
+                                    print(
+                                        f"[{idx}/{len(targets)}] {vk} -> repaired_album_audio "
+                                        f"(audio={audio_path.name}, max={vol}dB)",
+                                        flush=True,
+                                    )
+                            else:
+                                manifest["album_audio_repair_status"] = "unavailable"
+                                manifest["updated_at"] = utc_now_iso()
+                                _write_json_atomic(bundle_dir / "manifest.json", manifest)
+                                counts["album_audio_unavailable"] += 1
+                                items.append(
+                                    {
+                                        "video_key": vk,
+                                        "status": "album_audio_unavailable",
+                                    }
+                                )
+                                print(
+                                    f"[{idx}/{len(targets)}] {vk} -> album_audio_unavailable",
+                                    flush=True,
+                                )
+                        record_platform_success(platform, data_dir=data_dir)
+                    else:
+                        with tempfile.TemporaryDirectory(prefix=f"repair-{post_id}-") as tmp:
+                            dl_dir = Path(tmp)
+                            direct_api.write_metadata(dl_dir, profile_url, content)
+                            names = await client.download(content, dl_dir)
+                            dl_media = [dl_dir / n for n in names if (dl_dir / n).is_file()]
+                            dl_images = [
+                                p for p in dl_media if p.suffix.lower() in MEDIA_IMAGE_EXTENSIONS
+                            ]
+                            dl_videos = [
+                                p for p in dl_media if p.suffix.lower() in MEDIA_VIDEO_EXTENSIONS
+                            ]
+                            dl_audios = [
+                                p
+                                for p in sorted(dl_dir.iterdir())
+                                if p.is_file() and p.suffix.lower() in MEDIA_AUDIO_EXTENSIONS
+                            ]
+
+                            if dl_images:
+                                _replace_truncated_album_bundle(
+                                    root,
+                                    bundle_dir,
+                                    manifest,
+                                    platform=platform,
+                                    post_id=post_id,
+                                    profile_url=profile_url,
+                                    post_url=target.get("post_url"),
+                                    account_handle=target.get("account_handle"),
+                                    dl_dir=dl_dir,
+                                    dl_media=dl_media,
+                                    has_album_audio=bool(dl_audios),
+                                )
+                                vol = probe_max_volume_db(dl_audios[0]) if dl_audios else None
+                                counts["repaired_album"] += 1
+                                items.append(
+                                    {
+                                        "video_key": vk,
+                                        "status": "repaired_album",
+                                        "images": len(dl_images),
+                                        "live_videos": len(dl_videos),
+                                        "audio_files": [p.name for p in dl_audios],
+                                        "audio_max_db": vol,
+                                    }
+                                )
+                                print(
+                                    f"[{idx}/{len(targets)}] {vk} -> repaired_album "
+                                    f"(imgs={len(dl_images)}, live={len(dl_videos)}, "
+                                    f"audio={[p.name for p in dl_audios]}, max={vol}dB)",
+                                    flush=True,
+                                )
+                            elif dl_videos:
+                                vid_path = dl_videos[0]
+                                q = probe_video_quality(vid_path)
+                                vol = (
+                                    probe_max_volume_db(vid_path)
+                                    if q and q.get("has_audio")
+                                    else None
+                                )
+                                if q and q.get("has_audio") and (vol is None or vol > -70.0):
+                                    updated_manifest = replace_bundle_video(
+                                        root,
+                                        bundle_dir,
+                                        vid_path,
+                                        delete_old_videos=True,
+                                        extract_audio=True,
+                                        allow_duration_change=True,
+                                        video_quality=q,
+                                        upgrade_note={
+                                            "source": "repair_audio",
+                                            "upgraded_at": utc_now_iso(),
+                                        },
+                                    )
+                                    updated_manifest["source_status"] = "complete"
+                                    updated_manifest["audio_type"] = "unknown"
+                                    updated_manifest["updated_at"] = utc_now_iso()
+                                    with connect_db(root) as conn:
+                                        _sync_manifest_to_db(conn, root, updated_manifest)
+                                        conn.commit()
+                                    _write_json_atomic(
+                                        bundle_dir / "manifest.json", updated_manifest
+                                    )
+                                    counts["repaired_video_audio"] += 1
+                                    items.append(
+                                        {
+                                            "video_key": vk,
+                                            "status": "repaired_video_audio",
+                                            "short_side": q.get("short_side"),
+                                            "audio_codec": q.get("audio_codec"),
+                                            "audio_max_db": vol,
+                                        }
+                                    )
+                                    print(
+                                        f"[{idx}/{len(targets)}] {vk} -> repaired_video_audio "
+                                        f"({q.get('short_side')}p, audio={q.get('audio_codec')}, "
+                                        f"max={vol}dB)",
+                                        flush=True,
+                                    )
+                                else:
+                                    counts["source_still_no_audio"] += 1
+                                    items.append(
+                                        {
+                                            "video_key": vk,
+                                            "status": "source_still_no_audio",
+                                            "quality": q,
+                                            "audio_max_db": vol,
+                                        }
+                                    )
+                                    print(
+                                        f"[{idx}/{len(targets)}] {vk} -> source_still_no_audio",
+                                        flush=True,
+                                    )
+                        record_platform_success(platform, data_dir=data_dir)
+                except Exception as exc:
+                    reason = direct_api.safe_error(exc)
+                    counts["failed"] += 1
+                    items.append({"video_key": vk, "status": "failed", "error": reason})
+                    print(f"[{idx}/{len(targets)}] {vk} -> FAILED: {reason}", flush=True)
+                    if is_waf_error(reason) or is_risk_error(reason):
+                        record_platform_risk_failure(platform, reason, data_dir=data_dir)
+                        tripped = True
+                        break
+
+                if idx < len(targets):
+                    await asyncio.sleep(random.uniform(delay_min, delay_max))
+        finally:
+            await client.close()
+
+    return {"counts": dict(counts), "items": items, "tripped": tripped}
+
+
+def repair_audio_bundles(
+    warehouse_dir: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    *,
+    platforms: tuple[str, ...] = ("douyin", "tiktok"),
+    video_keys: list[str] | None = None,
+    check_silent: bool = False,
+    dry_run: bool = False,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Re-crawl and repair truncated /note/ Live Photo albums and no-audio video bundles."""
+    resolved_data = runner_data_dir(data_dir)
+    root = init_warehouse(warehouse_dir=warehouse_dir, data_dir=resolved_data)
+    targets = find_audio_repair_targets(
+        root,
+        platforms=platforms,
+        video_keys=video_keys,
+        check_silent=check_silent,
+    )
+    if limit is not None:
+        targets = targets[:limit]
+
+    if dry_run or not targets:
+        return {
+            "dry_run": dry_run,
+            "selected": len(targets),
+            "targets": [
+                {
+                    "video_key": t["video_key"],
+                    "platform": t["platform"],
+                    "issue": t.get("issue"),
+                    "post_url": t.get("post_url"),
+                }
+                for t in targets
+            ],
+        }
+
+    by_platform: dict[str, list[dict[str, Any]]] = {}
+    for t in targets:
+        by_platform.setdefault(str(t["platform"]), []).append(t)
+
+    per_platform: dict[str, Any] = {}
+    for plat, plat_targets in by_platform.items():
+        per_platform[plat] = asyncio.run(
+            _repair_platform_audio_async(
+                plat,
+                root,
+                plat_targets,
+                data_dir=resolved_data,
+                dry_run=dry_run,
+            )
+        )
+    return {
+        "dry_run": dry_run,
+        "selected": len(targets),
+        "platforms": per_platform,
+    }
 
 
 if __name__ == "__main__":

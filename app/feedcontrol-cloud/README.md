@@ -107,12 +107,11 @@ Deploy to the development server only:
 npm run deploy
 ```
 
-Set the Telegram webhook (passing `secret_token` matching `WEBHOOK_SECRET`, and set `REQUIRE_WEBHOOK_SECRET=1` on deployed Workers):
+Set or re-sync the Telegram webhook secret (generates/reuses `WEBHOOK_SECRET` in `.dev.vars`, uploads it to Cloudflare, and updates Telegram `setWebhook` with `secret_token`; `npm run deploy` automatically checks this via `predeploy`/`postdeploy`):
 
 ```bash
-curl -X POST "https://api.telegram.org/bot$BOT_TOKEN/setWebhook" \
-  -H "content-type: application/json" \
-  -d "{\"url\":\"https://<worker-domain>/webhook\",\"secret_token\":\"$WEBHOOK_SECRET\"}"
+npm run webhook:sync
+npm run webhook:check
 ```
 
 For topic permission failures, see the

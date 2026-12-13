@@ -5,6 +5,7 @@ export interface PreloadWindowInput {
   active: number;
   settledActive: number;
   activeReady: boolean;
+  activeBuffering?: boolean;
   next1Ready: boolean;
   saveData: boolean;
 }
@@ -12,23 +13,20 @@ export interface PreloadWindowInput {
 /**
  * Computes the preload state for each slide in the vertical feed.
  *
- * Strategy:
- * - Active slide always plays immediately ("active").
- * - Previous slide (active - 1) stays mounted paused ("metadata") so swiping up is instant.
- * - Upcoming slides only begin preloading after scrolling settles AND the active video is ready
- *   (so background preloads never compete with the currently playing video's first frame):
- *     - active + 1: "auto" (pre-buffers initial ~2 MiB chunk + decodes first frame)
- *     - active + 2: "metadata" immediately, upgrades to "auto" once active + 1 is buffered
- *     - active + 3: "metadata" once active + 1 is buffered
- * - Data-saver / 2G connections restrict lookahead to active + 1 metadata only.
- * - Slides outside [active - 1, active + 3] unmount ("none") to cap decoder & memory usage.
+ * Lean, bufferbloat-free strategy:
+ * - Active slide always plays immediately ("active") with 100% of upload bandwidth.
+ * - Previous slide (active - 1) stays mounted paused ("metadata") so swiping back up is instant.
+ * - ONLY the single next slide (active + 1) preloads ("auto", or "metadata" on Save-Data) AFTER
+ *   scrolling settles AND the active video has a healthy buffer and is not rebuffering.
+ * - Slides at active + 2 and beyond stay unmounted ("none", poster thumbnails pre-warmed via Image)
+ *   to keep hardware HEVC decoders <= 3 and avoid background upload congestion.
  */
 export function resolveSlidePreloadMode({
   index,
   active,
   settledActive,
   activeReady,
-  next1Ready,
+  activeBuffering = false,
   saveData,
 }: PreloadWindowInput): SlidePreloadMode {
   if (index === active) return "active";
@@ -39,16 +37,12 @@ export function resolveSlidePreloadMode({
   // Wait until fling/rapid scrolling settles before kicking off forward preloads
   if (active !== settledActive) return "none";
 
-  // Never compete with the active video before it has buffered enough to play
-  if (!activeReady) return "none";
+  // Never compete with the active video while it is loading or rebuffering
+  if (!activeReady || activeBuffering) return "none";
 
-  if (saveData) {
-    return delta === 1 ? "metadata" : "none";
+  if (delta === 1) {
+    return saveData ? "metadata" : "auto";
   }
-
-  if (delta === 1) return "auto";
-  if (delta === 2) return next1Ready ? "auto" : "metadata";
-  if (delta === 3) return next1Ready ? "metadata" : "none";
 
   return "none";
 }

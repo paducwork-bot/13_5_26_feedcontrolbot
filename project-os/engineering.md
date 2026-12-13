@@ -7,7 +7,7 @@
 - Use TypeScript strict settings.
 - Use ES module syntax.
 - Follow Prettier config: double quotes, semicolons, trailing commas where applicable, print width 100.
-- Keep Hono route definitions in `app/feedcontrol-cloud/src/index.ts`, domain modules in `account-pools.ts` / `recommendations.ts` / `recommendations-parser.ts`, and shared Worker utilities in `auth.ts`, `telegram.ts`, and `urls.ts`.
+- Keep Hono route definitions in `app/feedcontrol-cloud/src/index.ts`, domain modules in `account-pools.ts` / `recommendations.ts` / `recommendations-parser.ts` / `weak-accounts.ts`, and shared Worker utilities in `auth.ts`, `telegram.ts`, and `urls.ts`.
 
 ### Python
 

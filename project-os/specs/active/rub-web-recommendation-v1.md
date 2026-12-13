@@ -29,6 +29,30 @@ warehouse video is automatically enriched via ASR + `auto_v3` LLM assessment.
 
 ## Target behavior
 
+```mermaid
+flowchart LR
+    subgraph Supply["Supply & Auto-Enrichment (Runner)"]
+        Ingest["Ingest Video"] --> Enrich["Audio → mlx-whisper ASR → auto_v3 LLM → Bayesian Engagement"]
+        Enrich --> WarehouseDB["warehouse.sqlite3 (Read-only for web)"]
+    end
+
+    subgraph ViewerLoop["Real-Time Viewer Loop (app/rub-web)"]
+        UI["rub-web Feed (Watch / Like / Save)"] -->|"Telemetry events"| Reward["Reward R (-1.0..+2.0)"]
+        Reward --> Affinity["Two-Speed Affinity (Session Mood + 14d EMA)"]
+        Affinity --> RecoDB["rub_reco.sqlite3 (Scoped by user_id)"]
+        RecoDB --> Ranker["4-Stage Ranker (70% Exploit / 20% Explore / 10% Fresh + Diversity)"]
+        WarehouseDB -->|"Candidate pool (RO)"| Ranker
+        Ranker -->|"Refresh slides active+2.."| UI
+    end
+
+    subgraph Ops["Local Dashboard (127.0.0.1:8787)"]
+        Dash["Viewer Profiles · Warehouse & Discovery · Runner Ops"]
+    end
+
+    RecoDB -.->|"Inspect & test switch"| Dash
+    WarehouseDB -.->|"Supply analytics"| Dash
+```
+
 1. **Separated profile architecture**:
    - **Viewer Profile (`rub_reco.sqlite3`)**: per-`user_id` behavioral state
      (watch history, likes, saves, two-speed feature affinities, active test

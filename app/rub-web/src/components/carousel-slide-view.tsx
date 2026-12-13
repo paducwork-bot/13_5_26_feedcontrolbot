@@ -9,6 +9,7 @@ export function CarouselSlideView({
   active,
   liveMotionActive,
   muted,
+  volume = 1,
   loopLive,
   onReady,
   onIntrinsicSize,
@@ -22,12 +23,14 @@ export function CarouselSlideView({
   active: boolean;
   liveMotionActive: boolean;
   muted: boolean;
+  volume?: number;
   loopLive: boolean;
   onReady?: () => void;
   onIntrinsicSize?: (width: number, height: number) => void;
   onLiveProgress?: (ratio: number) => void;
   onLiveEnded?: () => void;
 }) {
+  const imgRef = useRef<HTMLImageElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [liveReady, setLiveReady] = useState(false);
   const [liveError, setLiveError] = useState(false);
@@ -35,6 +38,15 @@ export function CarouselSlideView({
   const hasLiveClip = Boolean(slide.videoUrl);
   const shouldMountVideo = hasLiveClip && isNearby;
   const shouldPlayVideo = hasLiveClip && isCurrent && active && liveMotionActive && !liveError;
+
+  useEffect(() => {
+    if (!isCurrent) return;
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      onIntrinsicSize?.(img.naturalWidth, img.naturalHeight);
+      onReady?.();
+    }
+  }, [isCurrent, onIntrinsicSize, onReady, slide.imageUrl]);
 
   useEffect(() => {
     setLiveReady(false);
@@ -49,7 +61,7 @@ export function CarouselSlideView({
       el.removeAttribute("src");
       el.load();
     };
-  }, []);
+  }, [shouldMountVideo, slide.videoUrl]);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -68,19 +80,21 @@ export function CarouselSlideView({
     }
 
     el.muted = muted;
+    el.volume = Math.max(0, Math.min(1, volume));
     if (el.ended) {
       el.currentTime = 0;
     }
     void el.play().catch(() => {
       // Autoplay fallback: still photo remains cleanly visible
     });
-  }, [isCurrent, muted, shouldPlayVideo]);
+  }, [isCurrent, muted, shouldPlayVideo, volume]);
 
   useEffect(() => {
     const el = videoRef.current;
     if (!el || !shouldPlayVideo) return;
     el.muted = muted;
-  }, [muted, shouldPlayVideo]);
+    el.volume = Math.max(0, Math.min(1, volume));
+  }, [muted, shouldPlayVideo, volume]);
 
   const showLiveLayer = shouldPlayVideo && (liveReady || !slide.imageUrl);
 
@@ -100,6 +114,7 @@ export function CarouselSlideView({
       <div className="carousel-media-stage">
         {slide.imageUrl && isNearby && (
           <img
+            ref={imgRef}
             className="carousel-photo"
             src={slide.imageUrl}
             alt={`${title} — slide ${slide.index + 1}`}

@@ -11,10 +11,12 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
+from feedcrawler.channel_baseline import load_warehouse_video_ids
 from feedcrawler.config import RUNNER_ROOT, runner_chrome_profile_dir, runner_data_dir
 from feedcrawler.paths import profile_key_from_url, sanitize_path_part
 from feedcrawler.platform_guard import (
@@ -23,6 +25,7 @@ from feedcrawler.platform_guard import (
     cooldown_status,
     default_scan_limit,
     notify_platform_cooldown,
+    post_min_age_hours,
     record_crawl_cadence_results,
     record_platform_risk_failure,
     record_platform_success,
@@ -127,6 +130,8 @@ def build_crawl_plan(
         "cadence": {
             "enabled": apply_cadence and effective_cadence > 1,
             "cadence_days": effective_cadence,
+            "scan_limit": default_scan_limit(),
+            "min_post_age_hours": post_min_age_hours(),
             "total_active": len(active_targets),
             "due_count": len(due_targets),
             "deferred_count": len(deferred_targets),
@@ -739,7 +744,16 @@ def run_crawler_target(
     env["SOCIAL_PROFILE_URL"] = profile_url
     env["DATA_DIR"] = str(data_dir)
     env["TELEGRAM_SEND_MEDIA"] = "false"
-    env["CRAWLER_HISTORY_IDS"] = "\n".join(sorted(history))
+    env.pop("CRAWLER_HISTORY_IDS", None)
+    history_temp_path: Path | None = None
+    try:
+        fd, raw_tmp = tempfile.mkstemp(prefix="crawler_history_", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(sorted(history)))
+        history_temp_path = Path(raw_tmp)
+        env["CRAWLER_HISTORY_FILE"] = str(history_temp_path)
+    except OSError:
+        env["CRAWLER_HISTORY_IDS"] = "\n".join(sorted(history))
 
     if platform in {"tiktok", "douyin"} or timeout_seconds <= 0:
         hard_timeout = None
@@ -768,6 +782,9 @@ def run_crawler_target(
         record["timed_out"] = True
         record["returncode"] = 124
         record["error"] = f"Crawler hard-timeout after {hard_timeout} seconds"
+    finally:
+        if history_temp_path is not None:
+            history_temp_path.unlink(missing_ok=True)
 
     _populate_record_from_output(
         record, target, platform, index, stdout, stderr, history, report_dir
@@ -808,6 +825,10 @@ def execute_crawl_plan(
     run_dir.mkdir(parents=True, exist_ok=True)
     report_dir = data_path / "_crawl_reports"
     report_dir.mkdir(parents=True, exist_ok=True)
+
+    # Merge local Video Warehouse IDs into dedupe history so initial backfill videos
+    # (which bypass Telegram Sent_History) are never re-downloaded during 14-day tracking.
+    effective_history = set(history_ids or set()) | load_warehouse_video_ids(data_path)
 
     targets = plan_targets(plan, platform_filter=platform_filter)
     max_parallel = max(1, env_int("CRAWLER_MAX_PARALLEL", 1))
@@ -867,7 +888,7 @@ def execute_crawl_plan(
             run_direct_api_batch(
                 plat,
                 indexed_batch,
-                history_ids,
+                effective_history,
                 report_dir,
                 data_path,
                 timeout_seconds,
@@ -880,7 +901,7 @@ def execute_crawl_plan(
             records.append(
                 run_crawler_target(
                     target,
-                    history_ids,
+                    effective_history,
                     index,
                     debug_ports[index],
                     report_dir,
@@ -895,7 +916,7 @@ def execute_crawl_plan(
                 executor.submit(
                     run_crawler_target,
                     target,
-                    history_ids,
+                    effective_history,
                     index,
                     debug_ports[index],
                     report_dir,

@@ -5,6 +5,7 @@ import os
 import re
 import urllib.parse
 from collections.abc import Iterable
+from datetime import UTC, datetime
 
 from feedcrawler.paths import post_hash_id
 
@@ -35,6 +36,13 @@ def parse_history_ids(raw_value: str) -> set[str]:
 def history_ids_from_env(env: dict[str, str] | None = None) -> set[str]:
     source = env if env is not None else os.environ
     history: set[str] = set()
+    history_file = (source.get("CRAWLER_HISTORY_FILE") or "").strip()
+    if history_file:
+        try:
+            with open(history_file, encoding="utf-8") as fh:
+                history.update(parse_history_ids(fh.read()))
+        except OSError:
+            pass
     for name in HISTORY_ENV_NAMES:
         history.update(parse_history_ids(source.get(name, "")))
     return history
@@ -167,16 +175,59 @@ def history_has_candidate(
     return bool(candidate_history_keys(platform, candidate) & history)
 
 
+def _candidate_published_at_utc(platform: str, candidate: dict) -> datetime | None:
+    """Parse candidate publication timestamp (or decode TikTok 64-bit snowflake post_id)."""
+    raw = candidate.get("published_at")
+    if isinstance(raw, datetime):
+        return raw.astimezone(UTC) if raw.tzinfo else raw.replace(tzinfo=UTC)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 1_000_000_000:
+        try:
+            return datetime.fromtimestamp(float(raw), tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            if len(text) == 10 and text[4] == "-" and text[7] == "-":
+                return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=UTC)
+            parsed = datetime.fromisoformat(text)
+            return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        except ValueError:
+            pass
+    if (platform or "").strip().lower() == "tiktok":
+        pid = str(candidate.get("post_id") or "").strip()
+        if pid.isdigit():
+            try:
+                epoch_sec = int(pid) >> 32
+                if 1451606400 <= epoch_sec <= 2051222400:
+                    return datetime.fromtimestamp(epoch_sec, tz=UTC)
+            except (OverflowError, OSError, ValueError):
+                pass
+    return None
+
+
 def filter_new_candidates(
     platform: str,
     candidates: Iterable[dict | str],
     history_ids: Iterable[str] | None = None,
     limit: int = 5,
+    *,
+    min_post_age_hours: float = 0.0,
+    now: datetime | None = None,
 ) -> tuple[list[dict], list[dict]]:
     history = set(history_ids) if history_ids is not None else history_ids_from_env()
     seen_keys: set[str] = set()
     fresh: list[dict] = []
     skipped: list[dict] = []
+    history_skipped_count = 0
+    min_age = max(0.0, float(min_post_age_hours or 0.0))
+    ref_now = (
+        (now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC))
+        if now
+        else datetime.now(UTC)
+    )
 
     for raw_candidate in candidates:
         candidate = normalize_candidate(platform, raw_candidate)
@@ -189,11 +240,24 @@ def filter_new_candidates(
         seen_keys.add(str(identity))
         seen_keys.add(str(candidate.get("url")))
 
-        if len(fresh) + len(skipped) >= limit:
+        # Immature posts (< min_post_age_hours) on profile crawls are deferred without
+        # consuming the mature post limit and without being recorded in Sent_History.
+        if min_age > 0.0 and not candidate.get("is_single_post"):
+            pub_dt = _candidate_published_at_utc(platform, candidate)
+            if pub_dt is not None:
+                age_hours = (ref_now - pub_dt).total_seconds() / 3600.0
+                if 0.0 <= age_hours < min_age:
+                    candidate["skip_reason"] = "too_fresh"
+                    candidate["age_hours"] = round(age_hours, 2)
+                    skipped.append(candidate)
+                    continue
+
+        if len(fresh) + history_skipped_count >= limit:
             break
 
         if history_has_candidate(platform, candidate, history):
             candidate["skip_reason"] = "history"
+            history_skipped_count += 1
             skipped.append(candidate)
         else:
             fresh.append(candidate)
@@ -202,17 +266,69 @@ def filter_new_candidates(
 
 
 def print_ingestion_plan(
-    platform: str, candidates: list[dict], fresh: list[dict], skipped: list[dict]
+    platform: str,
+    candidates: list[dict],
+    fresh: list[dict],
+    skipped: list[dict],
+    *,
+    baseline_report: dict | None = None,
 ) -> None:
+    history_skipped = sum(1 for item in skipped if item.get("skip_reason", "history") == "history")
+    too_fresh_skipped = sum(1 for item in skipped if item.get("skip_reason") == "too_fresh")
+    below_baseline_skipped = sum(
+        1 for item in skipped if item.get("skip_reason") == "below_baseline"
+    )
+    ads_suspect_skipped = sum(
+        1 for item in skipped if item.get("skip_reason") == "disharmony_ads_suspect"
+    )
+    clickbait_skipped = sum(
+        1 for item in skipped if item.get("skip_reason") == "empty_reach_clickbait"
+    )
+    short_low_depth_skipped = sum(
+        1 for item in skipped if item.get("skip_reason") == "short_low_depth"
+    )
+    caption_triage_skipped = sum(
+        1 for item in skipped if item.get("skip_reason") == "caption_triage_skip"
+    )
+    outside_window_skipped = sum(
+        1 for item in skipped if item.get("skip_reason") == "outside_window"
+    )
     print("\n===== SCAN & DEDUPE =====\n")
     print(f"{platform}: scanned {len(candidates)} latest link(s).")
-    print(f"Skipped from history: {len(skipped)}")
+    if isinstance(baseline_report, dict) and baseline_report.get("baseline_available"):
+        metric = baseline_report.get("metric", "views")
+        med = baseline_report.get("baseline_median")
+        thresh = baseline_report.get("threshold")
+        ratio_pct = round(float(baseline_report.get("min_ratio") or 0.8) * 100)
+        sample_n = int(baseline_report.get("baseline_sample_count") or 0)
+        fallback_note = (
+            " (low-freq fallback)" if baseline_report.get("used_low_freq_fallback") else ""
+        )
+        print(
+            f"Channel baseline ({metric}, {sample_n} mature{fallback_note}): "
+            f"median={med}, threshold={thresh} ({ratio_pct}%)"
+        )
+    print(f"Skipped from history: {history_skipped}")
+    if too_fresh_skipped > 0:
+        print(f"Deferred too fresh (awaiting metric stability): {too_fresh_skipped}")
+    if below_baseline_skipped > 0:
+        print(f"Skipped below channel baseline (flop): {below_baseline_skipped}")
+    if ads_suspect_skipped > 0:
+        print(f"Skipped suspected paid-boost / ads disharmony: {ads_suspect_skipped}")
+    if clickbait_skipped > 0:
+        print(f"Skipped empty-reach clickbait: {clickbait_skipped}")
+    if short_low_depth_skipped > 0:
+        print(f"Skipped short low-depth clip: {short_low_depth_skipped}")
+    if caption_triage_skipped > 0:
+        print(f"Skipped by pre-download caption triage: {caption_triage_skipped}")
+    if outside_window_skipped > 0:
+        print(f"Skipped outside window: {outside_window_skipped}")
     print(f"To crawl in detail: {len(fresh)}")
     if not fresh:
         print("\n===== NO NEW TARGETS =====\n")
         print(
-            "All scanned links are already in Sent_History/Crawled_Links "
-            "or no valid links were found."
+            "All scanned links are already in Sent_History/Warehouse, below channel baseline, "
+            "still too fresh for metric stability, or no valid links were found."
         )
     if fresh:
         print("\n===== TARGET URLS =====\n")

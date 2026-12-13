@@ -33,7 +33,8 @@ root
 │   └── specs
 └── app
     ├── feedcontrol-cloud
-    └── feedcrawler-runner
+    ├── feedcrawler-runner
+    └── rub-web
 ```
 
 ## Environment Scope Notice
@@ -58,7 +59,7 @@ npm run typecheck
 npm run dev
 ```
 
-Local Python runner:
+Local Python runner & Control Center:
 
 ```bash
 cd app/feedcrawler-runner
@@ -66,6 +67,16 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 test -f .env || cp .env.example .env
 .venv/bin/python -m unittest discover -s tests
+.venv/bin/python tools/dashboard_server.py   # Local Control Center (127.0.0.1:8787)
+```
+
+Self-hosted Warehouse Viewer (`app/rub-web`):
+
+```bash
+cd app/rub-web
+npm install
+npm run typecheck && npm test && npm run build
+npm run start                                # Serves on 127.0.0.1:3220
 ```
 
 The `.dev.vars` and `.env` files must contain development-only values. Do not commit secret values.

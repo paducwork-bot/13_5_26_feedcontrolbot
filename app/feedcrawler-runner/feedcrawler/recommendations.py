@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -11,12 +12,24 @@ import shutil
 import unicodedata
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
 
-import httpx
-
 from feedcrawler.account_sample_sender import send_account_sample_posts
+from feedcrawler.discovery_ai import (
+    DEFAULT_DISCOVERY_LOW_WEIGHT_LANGUAGES,
+    DEFAULT_DISCOVERY_SPOKEN_LANGUAGES,
+    MAX_DISCOVERY_QUERIES_PER_PLATFORM,
+    allocate_platform_language_slots,
+    call_recommendation_llm,
+    is_recommendation_llm_available,
+    load_recent_discovery_queries,
+    plan_ai_discovery_queries,
+    plan_wave2_pivot_queries,
+    record_discovery_queries,
+    resolve_allowed_spoken_languages,
+)
 from feedcrawler.taste_profile import extract_handle_key, normalize_account_url
 
 LOGGER = logging.getLogger(__name__)
@@ -25,10 +38,289 @@ MAX_QUERIES_PER_PLATFORM = 4
 MAX_SEARCH_RESULTS_PER_QUERY = 20
 MAX_LLM_PRELIM_CANDIDATES = 30
 MAX_DEEP_CANDIDATES = 6
+MAX_STRICT_DISCOVERY_DEEP_CANDIDATES = 12
 MAX_FINAL_RECOMMENDATIONS = 5
-DEFAULT_LEASE_SECONDS = 300
+DEFAULT_LEASE_SECONDS = 720
 MAX_PRELIM_NEGATIVE_PENALTY = 0.6
 MAX_SOFT_NEGATIVE_PENALTY = 1.2
+
+DEFAULT_DISCOVERY_MIN_PEAK_LIKES = 100_000
+DEFAULT_DISCOVERY_MIN_VIRAL_VIDEOS = 1
+DEFAULT_DISCOVERY_MIN_P2_CONSISTENCY = 85.0
+DEFAULT_DISCOVERY_MIN_FOLLOWERS_BY_PLATFORM: dict[str, int] = {
+    "tiktok": 100_000,
+    "douyin": 100_000,
+    "youtube": 50_000,
+    "bilibili": 50_000,
+}
+
+DEFAULT_DISCOVERY_RAW_QUERY = (
+    "Chỉ tìm kênh giáo dục & chia sẻ kiến thức chất lượng cao (tri thức tổng hợp, đạo đức, "
+    "tâm lý học, phật giáo, tâm linh, thí nghiệm, giải thích cơ chế, địa lý, hóa học, công nghệ) "
+    "đa ngôn ngữ (ưu tiên tiếng Trung, Anh, Đức, Hàn, Nhật, Tây Ban Nha; "
+    "tiếng Việt tỷ trọng thấp); "
+    "hạn chế tối đa giải trí, nhảy, hát; yêu cầu có video trên 100K tim, follower cao "
+    "và điểm đồng đều P2 trên 85/100"
+)
+
+KNOWLEDGE_TOPIC_PREFIXES: tuple[str, ...] = (
+    "science-",
+    "knowledge-",
+    "technology-",
+    "tech-",
+    "education-",
+    "psychology-",
+    "values-",
+    "faith-",
+    "culture-",
+)
+
+KNOWLEDGE_TOPIC_IDS: frozenset[str] = frozenset(
+    {
+        "growth-personal-development",
+        "growth-mindfulness",
+        "growth-meditation",
+        "growth-spirituality",
+        "society-religion",
+        "society-spirituality",
+        "society-law",
+        "society-social-issues",
+        "health-medical-education",
+        "health-mental-health",
+        "health-general",
+        "health-nutrition",
+        "health-sleep",
+        "finance-macro-economy",
+        "finance-financial-literacy",
+        "finance-investing",
+        "finance-personal-finance",
+        "finance-accounting",
+        "finance-tax",
+        "news-economy",
+        "news-technology-news",
+        "news-international-news",
+        "news-politics",
+        "business-business-strategy",
+        "business-startups",
+        "business-leadership",
+        "career-communication",
+        "career-productivity",
+        "career-public-speaking",
+        "career-negotiation",
+        "industry-healthcare",
+        "industry-education",
+        "industry-technology",
+        "industry-finance",
+        "industry-energy",
+        "industry-manufacturing",
+        "industry-transportation",
+        "nature-wildlife",
+    }
+)
+
+ENTERTAINMENT_BLOCKED_PREFIXES: tuple[str, ...] = (
+    "entertainment-",
+    "gaming-",
+    "personal-",
+    "beauty-",
+    "fashion-",
+    "shopping-",
+    "mature-",
+    "pets-",
+)
+
+ENTERTAINMENT_BLOCKED_IDS: frozenset[str] = frozenset(
+    {
+        "news-entertainment-news",
+        "lifestyle-daily-life",
+        "lifestyle-luxury-life",
+        "hobby-magic",
+        "hobby-toys",
+        "hobby-lego",
+        "hobby-collectibles",
+        "sports-football",
+        "sports-basketball",
+        "sports-volleyball",
+        "sports-tennis",
+        "sports-badminton",
+        "sports-table-tennis",
+        "sports-boxing",
+        "sports-martial-arts",
+        "sports-swimming",
+        "sports-cycling",
+        "sports-running",
+        "sports-golf",
+        "sports-fitness-sports",
+        "sports-sports-news",
+    }
+)
+
+ENTERTAINMENT_NOISE_PATTERN = re.compile(
+    r"(?:"
+    r"\b(?:dance|dancing|dancer|choreography|dance\s*cover|dance\s*challenge|"
+    r"singing|singer|song\s*cover|cover\s*song|vocal\s*cover|karaoke|lip\s*sync|lipsync|"
+    r"music\s*video|dj\s*remix|fancam|idol|kpop|cpop|vpop|"
+    r"comedy|comedian|skit|skits|prank|pranks|meme|memes|funny\s*clips?|reaction\s*video|"
+    r"celebrity\s*gossip|mukbang|asmr\s*eating|"
+    r"tanzen|tanz|gesang|lustig|streich|komodie|"
+    r"baile|bailando|cantando|comedia|broma|bromas|chiste|chistes|reaccion|"
+    r"nhay\s*mua|nhay\s*cover|nhay\s*trend|vu\s*dao|bien\s*hinh|"
+    r"ca\s*hat|hat\s*live|hat\s*nhep|cover\s*bai\s*hat|nhac\s*remix|nhac\s*chill|"
+    r"tau\s*hai|hai\s*huoc|tieu\s*pham|choi\s*kham|drama\s*showbiz|hong\s*bien|boc\s*phot|"
+    r"clip\s*hai|giai\s*tri)\b"
+    r"|(?:跳舞|舞蹈|宅舞|街舞|翻跳|变装|唱歌|翻唱|歌单|音乐分享|音乐推荐|对口型|女团|男团|爱豆|"
+    r"搞笑|段子|整蛊|沙雕|娱乐八卦|吃播|颜值博主|"
+    r"댄스|커버댄스|노래방|먹방|개그|코미디|아이돌|몰래카메라|"
+    r"ダンス|踊ってみた|歌ってみた|お笑い|ドッキリ|アイドル|大食い)"
+    r")",
+    re.IGNORECASE,
+)
+
+KNOWLEDGE_POSITIVE_PATTERN = re.compile(
+    r"(?:"
+    r"\b(?:science|physics|chemistry|biology|geography|geopolitics|psychology|philosophy|"
+    r"ethics|buddhism|dharma|mindfulness|spirituality|meditation|experiment|experiments|"
+    r"mechanism|how\s+it\s+works|how\s+things\s+work|explainer|explained|documentary|"
+    r"engineering|technology|artificial\s+intelligence|history|education|neuroscience|"
+    r"wissenschaft|physik|chemie|biologie|psychologie|philosophie|ethik|geographie|geopolitik|"
+    r"erdkunde|technik|technologie|informatik|experimente|funktionsweise|erklart|wissen|doku|"
+    r"buddhismus|achtsamkeit|weisheit|"
+    r"ciencia|fisica|quimica|biologia|psicologia|filosofia|etica|geografia|geopolitica|"
+    r"tecnologia|ingenieria|experimento|experimentos|mecanismo|explicado|explicacion|"
+    r"conocimiento|historia|budismo|sabiduria|documental|"
+    r"kien\s*thuc|khoa\s*hoc|dao\s*duc|tam\s*ly\s*hoc|phat\s*giao|tam\s*linh|thien\s*dinh|"
+    r"thi\s*nghiem|giai\s*thich|co\s*che|dia\s*ly|hoa\s*hoc|vat\s*ly|cong\s*nghe|triet\s*hoc|"
+    r"lich\s*su|tai\s*sao|nguyen\s*ly)\b"
+    r"|(?:科普|涨知识|科学实验|原理|机械原理|化学实验|化学|物理|地理|世界地理|人文地理|"
+    r"心理学|认知|哲学|道德|伦理|佛学|佛法|禅修|修行|科技|人工智能|硬核|冷知识|百科|历史|"
+    r"과학|물리|화학|생물|심리학|철학|윤리|지리|지정학|기술|인공지능|실험|원리|지식|교양|역사|불교|명상|설명|"
+    r"科学|物理|化学|生物|心理学|哲学|倫理|地理|地政学|技術|工学|実験|仕組み|解説|知識|教養|歴史|仏教|雑学)"
+    r")",
+    re.IGNORECASE,
+)
+
+# Multi-pillar multilingual knowledge query bank covering every core discovery theme
+# across Chinese, English, German, Korean, Japanese, Spanish, and low-weight Vietnamese.
+DISCOVERY_KNOWLEDGE_PILLARS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "experiments_mechanisms",
+        "global": [
+            "science experiments how things work explained",
+            "engineering mechanism explained",
+        ],
+        "cn": ["科学实验 原理解析 科普", "机械原理 结构 科普"],
+        "by_lang": {
+            "en": ["science experiments how things work", "engineering mechanism explained"],
+            "de": ["Wissenschaft Experimente einfach erklärt", "Technik Funktionsweise erklärt"],
+            "ko": ["과학 실험 원리 설명", "기계 원리 과학 지식"],
+            "ja": ["科学実験 仕組み 解説", "機械 仕組み 科学解説"],
+            "es": ["experimentos ciencia explicado", "cómo funciona mecanismo ingeniería"],
+            "vi": ["thí nghiệm khoa học giải thích cơ chế", "giải thích nguyên lý hoạt động"],
+        },
+    },
+    {
+        "id": "psychology",
+        "global": [
+            "psychology human behavior explained",
+            "cognitive bias psychology science",
+        ],
+        "cn": ["心理学 行为心理 深度解析", "认知心理学 科普 干货"],
+        "by_lang": {
+            "en": ["psychology human behavior explained", "cognitive bias psychology science"],
+            "de": ["Psychologie einfach erklärt", "Verhaltenspsychologie Wissen"],
+            "ko": ["심리학 인간 행동 원리", "인지 심리학 교양 지식"],
+            "ja": ["心理学 行動心理 解説", "認知心理学 科学 解説"],
+            "es": [
+                "psicología comportamiento humano explicado",
+                "sesgos cognitivos psicología ciencia",
+            ],
+            "vi": ["tâm lý học hành vi giải thích", "tâm lý học con người kiến thức"],
+        },
+    },
+    {
+        "id": "ethics_buddhism_spirituality",
+        "global": [
+            "buddhism philosophy ethics mindfulness explained",
+            "mindfulness moral philosophy explained",
+        ],
+        "cn": ["佛学 禅修 哲学 人生智慧", "道德 伦理 哲学 深度思考"],
+        "by_lang": {
+            "en": ["buddhism ethics philosophy wisdom", "mindfulness moral philosophy explained"],
+            "de": ["Philosophie Ethik einfach erklärt", "Buddhismus Achtsamkeit Weisheit"],
+            "ko": ["철학 윤리 인문학 교양", "불교 명상 철학 지혜 설명"],
+            "ja": ["哲学 倫理 わかりやすく解説", "仏教 哲学 教養 解説"],
+            "es": ["filosofía ética explicada", "budismo filosofía sabiduría explicado"],
+            "vi": ["phật giáo đạo đức triết lý sống", "tâm linh thiền định chánh niệm"],
+        },
+    },
+    {
+        "id": "chemistry",
+        "global": [
+            "chemistry experiments reactions explained",
+            "chemistry lab science explained",
+        ],
+        "cn": ["化学实验 化学反应 科普", "硬核化学 趣味实验 原理"],
+        "by_lang": {
+            "en": ["chemistry experiments reactions explained", "chemistry lab science explained"],
+            "de": ["Chemie Experimente erklärt", "Chemie einfach erklärt"],
+            "ko": ["화학 실험 반응 원리", "재미있는 화학 과학 설명"],
+            "ja": ["化学実験 反応 解説", "化学 科学 わかりやすく解説"],
+            "es": ["experimentos química reacciones explicado", "química ciencia explicación"],
+            "vi": ["thí nghiệm hóa học thú vị", "hóa học giải thích hiện tượng"],
+        },
+    },
+    {
+        "id": "geography",
+        "global": [
+            "geography geopolitics world facts explained",
+            "world geography earth science facts",
+        ],
+        "cn": ["世界地理 人文地理 科普", "地理 地缘政治 深度解析"],
+        "by_lang": {
+            "en": ["geography geopolitics explained", "world geography earth science facts"],
+            "de": ["Geographie Geopolitik erklärt", "Erdkunde Wissen einfach erklärt"],
+            "ko": ["세계 지리 지정학 지식", "지리 역사 교양 설명"],
+            "ja": ["世界地理 地政学 解説", "地理 歴史 雑学 解説"],
+            "es": ["geografía geopolítica explicado", "geografía mundial historia documental"],
+            "vi": ["địa lý thế giới kiến thức thú vị", "địa chính trị địa lý giải thích"],
+        },
+    },
+    {
+        "id": "technology",
+        "global": [
+            "technology engineering AI how it works",
+            "AI computer science explained",
+        ],
+        "cn": ["硬核科技 人工智能 原理解析", "科技 科普 技术原理 讲解"],
+        "by_lang": {
+            "en": ["technology engineering explained", "AI computer science explained"],
+            "de": ["Technologie KI einfach erklärt", "Informatik Technik Wissen"],
+            "ko": ["인공지능 기술 원리 설명", "IT 공학 과학 지식"],
+            "ja": ["最新技術 工学 仕組み 解説", "AI コンピュータ 科学 解説"],
+            "es": [
+                "tecnología ingeniería explicado",
+                "inteligencia artificial ciencia explicación",
+            ],
+            "vi": ["công nghệ AI giải thích dễ hiểu", "cơ chế hoạt động công nghệ"],
+        },
+    },
+    {
+        "id": "general_knowledge",
+        "global": [
+            "science general knowledge explainer documentary",
+            "how the world works science explainer",
+        ],
+        "cn": ["硬核科普 涨知识 万物原理", "百科 科普 冷知识 深度讲解"],
+        "by_lang": {
+            "en": ["how the world works science explainer", "fascinating science facts explained"],
+            "de": ["Wissen einfach erklärt Doku", "Wissenschaft Fakten erklärt"],
+            "ko": ["과학 교양 잡학 지식 설명", "세상의 원리 과학 지식"],
+            "ja": ["科学 雑学 教養 解説", "世の中の仕組み 科学解説"],
+            "es": ["ciencia conocimiento general documental", "curiosidades ciencia explicado"],
+            "vi": ["kiến thức thú vị giải thích mọi thứ", "khoa học thường thức giải thích"],
+        },
+    },
+)
 
 HIGH_REACH_PATTERN = re.compile(
     r"\b("
@@ -307,7 +599,238 @@ UNVERIFIED_FIELD_VI_LABELS = {
     "format": "định dạng bài đăng",
     "exclude_no_music_only": "lời nói trong video",
     "exclude_no_dubbing": "giọng thật / không lồng tiếng",
+    "min_peak_likes": "đỉnh tim tối thiểu trên video",
+    "min_followers": "ngưỡng follower tối thiểu",
+    "min_p2_consistency": "điểm đồng đều tương tác P2",
 }
+
+
+def discovery_min_peak_likes() -> int:
+    raw = os.environ.get("DISCOVERY_MIN_PEAK_LIKES", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return DEFAULT_DISCOVERY_MIN_PEAK_LIKES
+
+
+def discovery_min_p2_consistency() -> float:
+    raw = os.environ.get("DISCOVERY_MIN_P2_CONSISTENCY", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if 0.0 < val < 100.0:
+                return round(val, 2)
+        except ValueError:
+            pass
+    return DEFAULT_DISCOVERY_MIN_P2_CONSISTENCY
+
+
+def discovery_min_followers_by_platform() -> dict[str, int]:
+    defaults = dict(DEFAULT_DISCOVERY_MIN_FOLLOWERS_BY_PLATFORM)
+    for plat in list(defaults.keys()):
+        raw = os.environ.get(f"DISCOVERY_MIN_FOLLOWERS_{plat.upper()}", "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            defaults[plat] = int(raw)
+    return defaults
+
+
+def is_knowledge_topic(topic_id: str | None) -> bool:
+    tid = str(topic_id or "").strip().lower()
+    if not tid:
+        return False
+    return tid in KNOWLEDGE_TOPIC_IDS or any(tid.startswith(p) for p in KNOWLEDGE_TOPIC_PREFIXES)
+
+
+def is_blocked_entertainment_topic(topic_id: str | None) -> bool:
+    tid = str(topic_id or "").strip().lower()
+    if not tid:
+        return False
+    return tid in ENTERTAINMENT_BLOCKED_IDS or any(
+        tid.startswith(p) for p in ENTERTAINMENT_BLOCKED_PREFIXES
+    )
+
+
+def _is_knowledge_guard_active(constraints: dict[str, Any]) -> bool:
+    excludes = set(constraints.get("exclude_traits") or [])
+    return bool(constraints.get("knowledge_only")) or "no_entertainment" in excludes
+
+
+def _required_min_peak_likes(constraints: dict[str, Any]) -> int | None:
+    val = _safe_nonneg_int(constraints.get("min_peak_likes"))
+    return val if val and val > 0 else None
+
+
+def _required_min_followers(constraints: dict[str, Any], platform: str | None) -> int | None:
+    explicit = _safe_nonneg_int(constraints.get("min_followers"))
+    if explicit and explicit > 0:
+        return explicit
+    by_plat = constraints.get("min_followers_by_platform")
+    if isinstance(by_plat, dict):
+        plat = str(platform or "").strip().lower()
+        val = _safe_nonneg_int(by_plat.get(plat))
+        if val and val > 0:
+            return val
+    return None
+
+
+def _required_min_p2_consistency(constraints: dict[str, Any]) -> float | None:
+    raw = constraints.get("min_p2_consistency")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(val) and 0.0 < val < 100.0:
+        return round(val, 2)
+    return None
+
+
+def _has_entertainment_noise(raw_text: str | None) -> bool:
+    raw = str(raw_text or "")
+    if not raw.strip():
+        return False
+    return bool(
+        ENTERTAINMENT_NOISE_PATTERN.search(raw)
+        or ENTERTAINMENT_NOISE_PATTERN.search(fold_text(raw))
+    )
+
+
+def _has_knowledge_signal(raw_text: str | None) -> bool:
+    raw = str(raw_text or "")
+    if not raw.strip():
+        return False
+    return bool(
+        KNOWLEDGE_POSITIVE_PATTERN.search(raw) or KNOWLEDGE_POSITIVE_PATTERN.search(fold_text(raw))
+    )
+
+
+def apply_discovery_quality_policy(
+    req: dict[str, Any],
+) -> tuple[dict[str, Any], str, bool]:
+    """Enforce high-quality knowledge-only defaults for scheduled /discovery requests.
+
+    Manual /find_new requests keep user-specified constraints without adding discovery gates.
+    Returns ``(effective_constraints, effective_raw_query, strict_quality_metrics)``.
+    """
+    is_discovery = str(req.get("request_source") or "manual").strip().lower() == "discovery"
+    raw_query = str(req.get("raw_query") or "").strip()
+    constraints = dict(req.get("parsed_constraints") or {})
+    if not is_discovery:
+        return constraints, raw_query, False
+
+    excludes = list(dict.fromkeys([*(constraints.get("exclude_traits") or []), "no_entertainment"]))
+    constraints["exclude_traits"] = excludes
+    constraints["knowledge_only"] = True
+
+    if not resolve_allowed_spoken_languages(constraints):
+        constraints["spoken_languages"] = list(DEFAULT_DISCOVERY_SPOKEN_LANGUAGES)
+        constraints["low_weight_languages"] = list(DEFAULT_DISCOVERY_LOW_WEIGHT_LANGUAGES)
+
+    if _required_min_peak_likes(constraints) is None:
+        constraints["min_peak_likes"] = discovery_min_peak_likes()
+
+    if _safe_nonneg_int(constraints.get("min_followers")) in (None, 0):
+        existing_map = constraints.get("min_followers_by_platform")
+        merged_map = discovery_min_followers_by_platform()
+        if isinstance(existing_map, dict):
+            for plat, val in existing_map.items():
+                parsed = _safe_nonneg_int(val)
+                if parsed and parsed > 0:
+                    merged_map[str(plat).strip().lower()] = parsed
+        constraints["min_followers_by_platform"] = merged_map
+
+    if _required_min_p2_consistency(constraints) is None:
+        constraints["min_p2_consistency"] = discovery_min_p2_consistency()
+
+    if not raw_query:
+        raw_query = DEFAULT_DISCOVERY_RAW_QUERY
+
+    return constraints, raw_query, True
+
+
+def sanitize_taste_profile_for_constraints(
+    taste_profile: dict[str, Any],
+    constraints: dict[str, Any],
+) -> dict[str, Any]:
+    """Strip entertainment/non-knowledge signals from taste_profile under knowledge guard."""
+    if not _is_knowledge_guard_active(constraints) or not isinstance(taste_profile, dict):
+        return taste_profile
+
+    stats = taste_profile.get("deterministic_stats")
+    sanitized_stats = dict(stats) if isinstance(stats, dict) else {}
+    raw_topics = sanitized_stats.get("topics")
+    if isinstance(raw_topics, dict):
+        sanitized_stats["topics"] = {
+            tid: weight
+            for tid, weight in raw_topics.items()
+            if not is_blocked_entertainment_topic(tid) and is_knowledge_topic(tid)
+        }
+    raw_styles = sanitized_stats.get("style_summaries")
+    if isinstance(raw_styles, list):
+        sanitized_stats["style_summaries"] = [
+            s
+            for s in raw_styles
+            if isinstance(s, str) and (not _has_entertainment_noise(s) or _has_knowledge_signal(s))
+        ]
+
+    summary = taste_profile.get("profile_summary")
+    sanitized_summary = dict(summary) if isinstance(summary, dict) else {}
+    pref_topics = sanitized_summary.get("preferred_topics")
+    if isinstance(pref_topics, list):
+        sanitized_summary["preferred_topics"] = [
+            tid
+            for tid in pref_topics
+            if not is_blocked_entertainment_topic(tid) and is_knowledge_topic(tid)
+        ]
+
+    return {
+        **taste_profile,
+        "deterministic_stats": sanitized_stats,
+        "profile_summary": sanitized_summary,
+    }
+
+
+def _select_discovery_knowledge_queries(
+    platform: str,
+    spoken: str,
+    *,
+    constraints: dict[str, Any] | None = None,
+    seed_key: str = "",
+    max_queries: int = MAX_QUERIES_PER_PLATFORM,
+) -> list[str]:
+    """Rotate across curated knowledge pillars and target languages (zh/en/de/ko/ja/es + vi)."""
+    is_cn_platform = platform in {"douyin", "bilibili"}
+    target_count = max(1, int(max_queries))
+    day_seed = seed_key or datetime.now(UTC).strftime("%Y-%m-%d")
+    digest = hashlib.sha256(f"{day_seed}:{platform}".encode()).digest()
+    offset = int.from_bytes(digest[:4], "big") % len(DISCOVERY_KNOWLEDGE_PILLARS)
+    ordered = DISCOVERY_KNOWLEDGE_PILLARS[offset:] + DISCOVERY_KNOWLEDGE_PILLARS[:offset]
+
+    eff_constraints = dict(constraints or {})
+    if spoken and not resolve_allowed_spoken_languages(eff_constraints):
+        eff_constraints["spoken_language"] = spoken
+    if "knowledge_only" not in eff_constraints:
+        eff_constraints["knowledge_only"] = True
+    lang_slots = allocate_platform_language_slots(
+        platform,
+        eff_constraints,
+        num_slots=target_count,
+        seed_key=day_seed,
+    )
+
+    queries: list[str] = []
+    for idx in range(target_count):
+        pillar = ordered[idx % len(ordered)]
+        slot_lang = lang_slots[idx] if idx < len(lang_slots) else spoken
+        if is_cn_platform or slot_lang == "zh":
+            choices = pillar["cn"]
+        elif slot_lang and slot_lang in pillar.get("by_lang", {}):
+            choices = pillar["by_lang"][slot_lang]
+        else:
+            choices = pillar["global"]
+        pick_idx = digest[(4 + idx) % len(digest)] % len(choices)
+        queries.append(choices[pick_idx])
+    return list(dict.fromkeys(q.strip()[:120] for q in queries if q.strip()))[:target_count]
 
 
 def fold_text(value: str | None) -> str:
@@ -342,15 +865,18 @@ def detect_text_language(text: str | None) -> str | None:
     cyrillic = len(re.findall(r"[\u0400-\u04ff]", cleaned))
     if cyrillic >= 4:
         return "ru"
-    viet_chars = len(
+    # Uniquely Vietnamese characters (exclude plain á/é/í/ó/ú/à/è/ì/ò/ù shared with Spanish/French).
+    viet_unique = len(
         re.findall(
-            r"[ăâêôơưđĂÂÊÔƠƯĐàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]", cleaned
+            r"[ăâêôơưđĂÂÊÔƠƯĐảãạằắẳẵặầấẩẫậẻẽẹềếểễệỉĩịỏõọồốổỗộờớởỡợủũụừứửữựỳỷỹỵ"
+            r"ẢÃẠẰẮẲẴẶẦẤẨẪẬẺẼẸỀẾỂỄỆỈĨỊỎÕỌỒỐỔỖỘỜỚỞỠỢỦŨỤỪỨỬỮỰỲỶỸỴ]",
+            cleaned,
         )
     )
-    if viet_chars >= 3:
+    if viet_unique >= 2:
         return "vi"
 
-    # Distinctive Latin stopwords / umlauts for short transcripts.
+    # Distinctive Latin stopwords / diacritics for short transcripts.
     tokens = re.findall(r"[a-z]+", fold_text(cleaned))
     if len(tokens) >= 3:
         scores: dict[str, int] = {}
@@ -358,6 +884,8 @@ def detect_text_language(text: str | None) -> str | None:
             scores[lang_code] = sum(1 for tok in tokens if tok in stops)
         if re.search(r"[äöüßÄÖÜ]", cleaned):
             scores["de"] = scores.get("de", 0) + 2
+        if re.search(r"[ñÑ¿¡]", cleaned):
+            scores["es"] = scores.get("es", 0) + 2
         best_lang, best_score = max(scores.items(), key=lambda kv: kv[1])
         second_score = sorted(scores.values(), reverse=True)[1]
         if best_score >= 2 and best_score >= second_score + 1:
@@ -453,6 +981,9 @@ def _deterministic_queries_for_platform(
     constraints: dict[str, Any],
     mode: str,
     taste_profile: dict[str, Any],
+    *,
+    seed_key: str = "",
+    max_queries: int = MAX_QUERIES_PER_PLATFORM,
 ) -> list[str]:
     queries: list[str] = []
     topic = str(constraints.get("topic") or "").strip()
@@ -463,18 +994,36 @@ def _deterministic_queries_for_platform(
     location = str(constraints.get("location") or "").strip()
     style = str(constraints.get("style_notes") or "").strip()
     is_cn_platform = platform in {"douyin", "bilibili"}
+    knowledge_guard = _is_knowledge_guard_active(constraints)
+    safe_taste = sanitize_taste_profile_for_constraints(taste_profile, constraints)
+    cap = max(1, int(max_queries))
+
+    if knowledge_guard and not topic and not target:
+        return _select_discovery_knowledge_queries(
+            platform,
+            spoken,
+            constraints=constraints,
+            seed_key=seed_key,
+            max_queries=cap,
+        )
 
     if mode == "similar_only":
-        stats = taste_profile.get("deterministic_stats") or {}
+        stats = safe_taste.get("deterministic_stats") or {}
         top_topics = list((stats.get("topics") or {}).keys())[:3]
         for tid in top_topics:
             human_topic = tid.replace("-", " ")
             queries.append(human_topic)
         if not queries:
+            if knowledge_guard:
+                return _select_discovery_knowledge_queries(
+                    platform,
+                    spoken,
+                    constraints=constraints,
+                    seed_key=seed_key,
+                    max_queries=cap,
+                )
             queries.append("educational creator" if not is_cn_platform else "知识 干货 分享")
-        return list(dict.fromkeys(q.strip()[:120] for q in queries if q.strip()))[
-            :MAX_QUERIES_PER_PLATFORM
-        ]
+        return list(dict.fromkeys(q.strip()[:120] for q in queries if q.strip()))[:cap]
 
     if target and spoken and target != spoken:
         target_name = LANGUAGE_DISPLAY_NAMES.get(target, (target, target))[0]
@@ -560,8 +1109,12 @@ def _avg_post_views(snapshot: dict[str, Any]) -> int | None:
     return int(round(sum(views) / len(views)))
 
 
-def compute_channel_engagement_metrics(snapshot: dict[str, Any]) -> dict[str, Any]:
-    """Compute follower, median view/like, and consistency signals from a Level-2 snapshot."""
+def compute_channel_engagement_metrics(
+    snapshot: dict[str, Any],
+    *,
+    matched_likes: int | None = None,
+) -> dict[str, Any]:
+    """Compute follower, median/peak view/like, and consistency signals from a Level-2 snapshot."""
     posts = [p for p in (snapshot.get("posts") or []) if isinstance(p, dict)]
     views = sorted(
         v for p in posts if (v := _safe_nonneg_int(p.get("views"))) is not None and v > 0
@@ -569,6 +1122,9 @@ def compute_channel_engagement_metrics(snapshot: dict[str, Any]) -> dict[str, An
     likes = sorted(
         lv for p in posts if (lv := _safe_nonneg_int(p.get("likes"))) is not None and lv > 0
     )
+    matched_likes_val = _safe_nonneg_int(matched_likes)
+    if matched_likes_val is not None and matched_likes_val <= 0:
+        matched_likes_val = None
 
     followers = _safe_nonneg_int(snapshot.get("followers"))
     total_likes = _safe_nonneg_int(snapshot.get("total_likes"))
@@ -577,6 +1133,16 @@ def compute_channel_engagement_metrics(snapshot: dict[str, Any]) -> dict[str, An
     p25_views = int(round(_percentile(views, 0.25))) if len(views) >= 3 else None
     median_likes = int(round(_percentile(likes, 0.5))) if likes else None
     p25_likes = int(round(_percentile(likes, 0.25))) if len(likes) >= 3 else None
+    max_likes = max(likes) if likes else None
+    if matched_likes_val is not None and (max_likes is None or matched_likes_val > max_likes):
+        max_likes = matched_likes_val
+    viral_100k_count = sum(1 for lv in likes if lv >= DEFAULT_DISCOVERY_MIN_PEAK_LIKES)
+    if (
+        matched_likes_val is not None
+        and matched_likes_val >= DEFAULT_DISCOVERY_MIN_PEAK_LIKES
+        and viral_100k_count == 0
+    ):
+        viral_100k_count = 1
 
     view_consistency = (
         round(min(1.0, p25_views / median_views), 3)
@@ -611,6 +1177,8 @@ def compute_channel_engagement_metrics(snapshot: dict[str, Any]) -> dict[str, An
         "p25_post_views": p25_views,
         "median_post_likes": median_likes,
         "p25_post_likes": p25_likes,
+        "max_post_likes": max_likes,
+        "viral_100k_likes_count": viral_100k_count,
         "view_consistency": view_consistency,
         "like_consistency": like_consistency,
         "view_spike_ratio": view_spike_ratio,
@@ -712,8 +1280,19 @@ def _compute_channel_quality_bonus(
         # Classic one-hit wonder (one viral post masking low baseline views).
         steadiness -= 0.45
 
-    max_total = 4.5 if high_reach else 3.8
-    return round(max(-0.5, min(max_total, base + steadiness)), 4)
+    viral_100k = int(metrics.get("viral_100k_likes_count") or 0)
+    viral_bonus = 0.0
+    if viral_100k >= 5:
+        viral_bonus = 1.10
+    elif viral_100k >= 3:
+        viral_bonus = 0.75
+    elif viral_100k >= 2:
+        viral_bonus = 0.45
+    elif viral_100k == 1:
+        viral_bonus = 0.15
+
+    max_total = 5.4 if high_reach else 4.6
+    return round(max(-0.5, min(max_total, base + steadiness + viral_bonus)), 4)
 
 
 def _extract_json_obj(raw: str) -> dict[str, Any]:
@@ -739,17 +1318,52 @@ def expand_search_queries(
     selected_platforms: list[str],
     taste_profile: dict[str, Any],
     llm_post: Callable[..., Any] | None = None,
+    seed_key: str = "",
+    exclusions: dict[str, Any] | None = None,
+    recent_queries_by_platform: dict[str, list[str]] | None = None,
+    max_queries_per_platform: int | None = None,
 ) -> dict[str, list[str]]:
-    """Generate 2-4 native platform search queries per platform without altering constraints."""
+    """Generate diverse native platform search queries (plus AI seed channels for discovery)."""
+    safe_taste = sanitize_taste_profile_for_constraints(taste_profile, constraints)
+    knowledge_guard = _is_knowledge_guard_active(constraints)
+    allowed_langs = resolve_allowed_spoken_languages(constraints)
+    is_multilingual_discovery = knowledge_guard or len(allowed_langs) > 1
+    cap = (
+        max(1, int(max_queries_per_platform))
+        if max_queries_per_platform is not None
+        else (MAX_DISCOVERY_QUERIES_PER_PLATFORM if knowledge_guard else MAX_QUERIES_PER_PLATFORM)
+    )
     fallback = {
-        plat: _deterministic_queries_for_platform(plat, raw_query, constraints, mode, taste_profile)
+        plat: _deterministic_queries_for_platform(
+            plat,
+            raw_query,
+            constraints,
+            mode,
+            safe_taste,
+            seed_key=seed_key,
+            max_queries=(min(4, cap) if plat in {"douyin", "bilibili"} else cap),
+        )
         for plat in selected_platforms
     }
 
-    cfg = _llm_config()
-    if not cfg or not selected_platforms:
+    if not selected_platforms or not is_recommendation_llm_available(llm_post=llm_post):
         return fallback
-    base_url, api_key, model = cfg
+
+    if is_multilingual_discovery:
+        planned, _meta = plan_ai_discovery_queries(
+            raw_query=raw_query,
+            constraints=constraints,
+            mode=mode,
+            selected_platforms=selected_platforms,
+            taste_profile=safe_taste,
+            fallback_queries=fallback,
+            exclusions=exclusions,
+            recent_queries_by_platform=recent_queries_by_platform,
+            llm_post=llm_post,
+            seed_key=seed_key,
+            max_queries_per_platform=cap,
+        )
+        return planned
 
     system_prompt = (
         "You generate native social-media search keywords to discover NEW accounts matching a "
@@ -764,57 +1378,46 @@ def expand_search_queries(
         "3. Use natural native-language keywords appropriate for each platform (Chinese for "
         "douyin/bilibili, target/spoken language for tiktok/youtube).\n"
         "4. Return valid JSON ONLY mapping each requested platform name to an array of 2-4 "
-        "short search queries."
+        "short search queries.\n"
     )
     user_payload = json.dumps(
         {
             "mode": mode,
             "raw_query": raw_query,
             "hard_constraints": constraints,
+            "knowledge_only": knowledge_guard,
             "selected_platforms": selected_platforms,
-            "taste_profile_text": str(taste_profile.get("profile_text") or "")[:1200],
+            "taste_profile_text": str(safe_taste.get("profile_text") or "")[:1200],
             "taste_topics": list(
-                (taste_profile.get("deterministic_stats") or {}).get("topics", {}).keys()
+                (safe_taste.get("deterministic_stats") or {}).get("topics", {}).keys()
             )[:6],
         },
         ensure_ascii=False,
     )
-    post_fn = llm_post or httpx.post
-    try:
-        resp = post_fn(
-            f"{base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
-                "model": model,
-                "temperature": 0.2,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_payload},
-                ],
-            },
-            timeout=45.0,
-        )
-        resp.raise_for_status()
-        parsed = _extract_json_obj(resp.json()["choices"][0]["message"]["content"])
-        result: dict[str, list[str]] = {}
-        for plat in selected_platforms:
-            raw_list = parsed.get(plat)
-            cleaned_list = (
-                list(
-                    dict.fromkeys(
-                        str(q).strip()[:120]
-                        for q in raw_list
-                        if isinstance(q, str) and str(q).strip()
-                    )
-                )[:MAX_QUERIES_PER_PLATFORM]
-                if isinstance(raw_list, list)
-                else []
-            )
-            result[plat] = cleaned_list or fallback[plat]
-        return result
-    except Exception as exc:
-        LOGGER.warning("Recommendation query expansion LLM fallback (%s)", type(exc).__name__)
+    parsed = call_recommendation_llm(
+        system_prompt=system_prompt,
+        user_payload=user_payload,
+        temperature=0.2,
+        timeout=45.0,
+        llm_post=llm_post,
+        context_label="Recommendation query expansion",
+    )
+    if not parsed:
         return fallback
+    result: dict[str, list[str]] = {}
+    for plat in selected_platforms:
+        raw_list = parsed.get(plat)
+        cleaned_list = (
+            list(
+                dict.fromkeys(
+                    str(q).strip()[:120] for q in raw_list if isinstance(q, str) and str(q).strip()
+                )
+            )[:cap]
+            if isinstance(raw_list, list)
+            else []
+        )
+        result[plat] = cleaned_list or fallback[plat]
+    return result
 
 
 def score_preliminary_candidate(
@@ -824,14 +1427,17 @@ def score_preliminary_candidate(
     constraints: dict[str, Any],
     taste_profile: dict[str, Any],
 ) -> float:
-    """Cheap pre-filter score before spending Level 2 deep inspection budget (cap 6)."""
+    """Cheap pre-filter score before spending Level 2 deep inspection budget."""
     score = 0.0
-    text_blob = fold_text(
-        " ".join(str(candidate.get(k) or "") for k in ("matched_caption", "display_name", "handle"))
+    raw_text = " ".join(
+        str(candidate.get(k) or "") for k in ("matched_caption", "display_name", "handle")
     )
+    text_blob = fold_text(raw_text)
     matched_kind = str(candidate.get("matched_kind") or "unknown")
     fmt = str(constraints.get("format") or "any")
     excludes = set(constraints.get("exclude_traits") or [])
+    knowledge_guard = _is_knowledge_guard_active(constraints)
+    safe_taste = sanitize_taste_profile_for_constraints(taste_profile, constraints)
 
     if fmt == "video" and matched_kind == "video":
         score += 3.0
@@ -845,11 +1451,20 @@ def score_preliminary_candidate(
     if "no_slideshow" in excludes and matched_kind == "image_album":
         score -= 6.0
 
-    # Overlap with query tokens
+    if knowledge_guard:
+        has_noise = _has_entertainment_noise(raw_text)
+        has_know = _has_knowledge_signal(raw_text)
+        if has_noise and not has_know:
+            score -= 10.0
+        elif has_know:
+            score += 2.2
+
+    # Overlap with query tokens (Latin + CJK/Hangul/Kana)
     query_terms = [
         tok
         for tok in re.findall(
-            r"[a-z0-9]{3,}", fold_text(f"{constraints.get('topic') or ''} {raw_query}")
+            r"[a-z0-9]{3,}|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]{2,}",
+            fold_text(f"{constraints.get('topic') or ''} {raw_query}"),
         )
         if tok not in {"kenh", "video", "khong", "tieng", "bang", "chude", "ngon", "ngu"}
     ]
@@ -863,8 +1478,8 @@ def score_preliminary_candidate(
         if any(hint in text_blob for hint in TARGET_LANGUAGE_HINTS[target_lang]):
             score += 2.5
 
-    # Soft boost from taste profile topics (never overrides negative format/exclude penalties)
-    stats = taste_profile.get("deterministic_stats") or {}
+    # Soft boost from sanitized taste profile topics (never overrides format/exclude penalties)
+    stats = safe_taste.get("deterministic_stats") or {}
     pos_topics = stats.get("topics") or {}
     for tid in list(pos_topics.keys())[:5]:
         for word in tid.split("-"):
@@ -891,14 +1506,47 @@ def score_preliminary_candidate(
         score -= min(MAX_PRELIM_NEGATIVE_PENALTY, prelim_penalty)
 
     # Reach & quality bonus from search metadata (followers, views, likes) — always a strong signal.
-    high_reach = wants_high_reach(raw_query, constraints)
-    score += _compute_reach_bonus(
-        _safe_nonneg_int(candidate.get("author_followers")),
-        _safe_nonneg_int(candidate.get("matched_views")),
-        likes=_safe_nonneg_int(candidate.get("matched_likes")),
-        high_reach=high_reach,
-        max_bonus=3.2 if high_reach else 2.2,
+    high_reach = wants_high_reach(raw_query, constraints) or bool(
+        _required_min_peak_likes(constraints)
+        or _required_min_followers(constraints, candidate.get("platform"))
     )
+    author_followers = _safe_nonneg_int(candidate.get("author_followers"))
+    matched_likes = _safe_nonneg_int(candidate.get("matched_likes"))
+    matched_views = _safe_nonneg_int(candidate.get("matched_views"))
+
+    score += _compute_reach_bonus(
+        author_followers,
+        matched_views,
+        likes=matched_likes,
+        high_reach=high_reach,
+        max_bonus=3.4 if high_reach else 2.2,
+    )
+
+    min_peak_likes = _required_min_peak_likes(constraints)
+    if min_peak_likes:
+        if matched_likes is not None and matched_likes >= min_peak_likes:
+            score += 3.5
+        elif (
+            matched_likes is not None and matched_likes > 0 and matched_likes < min_peak_likes * 0.1
+        ):
+            score -= 1.5
+        elif (
+            matched_likes is None
+            and matched_views is not None
+            and matched_views >= min_peak_likes * 10
+        ):
+            # Flat YouTube search omits likes; >=1M views strongly correlate with >=100K likes.
+            score += 2.0
+
+    req_followers = _required_min_followers(constraints, candidate.get("platform"))
+    if req_followers and author_followers is not None and author_followers > 0:
+        if author_followers >= req_followers:
+            score += 1.5
+        else:
+            score -= 12.0
+
+    if candidate.get("_search_strategy") in {"seed_channel", "flagship_seed_channel"}:
+        score += 1.2
 
     if candidate.get("matched_post_id"):
         score += 0.5
@@ -915,11 +1563,15 @@ def rerank_preliminary_candidates_with_llm(
     llm_post: Callable[..., Any] | None = None,
 ) -> dict[int, float]:
     """Batch-score up to 30 raw search candidates with 1 lightweight cross-lingual LLM call."""
-    cfg = _llm_config()
-    if not cfg or not candidates:
+    if not candidates or not is_recommendation_llm_available(llm_post=llm_post):
         return {}
-    base_url, api_key, model = cfg
-    high_reach = wants_high_reach(raw_query, constraints)
+    knowledge_guard = _is_knowledge_guard_active(constraints)
+    safe_taste = sanitize_taste_profile_for_constraints(taste_profile, constraints)
+    high_reach = wants_high_reach(raw_query, constraints) or bool(
+        _required_min_peak_likes(constraints)
+        or constraints.get("min_followers")
+        or constraints.get("min_followers_by_platform")
+    )
 
     compact_items = [
         {
@@ -936,66 +1588,72 @@ def rerank_preliminary_candidates_with_llm(
         for idx, c in enumerate(candidates)
     ]
 
+    knowledge_rule = (
+        "5. STRICT KNOWLEDGE-ONLY FILTER: Give score 0..1 to ANY entertainment, dancing, "
+        "singing, music cover, lip-sync, comedy skit, prank, reaction, celebrity gossip, "
+        "gaming, or casual lifestyle vlog channel. Give 8..10 to authentic high-depth "
+        "knowledge-sharing channels (general knowledge, ethics, psychology, Buddhism/"
+        "spirituality, science experiments, mechanism explainers, geography, chemistry, "
+        "technology) with strong likes/followers.\n"
+        if knowledge_guard
+        else ""
+    )
+
     system_prompt = (
         "You rerank raw social-media search candidates before deeper inspection.\n"
         "Score each candidate from 0 to 10 based on:\n"
         "1. Cross-lingual semantic fit to the user's request & hard_constraints (e.g. Vietnamese "
-        "'triet hoc' matches German 'Philosophie', 'khoa hoc' matches 'Wissenschaft', 'AI' matches "
-        "'KI').\n"
-        "2. Respect hard_constraints strictly (language, format, exclusions).\n"
+        "'triet hoc'/'khoa hoc' matches German 'Philosophie'/'Wissenschaft', Korean '철학'/'과학', "
+        "Japanese '哲学'/'科学', Spanish 'filosofía'/'ciencia', Chinese '哲学'/'科普', English "
+        "'philosophy'/'science'). Treat all allowed spoken languages (zh, en, de, ko, ja, es, vi) "
+        "equally without bias toward Vietnamese.\n"
+        "2. Respect hard_constraints strictly (language, format, exclusions, min_peak_likes, "
+        "min_followers).\n"
         "3. Always favor established high-quality channels with higher followers, views, and "
         "likes when metrics are available (even more strongly when prefer_high_reach is true).\n"
         "4. Use taste_profile_text only as a gentle secondary preference.\n"
-        'Return valid JSON ONLY: {"rankings": [{"idx": 0, "score": 8.5}, ...]}.'
+        + knowledge_rule
+        + 'Return valid JSON ONLY: {"rankings": [{"idx": 0, "score": 8.5}, ...]}.'
     )
     user_payload = json.dumps(
         {
             "mode": mode,
             "raw_query": raw_query[:600],
             "hard_constraints": constraints,
+            "knowledge_only": knowledge_guard,
             "prefer_high_reach": high_reach,
-            "taste_profile_text": str(taste_profile.get("profile_text") or "")[:800],
+            "taste_profile_text": str(safe_taste.get("profile_text") or "")[:800],
             "candidates": compact_items,
         },
         ensure_ascii=False,
     )
-    post_fn = llm_post or httpx.post
-    try:
-        resp = post_fn(
-            f"{base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
-                "model": model,
-                "temperature": 0,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_payload},
-                ],
-            },
-            timeout=45.0,
-        )
-        resp.raise_for_status()
-        parsed = _extract_json_obj(resp.json()["choices"][0]["message"]["content"])
-        raw_rankings = parsed.get("rankings")
-        if not isinstance(raw_rankings, list):
-            return {}
-        scores: dict[int, float] = {}
-        for row in raw_rankings:
-            if not isinstance(row, dict):
-                continue
-            idx = row.get("idx")
-            val = row.get("score")
-            if (
-                isinstance(idx, int)
-                and 0 <= idx < len(candidates)
-                and isinstance(val, (int, float))
-                and not isinstance(val, bool)
-            ):
-                scores[idx] = round(max(0.0, min(10.0, float(val))), 3)
-        return scores
-    except Exception as exc:
-        LOGGER.warning("Preliminary LLM rerank fallback (%s)", type(exc).__name__)
+    parsed = call_recommendation_llm(
+        system_prompt=system_prompt,
+        user_payload=user_payload,
+        temperature=0,
+        timeout=45.0,
+        llm_post=llm_post,
+        context_label="Preliminary LLM rerank",
+    )
+    if not parsed:
         return {}
+    raw_rankings = parsed.get("rankings")
+    if not isinstance(raw_rankings, list):
+        return {}
+    scores: dict[int, float] = {}
+    for row in raw_rankings:
+        if not isinstance(row, dict):
+            continue
+        idx = row.get("idx")
+        val = row.get("score")
+        if (
+            isinstance(idx, int)
+            and 0 <= idx < len(candidates)
+            and isinstance(val, (int, float))
+            and not isinstance(val, bool)
+        ):
+            scores[idx] = round(max(0.0, min(10.0, float(val))), 3)
+    return scores
 
 
 def select_candidates_for_deep_eval(
@@ -1009,6 +1667,21 @@ def select_candidates_for_deep_eval(
     llm_post: Callable[..., Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Select up to `limit` best candidates using deterministic + LLM batch rerank & diversity."""
+    # Pre-skip search candidates whose search-reported follower count is confirmed far below floor
+    # (keep unknown/0 follower counts so platforms omitting search followers still get checked).
+    filtered_candidates: list[dict[str, Any]] = []
+    for cand in raw_candidates:
+        req_followers = _required_min_followers(constraints, cand.get("platform"))
+        cand_fol = _safe_nonneg_int(cand.get("author_followers"))
+        if (
+            req_followers
+            and cand_fol is not None
+            and cand_fol > 0
+            and cand_fol < int(req_followers * 0.85)
+        ):
+            continue
+        filtered_candidates.append(cand)
+
     det_scored = [
         (
             score_preliminary_candidate(
@@ -1020,21 +1693,38 @@ def select_candidates_for_deep_eval(
             idx,
             c,
         )
-        for idx, c in enumerate(raw_candidates)
+        for idx, c in enumerate(filtered_candidates)
     ]
     det_scored.sort(key=lambda item: (-item[0], item[1]))
 
-    # Build a platform-balanced shortlist for 1 LLM batch call (scales when limit is large).
-    shortlist_cap = max(MAX_LLM_PRELIM_CANDIDATES, limit + 10)
+    # Build a platform- and language-balanced shortlist for 1 LLM batch call.
+    shortlist_cap = max(MAX_LLM_PRELIM_CANDIDATES, limit + 16)
     shortlist_entries: list[tuple[float, int, dict[str, Any]]] = []
     seen_shortlist: set[str] = set()
+    by_plat_lang_det: dict[tuple[str, str], list[tuple[float, int, dict[str, Any]]]] = {}
     by_plat_det: dict[str, list[tuple[float, int, dict[str, Any]]]] = {}
     for entry in det_scored:
-        by_plat_det.setdefault(str(entry[2].get("platform") or ""), []).append(entry)
+        plat_k = str(entry[2].get("platform") or "")
+        lang_k = str(entry[2].get("_search_lang") or "")
+        by_plat_det.setdefault(plat_k, []).append(entry)
+        if lang_k:
+            by_plat_lang_det.setdefault((plat_k, lang_k), []).append(entry)
+
+    # First guarantee top-2 per (platform, search_lang) so EN doesn't crowd out DE/KO/JA/ES.
+    for bucket_entries in by_plat_lang_det.values():
+        for entry in bucket_entries[:2]:
+            if len(shortlist_entries) >= shortlist_cap:
+                break
+            key = normalize_account_url(entry[2].get("profile_url"))
+            if key not in seen_shortlist:
+                seen_shortlist.add(key)
+                shortlist_entries.append(entry)
 
     per_plat_quota = max(1, shortlist_cap // max(1, len(by_plat_det)))
     for plat_entries in by_plat_det.values():
         for entry in plat_entries[:per_plat_quota]:
+            if len(shortlist_entries) >= shortlist_cap:
+                break
             key = normalize_account_url(entry[2].get("profile_url"))
             if key not in seen_shortlist:
                 seen_shortlist.add(key)
@@ -1068,18 +1758,34 @@ def select_candidates_for_deep_eval(
     ]
     scored.sort(key=lambda item: (-item[0], item[2]))
 
-    # Preserve platform diversity by taking top-1 viable candidate per platform first, then fill.
+    # Preserve both platform and language diversity before filling remaining deep-eval slots.
     selected: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
     by_platform: dict[str, list[tuple[float, float | None, int, dict[str, Any]]]] = {}
+    by_plat_lang: dict[tuple[str, str], list[tuple[float, float | None, int, dict[str, Any]]]] = {}
     for entry in scored:
-        by_platform.setdefault(str(entry[3].get("platform") or ""), []).append(entry)
+        plat_k = str(entry[3].get("platform") or "")
+        lang_k = str(entry[3].get("_search_lang") or "")
+        by_platform.setdefault(plat_k, []).append(entry)
+        if lang_k:
+            by_plat_lang.setdefault((plat_k, lang_k), []).append(entry)
 
     for plat_items in by_platform.values():
         if len(selected) >= limit:
             break
         _, first_llm, _, first = plat_items[0]
         if first_llm is not None and first_llm < 3.0:
+            continue
+        key = normalize_account_url(first.get("profile_url"))
+        if key not in seen_urls:
+            seen_urls.add(key)
+            selected.append(first)
+
+    for bucket_items in by_plat_lang.values():
+        if len(selected) >= limit:
+            break
+        _, first_llm, _, first = bucket_items[0]
+        if first_llm is not None and first_llm < 4.0:
             continue
         key = normalize_account_url(first.get("profile_url"))
         if key not in seen_urls:
@@ -1101,6 +1807,9 @@ def verify_candidate_constraints(
     constraints: dict[str, Any],
     snapshot: dict[str, Any],
     assessment: dict[str, Any],
+    *,
+    matched_likes: int | None = None,
+    require_verified_quality_metrics: bool = False,
 ) -> dict[str, Any]:
     """Verify hard constraints transparently using Level 2 evidence.
 
@@ -1108,6 +1817,8 @@ def verify_candidate_constraints(
     - Direct contradiction with observed evidence -> passed=False (hard fail).
     - Missing evidence (e.g., empty region on YouTube/Bilibili, missing transcripts) ->
       NEVER marked verified; field added to unverified_fields and status='partial_unverified'.
+    - When require_verified_quality_metrics=True (scheduled Discovery), missing likes/followers
+      evidence fails hard instead of passing as partial_unverified.
     """
     posts = list(snapshot.get("posts") or [])
     fail_reasons: list[str] = []
@@ -1140,9 +1851,15 @@ def verify_candidate_constraints(
     combined_text_raw = "\n".join(part for part in all_written_parts if part)
     combined_text_folded = fold_text(combined_text_raw)
 
-    # 1. Spoken language & instruction language
+    # 1. Spoken language & instruction language (single or multi-language allowlist)
     req_spoken = constraints.get("spoken_language")
     req_instr = constraints.get("instruction_language")
+    raw_spoken_list = constraints.get("spoken_languages")
+    allowed_spoken_list = [
+        str(c).strip().lower()
+        for c in (raw_spoken_list if isinstance(raw_spoken_list, (list, tuple)) else [])
+        if str(c).strip()
+    ]
     if req_spoken:
         if detected_spoken_langs:
             if req_spoken in detected_spoken_langs:
@@ -1153,6 +1870,42 @@ def verify_candidate_constraints(
                 )
         else:
             unverified_fields.append("spoken_language")
+    elif allowed_spoken_list:
+        allowed_set = set(allowed_spoken_list)
+        if detected_spoken_langs:
+            matched_langs = sorted(set(detected_spoken_langs) & allowed_set)
+            if matched_langs:
+                verified_notes.append(
+                    f"Ngôn ngữ nói khớp {','.join(matched_langs)} (qua transcript/ASR)"
+                )
+            else:
+                fail_reasons.append(
+                    f"spoken_language_mismatch:expected={'|'.join(allowed_spoken_list)},"
+                    f"observed={','.join(sorted(set(detected_spoken_langs)))}"
+                )
+        else:
+            asmt_langs = [
+                str(c).strip().lower()
+                for c in (assessment.get("language") or [])
+                if str(c).strip() and str(c).strip().lower() != "unknown"
+            ]
+            fallback_lang = detect_text_language(combined_text_raw)
+            observed_text_langs = list(
+                dict.fromkeys([*asmt_langs, *([fallback_lang] if fallback_lang else [])])
+            )
+            matched_text = [lang for lang in observed_text_langs if lang in allowed_set]
+            if matched_text:
+                verified_notes.append(f"Ngôn ngữ nội dung khớp {','.join(matched_text)}")
+            elif observed_text_langs:
+                fail_reasons.append(
+                    f"spoken_language_mismatch:expected={'|'.join(allowed_spoken_list)},"
+                    f"observed={','.join(observed_text_langs)}"
+                )
+            elif not (
+                bool(constraints.get("knowledge_only"))
+                and set(DEFAULT_DISCOVERY_SPOKEN_LANGUAGES).issubset(allowed_set)
+            ):
+                unverified_fields.append("spoken_language")
 
     if req_instr and req_instr != req_spoken:
         if detected_spoken_langs:
@@ -1310,6 +2063,153 @@ def verify_candidate_constraints(
             if durations and all(d >= 300_000 for d in durations):
                 fail_reasons.append("excluded_long_video_only")
 
+    # 6. Knowledge-only & anti-entertainment gate (blocks dance, singing, comedy, gaming, vlogs)
+    if _is_knowledge_guard_active(constraints):
+        topics = [
+            str(t).strip().lower() for t in (assessment.get("topics") or []) if str(t).strip()
+        ]
+        blocked_topics = [t for t in topics if is_blocked_entertainment_topic(t)]
+        knowledge_topics = [t for t in topics if is_knowledge_topic(t)]
+        primary_topic = topics[0] if topics else ""
+        ent_failed = False
+
+        if primary_topic and is_blocked_entertainment_topic(primary_topic):
+            fail_reasons.append(f"excluded_entertainment_topic:{primary_topic}")
+            ent_failed = True
+        elif topics and len(blocked_topics) / len(topics) >= 0.5:
+            fail_reasons.append(f"excluded_entertainment_topic:{','.join(blocked_topics[:2])}")
+            ent_failed = True
+
+        identity_text = "\n".join(
+            part
+            for part in (
+                str(snapshot.get("display_name") or ""),
+                str(snapshot.get("handle") or ""),
+                str(snapshot.get("bio") or ""),
+                str(assessment.get("style_summary") or ""),
+            )
+            if part.strip()
+        )
+        if not ent_failed and _has_entertainment_noise(identity_text):
+            if not knowledge_topics or not _has_knowledge_signal(identity_text):
+                fail_reasons.append("excluded_entertainment_content:profile")
+                ent_failed = True
+
+        if not ent_failed:
+            captioned_posts = [
+                str(p.get("caption") or "").strip()
+                for p in posts
+                if str(p.get("caption") or "").strip()
+            ]
+            if captioned_posts:
+                noisy_posts = sum(
+                    1
+                    for cap in captioned_posts
+                    if _has_entertainment_noise(cap) and not _has_knowledge_signal(cap)
+                )
+                noisy_ratio = noisy_posts / len(captioned_posts)
+                strong_primary_knowledge = bool(primary_topic and is_knowledge_topic(primary_topic))
+                if noisy_posts >= 2 and (
+                    noisy_ratio >= 0.65 or (noisy_ratio >= 0.40 and not strong_primary_knowledge)
+                ):
+                    fail_reasons.append("excluded_entertainment_content:posts")
+                    ent_failed = True
+
+        if not ent_failed and bool(constraints.get("knowledge_only")):
+            has_knowledge_evidence = bool(knowledge_topics) or (
+                not topics and _has_knowledge_signal(combined_text_raw)
+            )
+            if not has_knowledge_evidence:
+                fail_reasons.append("not_knowledge_channel")
+                ent_failed = True
+
+        if not ent_failed:
+            verified_notes.append("Kênh chia sẻ kiến thức (đã chặn giải trí/nhảy/hát)")
+
+    # 7. Minimum peak video likes threshold (e.g. >= 100K likes on at least 1 video)
+    min_peak_likes = _required_min_peak_likes(constraints)
+    if min_peak_likes:
+        metrics = compute_channel_engagement_metrics(snapshot, matched_likes=matched_likes)
+        max_likes = metrics.get("max_post_likes")
+        viral_count = sum(
+            1
+            for p in posts
+            if (lv := _safe_nonneg_int(p.get("likes"))) is not None and lv >= min_peak_likes
+        )
+        matched_likes_val = _safe_nonneg_int(matched_likes)
+        if (
+            matched_likes_val is not None
+            and matched_likes_val >= min_peak_likes
+            and viral_count == 0
+        ):
+            viral_count = 1
+        min_viral = max(
+            1,
+            _safe_nonneg_int(constraints.get("min_viral_videos"))
+            or DEFAULT_DISCOVERY_MIN_VIRAL_VIDEOS,
+        )
+        if max_likes is not None:
+            if max_likes >= min_peak_likes and viral_count >= min_viral:
+                peak_str = _format_compact_count(max_likes) or str(max_likes)
+                req_str = _format_compact_count(min_peak_likes) or str(min_peak_likes)
+                verified_notes.append(
+                    f"Có {viral_count} video ≥{req_str} tim (đỉnh {peak_str} tim)"
+                )
+            else:
+                fail_reasons.append(
+                    f"peak_likes_below_threshold:max={max_likes},required={min_peak_likes}"
+                )
+        elif require_verified_quality_metrics:
+            fail_reasons.append(f"peak_likes_unverified:required={min_peak_likes}")
+        else:
+            unverified_fields.append("min_peak_likes")
+
+    # 8. Minimum follower threshold (explicit or platform-adaptive)
+    req_followers = _required_min_followers(constraints, snapshot.get("platform"))
+    if req_followers:
+        followers_val = _safe_nonneg_int(snapshot.get("followers"))
+        if followers_val is not None and followers_val > 0:
+            if followers_val >= req_followers:
+                f_str = _format_compact_count(followers_val) or str(followers_val)
+                req_f_str = _format_compact_count(req_followers) or str(req_followers)
+                verified_notes.append(f"Follower đạt ngưỡng ({f_str} ≥ {req_f_str})")
+            else:
+                fail_reasons.append(
+                    f"followers_below_threshold:observed={followers_val},required={req_followers}"
+                )
+        elif require_verified_quality_metrics:
+            fail_reasons.append(f"followers_unverified:required={req_followers}")
+        else:
+            unverified_fields.append("min_followers")
+
+    # 9. Minimum P2 engagement consistency & organic floor (consistency_stability > threshold / 100)
+    req_p2 = _required_min_p2_consistency(constraints)
+    observed_p2: float | None = None
+    if req_p2 is not None:
+        from feedcrawler.intelligence.account_scoring import score_account_snapshot
+
+        aqs_eval = score_account_snapshot(snapshot, assessment)
+        aqs_metrics = aqs_eval.get("metrics") or {}
+        aqs_pillars = aqs_eval.get("pillars") or {}
+        organic_cnt = int(aqs_metrics.get("organic_posts_count") or 0)
+        has_p2_evidence = aqs_metrics.get("like_p25_p50") is not None
+        if has_p2_evidence:
+            observed_p2 = float(aqs_pillars.get("consistency_stability") or 0.0)
+            if observed_p2 > req_p2:
+                verified_notes.append(
+                    f"Đồng đều tương tác P2 đạt {observed_p2:.0f}/100 (>{req_p2:g})"
+                )
+            else:
+                fail_reasons.append(
+                    f"p2_consistency_below_threshold:observed={observed_p2:.1f},required_gt={req_p2:g}"
+                )
+        elif require_verified_quality_metrics:
+            fail_reasons.append(
+                f"p2_consistency_unverified:organic_posts={organic_cnt},required_gt={req_p2:g}"
+            )
+        else:
+            unverified_fields.append("min_p2_consistency")
+
     deduped_unverified = list(dict.fromkeys(unverified_fields))
     passed = len(fail_reasons) == 0
     verification_status = (
@@ -1323,6 +2223,7 @@ def verify_candidate_constraints(
         "unverified_fields": deduped_unverified,
         "verified_notes": verified_notes,
         "observed_spoken_languages": sorted(set(detected_spoken_langs)),
+        "p2_consistency_stability": observed_p2,
     }
 
 
@@ -1409,10 +2310,12 @@ def score_verified_candidate(
     snapshot: dict[str, Any],
     assessment: dict[str, Any],
     taste_profile: dict[str, Any],
+    matched_likes: int | None = None,
 ) -> tuple[float, list[str]]:
     """Score a candidate that ALREADY passed hard constraints using query fit + taste profile."""
     score = 0.0
     reasons: list[str] = []
+    safe_taste = sanitize_taste_profile_for_constraints(taste_profile, constraints)
 
     # 1. Evidence depth & account consistency
     depth = str(snapshot.get("evidence_depth") or "metadata_only")
@@ -1453,7 +2356,7 @@ def score_verified_candidate(
         score += min(4.0, overlap * 0.6)
 
     # 3. Taste profile alignment (soft ranking only; NEVER overrides hard constraints)
-    stats = taste_profile.get("deterministic_stats") or {}
+    stats = safe_taste.get("deterministic_stats") or {}
     taste_topics = stats.get("topics") or {}
     acc_topics = list(assessment.get("topics") or [])
     matched_taste_topics = [t for t in acc_topics if t in taste_topics]
@@ -1476,10 +2379,31 @@ def score_verified_candidate(
         if matched_langs:
             score += 0.8
 
-    # 4. Channel quality signal: high followers + steady median views & likes (always active)
-    high_reach = wants_high_reach(raw_query, constraints)
-    metrics = compute_channel_engagement_metrics(snapshot)
+    # 4. Channel quality signal: followers + steady views/likes + peak viral likes + 5-pillar AQS
+    high_reach = wants_high_reach(raw_query, constraints) or bool(
+        _required_min_peak_likes(constraints)
+        or _required_min_followers(constraints, snapshot.get("platform"))
+    )
+    metrics = compute_channel_engagement_metrics(snapshot, matched_likes=matched_likes)
     score += _compute_channel_quality_bonus(metrics, high_reach=high_reach)
+
+    from feedcrawler.intelligence.account_scoring import score_account_snapshot
+
+    aqs_eval = score_account_snapshot(snapshot, assessment)
+    aqs_val = float(aqs_eval.get("account_quality_score") or 60.0)
+    aqs_flags = list(aqs_eval.get("flags") or [])
+    aqs_tier = str(aqs_eval.get("tier") or "P")
+    # Bounded 5-pillar adjustment: rewards consistent, correlated, value-rich channels
+    # and penalizes zombie followers, dead comments, or suspected paid boosts.
+    aqs_bonus = max(-1.5, min(1.5, (aqs_val - 55.0) / 25.0))
+    severe_penalty = sum(
+        0.55
+        for fl in aqs_flags
+        if fl in {"zombie_follower", "dead_comments", "suspected_paid_boost"}
+    )
+    score += round(aqs_bonus - min(1.5, severe_penalty), 4)
+    if aqs_tier in {"S", "A"} and not severe_penalty:
+        reasons.append(f"tương tác đồng đều & sâu (Tier {aqs_tier} · {aqs_val:.0f}/100)")
 
     # 5. Gentle negative de-ranking from previously dismissed recommendations (capped at 1.2)
     neg_penalty = compute_gentle_negative_penalty(
@@ -1505,16 +2429,21 @@ def judge_verified_candidates_with_llm(
     llm_post: Callable[..., Any] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Batch-judge Level-2 verified candidates on true topic/intent fit and quality."""
-    cfg = _llm_config()
-    if not cfg or not survivors:
+    if not survivors or not is_recommendation_llm_available(llm_post=llm_post):
         return {}
-    base_url, api_key, model = cfg
-    high_reach = wants_high_reach(raw_query, constraints)
+    knowledge_guard = _is_knowledge_guard_active(constraints)
+    safe_taste = sanitize_taste_profile_for_constraints(taste_profile, constraints)
+    high_reach = wants_high_reach(raw_query, constraints) or bool(
+        _required_min_peak_likes(constraints)
+        or constraints.get("min_followers")
+        or constraints.get("min_followers_by_platform")
+    )
 
     compact_survivors: list[dict[str, Any]] = []
     for idx, item in enumerate(survivors):
         snap = item["snapshot"]
         asmt = item["assessment"]
+        sc = item.get("search_candidate") or {}
         posts = list(snap.get("posts") or [])
         sample_captions = [
             str(p.get("caption") or "").strip()[:140]
@@ -1526,7 +2455,13 @@ def judge_verified_candidates_with_llm(
             for p in posts
             if str(p.get("transcript_excerpt") or "").strip()
         ][:2]
-        metrics = compute_channel_engagement_metrics(snap)
+        metrics = compute_channel_engagement_metrics(
+            snap, matched_likes=_safe_nonneg_int(sc.get("matched_likes"))
+        )
+        from feedcrawler.intelligence.account_scoring import score_account_snapshot
+
+        aqs_eval = score_account_snapshot(snap, asmt)
+        aqs_m = aqs_eval.get("metrics") or {}
         compact_survivors.append(
             {
                 "idx": idx,
@@ -1539,8 +2474,19 @@ def judge_verified_candidates_with_llm(
                 "avg_post_views": metrics.get("avg_post_views"),
                 "median_post_views": metrics.get("median_post_views"),
                 "median_post_likes": metrics.get("median_post_likes"),
+                "max_post_likes": metrics.get("max_post_likes"),
+                "viral_100k_likes_count": metrics.get("viral_100k_likes_count"),
                 "view_consistency": metrics.get("view_consistency"),
                 "like_consistency": metrics.get("like_consistency"),
+                "account_quality_score": aqs_eval.get("account_quality_score"),
+                "account_tier": aqs_eval.get("tier"),
+                "p2_consistency_stability": (aqs_eval.get("pillars") or {}).get(
+                    "consistency_stability"
+                ),
+                "med_comment_to_like": aqs_m.get("med_comment_to_like"),
+                "med_save_to_like": aqs_m.get("med_save_to_like"),
+                "spearman_like_comment": aqs_m.get("spearman_like_comment"),
+                "account_flags": aqs_eval.get("flags") or [],
                 "topics": list(asmt.get("topics") or [])[:6],
                 "creator_type": asmt.get("creator_type"),
                 "style_summary": str(asmt.get("style_summary") or "")[:240],
@@ -1549,21 +2495,41 @@ def judge_verified_candidates_with_llm(
             }
         )
 
+    knowledge_judge_instructions = (
+        "- is_knowledge_channel: boolean — true ONLY if this channel genuinely teaches, "
+        "explains, analyzes, or shares meaningful knowledge/wisdom (e.g., general knowledge, "
+        "ethics, psychology, Buddhism/spirituality, science experiments, mechanism explainers, "
+        "geography, chemistry, technology, history, philosophy, health/science education).\n"
+        "- is_entertainment_or_performance: boolean — true if this channel is primarily "
+        "entertainment, dancing, singing, song covers, karaoke, lip-sync, music-only clips, "
+        "comedy skits, pranks, reactions, celebrity drama, gaming, or casual lifestyle/flex "
+        "vlogs.\n"
+        "STRICT KNOWLEDGE-ONLY MODE: Whenever is_entertainment_or_performance is true OR "
+        "is_knowledge_channel is false, you MUST set topic_match='off_topic' and "
+        "relevance_score <= 2.0 (even in similar_only mode).\n"
+        if knowledge_guard
+        else (
+            "In mode='similar_only', score alignment with taste_profile_text and never mark "
+            "'off_topic'.\n"
+        )
+    )
+
     system_prompt = (
         "You evaluate deeply-inspected social media channels against a user's search request.\n"
         "For each channel, judge:\n"
         "- topic_match: 'strong' (clearly about one of the requested topics/needs), 'partial' "
         "(somewhat related or occasional overlap), or 'off_topic' (unrelated content such as "
-        "personal diary/pets when user asked for AI/science/philosophy/language lessons).\n"
+        "personal diary/pets/dance/singing when user asked for knowledge/science/philosophy/AI).\n"
         "- relevance_score: number from 0 to 10 reflecting overall topic fit + content quality, "
-        "always favoring established channels with higher followers and steady/consistent "
-        "median_post_views and median_post_likes (higher view_consistency/like_consistency) over "
-        "tiny or one-hit-wonder accounts (even more strongly when prefer_high_reach is true).\n"
+        "always favoring established channels with higher followers, multiple >=100K-like videos "
+        "(viral_100k_likes_count / max_post_likes), and steady/consistent median_post_views and "
+        "median_post_likes (higher view_consistency/like_consistency) over tiny or one-hit-wonder "
+        "accounts (even more strongly when prefer_high_reach is true).\n"
         "- vi_reason: 1 concise Vietnamese sentence (max 150 chars) explaining why this channel "
         "fits or misses the user's request.\n"
-        "In mode='similar_only', score alignment with taste_profile_text and never mark "
-        "'off_topic'.\n"
-        'Return valid JSON ONLY: {"judgments": [{"idx": 0, "topic_match": "strong", '
+        + knowledge_judge_instructions
+        + 'Return valid JSON ONLY: {"judgments": [{"idx": 0, "topic_match": "strong", '
+        '"is_knowledge_channel": true, "is_entertainment_or_performance": false, '
         '"relevance_score": 8.5, "vi_reason": "..."}]}.'
     )
     user_payload = json.dumps(
@@ -1571,56 +2537,53 @@ def judge_verified_candidates_with_llm(
             "mode": mode,
             "raw_query": raw_query[:600],
             "hard_constraints": constraints,
+            "knowledge_only": knowledge_guard,
             "prefer_high_reach": high_reach,
-            "taste_profile_text": str(taste_profile.get("profile_text") or "")[:800],
+            "taste_profile_text": str(safe_taste.get("profile_text") or "")[:800],
             "candidates": compact_survivors,
         },
         ensure_ascii=False,
     )
-    post_fn = llm_post or httpx.post
-    try:
-        resp = post_fn(
-            f"{base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
-                "model": model,
-                "temperature": 0,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_payload},
-                ],
-            },
-            timeout=45.0,
-        )
-        resp.raise_for_status()
-        parsed = _extract_json_obj(resp.json()["choices"][0]["message"]["content"])
-        raw_judgments = parsed.get("judgments")
-        if not isinstance(raw_judgments, list):
-            return {}
-        judgments: dict[int, dict[str, Any]] = {}
-        for row in raw_judgments:
-            if not isinstance(row, dict):
-                continue
-            idx = row.get("idx")
-            rel = row.get("relevance_score")
-            tmatch = str(row.get("topic_match") or "partial").strip().lower()
-            if tmatch not in {"strong", "partial", "off_topic"}:
-                tmatch = "partial"
-            if (
-                isinstance(idx, int)
-                and 0 <= idx < len(survivors)
-                and isinstance(rel, (int, float))
-                and not isinstance(rel, bool)
-            ):
-                judgments[idx] = {
-                    "topic_match": tmatch,
-                    "relevance_score": round(max(0.0, min(10.0, float(rel))), 3),
-                    "vi_reason": re.sub(r"\s+", " ", str(row.get("vi_reason") or "")).strip()[:180],
-                }
-        return judgments
-    except Exception as exc:
-        LOGGER.warning("Verified candidate LLM judge fallback (%s)", type(exc).__name__)
+    parsed = call_recommendation_llm(
+        system_prompt=system_prompt,
+        user_payload=user_payload,
+        temperature=0,
+        timeout=45.0,
+        llm_post=llm_post,
+        context_label="Verified candidate LLM judge",
+    )
+    if not parsed:
         return {}
+    raw_judgments = parsed.get("judgments")
+    if not isinstance(raw_judgments, list):
+        return {}
+    judgments: dict[int, dict[str, Any]] = {}
+    for row in raw_judgments:
+        if not isinstance(row, dict):
+            continue
+        idx = row.get("idx")
+        rel = row.get("relevance_score")
+        tmatch = str(row.get("topic_match") or "partial").strip().lower()
+        if tmatch not in {"strong", "partial", "off_topic"}:
+            tmatch = "partial"
+        if (
+            isinstance(idx, int)
+            and 0 <= idx < len(survivors)
+            and isinstance(rel, (int, float))
+            and not isinstance(rel, bool)
+        ):
+            raw_is_know = row.get("is_knowledge_channel")
+            raw_is_ent = row.get("is_entertainment_or_performance")
+            judgments[idx] = {
+                "topic_match": tmatch,
+                "relevance_score": round(max(0.0, min(10.0, float(rel))), 3),
+                "is_knowledge_channel": raw_is_know if isinstance(raw_is_know, bool) else None,
+                "is_entertainment_or_performance": (
+                    raw_is_ent if isinstance(raw_is_ent, bool) else None
+                ),
+                "vi_reason": re.sub(r"\s+", " ", str(row.get("vi_reason") or "")).strip()[:180],
+            }
+    return judgments
 
 
 def rank_verified_candidates(
@@ -1646,27 +2609,36 @@ def rank_verified_candidates(
         taste_profile=taste_profile,
         llm_post=llm_post,
     )
-    enforce_topic_drop = mode != "similar_only" and bool(
-        (raw_query or "").strip() or (constraints.get("topic") or "").strip()
+    knowledge_guard = _is_knowledge_guard_active(constraints)
+    enforce_topic_drop = knowledge_guard or (
+        mode != "similar_only"
+        and bool((raw_query or "").strip() or (constraints.get("topic") or "").strip())
     )
 
     survivors: list[dict[str, Any]] = []
     for idx, item in enumerate(passed_items):
         judgment = judgments.get(idx)
-        if (
-            enforce_topic_drop
-            and judgment
-            and judgment.get("topic_match") == "off_topic"
-            and float(judgment.get("relevance_score", 0.0)) <= 3.0
-        ):
-            continue
+        if judgment:
+            if knowledge_guard and (
+                judgment.get("is_entertainment_or_performance") is True
+                or judgment.get("is_knowledge_channel") is False
+            ):
+                continue
+            if (
+                enforce_topic_drop
+                and judgment.get("topic_match") == "off_topic"
+                and float(judgment.get("relevance_score", 0.0)) <= (4.0 if knowledge_guard else 3.0)
+            ):
+                continue
 
+        matched_likes = _safe_nonneg_int((item.get("search_candidate") or {}).get("matched_likes"))
         fit_score, taste_reasons = score_verified_candidate(
             constraints=constraints,
             raw_query=raw_query,
             snapshot=item["snapshot"],
             assessment=item["assessment"],
             taste_profile=taste_profile,
+            matched_likes=matched_likes,
         )
         if judgment:
             fit_score = round(fit_score + float(judgment["relevance_score"]) * 0.8, 4)
@@ -1678,7 +2650,11 @@ def rank_verified_candidates(
             assessment=item["assessment"],
             taste_profile=taste_profile,
         )
-        metrics = compute_channel_engagement_metrics(item["snapshot"])
+        metrics = compute_channel_engagement_metrics(item["snapshot"], matched_likes=matched_likes)
+        from feedcrawler.intelligence.account_scoring import score_account_snapshot
+
+        aqs_eval = score_account_snapshot(item["snapshot"], item["assessment"])
+        aqs_pillars = aqs_eval.get("pillars") or {}
         item_copy = {
             **item,
             "fit_score": fit_score,
@@ -1689,10 +2665,15 @@ def rank_verified_candidates(
             "avg_post_views": metrics.get("avg_post_views"),
             "median_post_views": metrics.get("median_post_views"),
             "median_post_likes": metrics.get("median_post_likes"),
+            "max_post_likes": metrics.get("max_post_likes"),
+            "viral_100k_likes_count": metrics.get("viral_100k_likes_count"),
             "view_consistency": metrics.get("view_consistency"),
             "like_consistency": metrics.get("like_consistency"),
             "steady_views": metrics.get("steady_views"),
             "steady_likes": metrics.get("steady_likes"),
+            "p2_consistency_stability": aqs_pillars.get("consistency_stability"),
+            "account_quality_score": aqs_eval.get("account_quality_score"),
+            "account_tier": aqs_eval.get("tier"),
         }
         survivors.append(item_copy)
 
@@ -1721,8 +2702,14 @@ def _build_fit_summary(item: dict[str, Any]) -> str:
     v_val = item.get("median_post_views") or item.get("avg_post_views")
     v_str = _format_compact_count(v_val)
     l_str = _format_compact_count(item.get("median_post_likes"))
+    peak_likes = item.get("max_post_likes")
+    peak_str = _format_compact_count(peak_likes)
+    viral_100k = int(item.get("viral_100k_likes_count") or 0)
     if f_str:
         reach_parts.append(f"{f_str} follow")
+    if peak_str and peak_likes and peak_likes >= DEFAULT_DISCOVERY_MIN_PEAK_LIKES:
+        viral_tag = f" ({viral_100k} bài ≥100K)" if viral_100k >= 2 else " (≥100K)"
+        reach_parts.append(f"đỉnh {peak_str} tim{viral_tag}")
     if v_str:
         steady_v_tag = " đều" if item.get("steady_views") else ""
         reach_parts.append(f"~{v_str} view/bài{steady_v_tag}")
@@ -1756,10 +2743,11 @@ def execute_recommendation_request(
     claim_token = str(req["claim_token"])
     chat_id = str(req.get("chat_id") or os.environ.get("ADMIN_USER_ID", "")).strip()
     mode = str(req.get("mode") or "query_with_taste")
-    raw_query = str(req.get("raw_query") or "")
-    constraints = dict(req.get("parsed_constraints") or {})
+    constraints, raw_query, strict_quality_metrics = apply_discovery_quality_policy(req)
     selected_platforms = list(req.get("selected_platforms") or [])
-    taste_profile = dict(req.get("taste_profile") or {})
+    taste_profile = sanitize_taste_profile_for_constraints(
+        dict(req.get("taste_profile") or {}), constraints
+    )
     exclusions = ExclusionFilter(req.get("exclusions"))
     raw_max_results = _safe_nonneg_int(req.get("max_results"))
     max_results = (
@@ -1767,11 +2755,22 @@ def execute_recommendation_request(
         if raw_max_results is not None and raw_max_results > 0
         else MAX_FINAL_RECOMMENDATIONS
     )
-    deep_budget = (
-        MAX_DEEP_CANDIDATES
-        if max_results <= MAX_FINAL_RECOMMENDATIONS
-        else min(24, max_results + 3)
+    has_strict_quality_gates = bool(
+        strict_quality_metrics
+        or _required_min_peak_likes(constraints)
+        or constraints.get("min_followers")
+        or constraints.get("min_followers_by_platform")
+        or _required_min_p2_consistency(constraints)
+        or _is_knowledge_guard_active(constraints)
     )
+    if has_strict_quality_gates:
+        deep_budget = min(24, max(MAX_STRICT_DISCOVERY_DEEP_CANDIDATES, max_results * 3))
+    else:
+        deep_budget = (
+            MAX_DEEP_CANDIDATES
+            if max_results <= MAX_FINAL_RECOMMENDATIONS
+            else min(24, max_results + 3)
+        )
 
     def _heartbeat() -> None:
         try:
@@ -1790,52 +2789,143 @@ def execute_recommendation_request(
     excluded_existing = 0
     deep_errors = 0
     failed_hard = 0
+    failed_entertainment_or_topic = 0
+    failed_peak_likes = 0
+    failed_followers = 0
+    failed_p2_consistency = 0
 
     try:
-        # 1. Expand native search queries per platform (never mutating constraints).
-        queries_by_platform = expand_search_queries(
-            raw_query=raw_query,
-            constraints=constraints,
-            mode=mode,
-            selected_platforms=selected_platforms,
-            taste_profile=taste_profile,
-            llm_post=llm_post,
+        # 1. Expand diverse native search queries + AI seed channels per platform.
+        queries_per_platform = (
+            MAX_DISCOVERY_QUERIES_PER_PLATFORM
+            if strict_quality_metrics
+            else MAX_QUERIES_PER_PLATFORM
         )
+        recent_queries = (
+            load_recent_discovery_queries(platforms=selected_platforms)
+            if strict_quality_metrics and llm_post is None
+            else {}
+        )
+        query_meta_by_platform: dict[str, list[dict[str, str]]] = {}
+        if strict_quality_metrics and is_recommendation_llm_available(llm_post=llm_post):
+            fallback_map = {
+                plat: _deterministic_queries_for_platform(
+                    plat,
+                    raw_query,
+                    constraints,
+                    mode,
+                    taste_profile,
+                    seed_key=request_id,
+                    max_queries=(
+                        min(4, queries_per_platform)
+                        if plat in {"douyin", "bilibili"}
+                        else queries_per_platform
+                    ),
+                )
+                for plat in selected_platforms
+            }
+            queries_by_platform, query_meta_by_platform = plan_ai_discovery_queries(
+                raw_query=raw_query,
+                constraints=constraints,
+                mode=mode,
+                selected_platforms=selected_platforms,
+                taste_profile=taste_profile,
+                fallback_queries=fallback_map,
+                exclusions=req.get("exclusions"),
+                recent_queries_by_platform=recent_queries,
+                llm_post=llm_post,
+                seed_key=request_id,
+                max_queries_per_platform=queries_per_platform,
+            )
+        else:
+            queries_by_platform = expand_search_queries(
+                raw_query=raw_query,
+                constraints=constraints,
+                mode=mode,
+                selected_platforms=selected_platforms,
+                taste_profile=taste_profile,
+                llm_post=llm_post,
+                seed_key=request_id,
+                exclusions=req.get("exclusions"),
+                recent_queries_by_platform=recent_queries,
+                max_queries_per_platform=queries_per_platform,
+            )
+        if strict_quality_metrics and llm_post is None:
+            record_discovery_queries(
+                queries_by_platform,
+                query_meta_by_platform=query_meta_by_platform,
+            )
 
         # 2. Search platforms & apply Method A exclusion + deduplication.
         deduped_raw: dict[str, dict[str, Any]] = {}
-        for platform in selected_platforms:
-            plat_queries = (queries_by_platform.get(platform) or [])[:MAX_QUERIES_PER_PLATFORM]
-            for keyword in plat_queries:
-                try:
-                    found = search_fn(platform, keyword, MAX_SEARCH_RESULTS_PER_QUERY) or []
-                except Exception as exc:
-                    LOGGER.warning(
-                        "Recommendation search failed on %s for query %r (%s)",
-                        platform,
-                        keyword,
-                        type(exc).__name__,
+
+        def _run_search_wave(
+            wave_queries: dict[str, list[str]],
+            *,
+            per_plat_cap: int,
+            wave_meta: dict[str, list[dict[str, str]]] | None = None,
+        ) -> list[dict[str, Any]]:
+            nonlocal scanned_count, excluded_existing
+            wave_new: list[dict[str, Any]] = []
+            meta_lookup = wave_meta or {}
+            for platform in selected_platforms:
+                plat_queries = (wave_queries.get(platform) or [])[:per_plat_cap]
+                plat_meta = meta_lookup.get(platform) or []
+                for q_idx, keyword in enumerate(plat_queries):
+                    q_meta = (
+                        plat_meta[q_idx]
+                        if q_idx < len(plat_meta) and isinstance(plat_meta[q_idx], dict)
+                        else {}
                     )
-                    continue
-                for item in found:
-                    if not isinstance(item, dict) or not item.get("profile_url"):
+                    search_lang = (
+                        str(q_meta.get("lang") or "").strip().lower()
+                        or detect_text_language(keyword)
+                        or ("zh" if platform in {"douyin", "bilibili"} else "")
+                    )
+                    search_strategy = str(q_meta.get("strategy") or "").strip().lower()
+                    try:
+                        found = search_fn(platform, keyword, MAX_SEARCH_RESULTS_PER_QUERY) or []
+                    except Exception as exc:
+                        LOGGER.warning(
+                            "Recommendation search failed on %s for query %r (%s)",
+                            platform,
+                            keyword,
+                            type(exc).__name__,
+                        )
                         continue
-                    scanned_count += 1
-                    if exclusions.is_excluded(
-                        platform=item.get("platform") or platform,
-                        profile_url=item.get("profile_url"),
-                        account_id=item.get("platform_account_id"),
-                        handle=item.get("handle"),
-                    ):
-                        excluded_existing += 1
-                        continue
-                    norm_url = normalize_account_url(item["profile_url"])
-                    if not norm_url:
-                        continue
-                    key = f"{platform}:{norm_url}"
-                    if key not in deduped_raw:
-                        deduped_raw[key] = {**item, "platform": platform}
-            _heartbeat()
+                    for item in found:
+                        if not isinstance(item, dict) or not item.get("profile_url"):
+                            continue
+                        scanned_count += 1
+                        if exclusions.is_excluded(
+                            platform=item.get("platform") or platform,
+                            profile_url=item.get("profile_url"),
+                            account_id=item.get("platform_account_id"),
+                            handle=item.get("handle"),
+                        ):
+                            excluded_existing += 1
+                            continue
+                        norm_url = normalize_account_url(item["profile_url"])
+                        if not norm_url:
+                            continue
+                        key = f"{platform}:{norm_url}"
+                        if key not in deduped_raw:
+                            entry = {
+                                **item,
+                                "platform": platform,
+                                "_search_lang": search_lang,
+                                "_search_strategy": search_strategy,
+                            }
+                            deduped_raw[key] = entry
+                            wave_new.append(entry)
+                _heartbeat()
+            return wave_new
+
+        _run_search_wave(
+            queries_by_platform,
+            per_plat_cap=queries_per_platform,
+            wave_meta=query_meta_by_platform,
+        )
 
         # 3. Pre-filter to deep-eval budget (scales with max_results) with LLM batch rerank.
         deep_pool = select_candidates_for_deep_eval(
@@ -1851,60 +2941,143 @@ def execute_recommendation_request(
         # 4. Run Level 2 deep evidence collection (preserving matched_post_id) + verification.
         evaluated: list[dict[str, Any]] = []
         seen_resolved_keys: set[str] = set()
-        for cand in deep_pool:
-            _heartbeat()
-            try:
-                snapshot = collect_fn(
-                    cand["profile_url"],
-                    cand.get("matched_post_id"),
-                    cand.get("matched_post_url"),
+
+        def _deep_eval_pool(pool: list[dict[str, Any]]) -> None:
+            nonlocal excluded_existing, deep_errors, failed_hard, failed_entertainment_or_topic
+            nonlocal failed_peak_likes, failed_followers, failed_p2_consistency
+            for cand in pool:
+                _heartbeat()
+                try:
+                    snapshot = collect_fn(
+                        cand["profile_url"],
+                        cand.get("matched_post_id"),
+                        cand.get("matched_post_url"),
+                    )
+                except Exception as exc:
+                    deep_errors += 1
+                    LOGGER.warning(
+                        "Recommendation deep collect failed for %s (%s)",
+                        cand.get("profile_url"),
+                        type(exc).__name__,
+                    )
+                    continue
+
+                if not isinstance(snapshot, dict):
+                    continue
+                if snapshot.get("sample_frame_dir"):
+                    dirs_to_cleanup.append(str(snapshot["sample_frame_dir"]))
+                if snapshot.get("sample_media_dir"):
+                    dirs_to_cleanup.append(str(snapshot["sample_media_dir"]))
+
+                # Second-pass Method A exclusion after canonical profile_url & account_id resolve.
+                if exclusions.is_excluded(
+                    platform=snapshot.get("platform") or cand["platform"],
+                    profile_url=snapshot.get("profile_url") or cand["profile_url"],
+                    account_id=snapshot.get("account_id"),
+                    handle=snapshot.get("handle") or cand.get("handle"),
+                ):
+                    excluded_existing += 1
+                    continue
+
+                resolved_id = snapshot.get("account_id") or normalize_account_url(
+                    snapshot.get("profile_url")
                 )
-            except Exception as exc:
-                deep_errors += 1
-                LOGGER.warning(
-                    "Recommendation deep collect failed for %s (%s)",
-                    cand.get("profile_url"),
-                    type(exc).__name__,
+                resolved_key = f"{snapshot.get('platform')}:{resolved_id}"
+                if resolved_key in seen_resolved_keys:
+                    continue
+                seen_resolved_keys.add(resolved_key)
+
+                assessment = classify_fn(snapshot, str(uuid.uuid4()))
+                verification = verify_candidate_constraints(
+                    constraints,
+                    snapshot,
+                    assessment,
+                    matched_likes=_safe_nonneg_int(cand.get("matched_likes")),
+                    require_verified_quality_metrics=strict_quality_metrics,
                 )
-                continue
+                if not verification["passed"]:
+                    failed_hard += 1
+                    reasons_list = list(verification.get("fail_reasons") or [])
+                    if any(
+                        r.startswith(("excluded_entertainment", "not_knowledge_channel"))
+                        for r in reasons_list
+                    ):
+                        failed_entertainment_or_topic += 1
+                    if any(r.startswith("peak_likes_") for r in reasons_list):
+                        failed_peak_likes += 1
+                    if any(r.startswith("followers_") for r in reasons_list):
+                        failed_followers += 1
+                    if any(r.startswith("p2_consistency_") for r in reasons_list):
+                        failed_p2_consistency += 1
+                evaluated.append(
+                    {
+                        "search_candidate": cand,
+                        "snapshot": snapshot,
+                        "assessment": assessment,
+                        "verification": verification,
+                    }
+                )
 
-            if not isinstance(snapshot, dict):
-                continue
-            if snapshot.get("sample_frame_dir"):
-                dirs_to_cleanup.append(str(snapshot["sample_frame_dir"]))
-            if snapshot.get("sample_media_dir"):
-                dirs_to_cleanup.append(str(snapshot["sample_media_dir"]))
+        _deep_eval_pool(deep_pool)
 
-            # Second-pass Method A exclusion after canonical profile_url & account_id resolve.
-            if exclusions.is_excluded(
-                platform=snapshot.get("platform") or cand["platform"],
-                profile_url=snapshot.get("profile_url") or cand["profile_url"],
-                account_id=snapshot.get("account_id"),
-                handle=snapshot.get("handle") or cand.get("handle"),
-            ):
-                excluded_existing += 1
-                continue
-
-            resolved_id = snapshot.get("account_id") or normalize_account_url(
-                snapshot.get("profile_url")
+        # 4b. Adaptive Wave-2 AI Pivot when strict discovery yields too few passing channels.
+        wave2_triggered = False
+        wave2_queries_by_platform: dict[str, list[str]] = {}
+        wave1_passed = sum(1 for e in evaluated if e["verification"].get("passed"))
+        if (
+            strict_quality_metrics
+            and wave1_passed < min(3, max_results)
+            and is_recommendation_llm_available(llm_post=llm_post)
+        ):
+            evaluated_handles = [
+                str(e["snapshot"].get("handle") or e["snapshot"].get("display_name") or "").strip()
+                for e in evaluated
+                if str(
+                    e["snapshot"].get("handle") or e["snapshot"].get("display_name") or ""
+                ).strip()
+            ]
+            wave2_queries_by_platform, wave2_meta = plan_wave2_pivot_queries(
+                raw_query=raw_query,
+                constraints=constraints,
+                selected_platforms=selected_platforms,
+                tried_queries_by_platform=queries_by_platform,
+                evaluated_handles=evaluated_handles,
+                failure_stats={
+                    "deep_evaluated": len(evaluated),
+                    "passed": wave1_passed,
+                    "failed_peak_likes": failed_peak_likes,
+                    "failed_followers": failed_followers,
+                    "failed_p2_consistency": failed_p2_consistency,
+                    "failed_entertainment_or_topic": failed_entertainment_or_topic,
+                },
+                exclusions=req.get("exclusions"),
+                llm_post=llm_post,
+                seed_key=request_id,
             )
-            resolved_key = f"{snapshot.get('platform')}:{resolved_id}"
-            if resolved_key in seen_resolved_keys:
-                continue
-            seen_resolved_keys.add(resolved_key)
-
-            assessment = classify_fn(snapshot, str(uuid.uuid4()))
-            verification = verify_candidate_constraints(constraints, snapshot, assessment)
-            if not verification["passed"]:
-                failed_hard += 1
-            evaluated.append(
-                {
-                    "search_candidate": cand,
-                    "snapshot": snapshot,
-                    "assessment": assessment,
-                    "verification": verification,
-                }
-            )
+            if wave2_queries_by_platform:
+                wave2_triggered = True
+                if llm_post is None:
+                    record_discovery_queries(
+                        wave2_queries_by_platform,
+                        query_meta_by_platform=wave2_meta,
+                    )
+                wave2_new = _run_search_wave(
+                    wave2_queries_by_platform,
+                    per_plat_cap=3,
+                    wave_meta=wave2_meta,
+                )
+                if wave2_new:
+                    wave2_budget = min(12, max(6, max_results))
+                    wave2_pool = select_candidates_for_deep_eval(
+                        wave2_new,
+                        raw_query=raw_query,
+                        constraints=constraints,
+                        taste_profile=taste_profile,
+                        limit=wave2_budget,
+                        mode=mode,
+                        llm_post=llm_post,
+                    )
+                    _deep_eval_pool(wave2_pool)
 
         # 5. Rank survivors (verified above partial_unverified, with LLM relevance judge).
         passed_hard_count = sum(1 for e in evaluated if e["verification"].get("passed"))
@@ -1976,8 +3149,13 @@ def execute_recommendation_request(
                         "avg_post_views": item.get("avg_post_views"),
                         "median_post_views": item.get("median_post_views"),
                         "median_post_likes": item.get("median_post_likes"),
+                        "max_post_likes": item.get("max_post_likes"),
+                        "viral_100k_likes_count": item.get("viral_100k_likes_count"),
                         "view_consistency": item.get("view_consistency"),
                         "like_consistency": item.get("like_consistency"),
+                        "p2_consistency_stability": item.get("p2_consistency_stability"),
+                        "account_quality_score": item.get("account_quality_score"),
+                        "account_tier": item.get("account_tier"),
                         "evidence_depth": snap.get("evidence_depth"),
                         "inspected_video_count": snap.get("inspected_video_count"),
                         "observed_spoken_languages": ver["observed_spoken_languages"],
@@ -1997,9 +3175,15 @@ def execute_recommendation_request(
             "deep_evaluated": len(evaluated),
             "deep_errors": deep_errors,
             "failed_hard_constraints": failed_hard,
+            "failed_entertainment_or_topic": failed_entertainment_or_topic,
+            "failed_peak_likes": failed_peak_likes,
+            "failed_followers": failed_followers,
+            "failed_p2_consistency": failed_p2_consistency,
             "failed_topic_relevance": failed_topic_relevance,
             "returned_candidates": len(finish_candidates),
             "queries_by_platform": queries_by_platform,
+            "wave2_triggered": wave2_triggered,
+            "wave2_queries_by_platform": wave2_queries_by_platform,
             "sample_deliveries": sample_deliveries,
         }
         finish_payload = {
@@ -2141,11 +3325,15 @@ def process_recommendation_requests(
                 },
             )
 
-        raw_constraints = req.get("constraints")
+        raw_selected_platforms = req.get("selected_platforms")
         constraints_platforms: list[str] = []
-        if isinstance(raw_constraints, dict):
+        if isinstance(raw_selected_platforms, list):
             constraints_platforms = [
-                str(p).strip().lower() for p in (raw_constraints.get("platforms") or [])
+                str(p).strip().lower() for p in raw_selected_platforms if str(p).strip()
+            ]
+        elif isinstance(req.get("constraints"), dict):
+            constraints_platforms = [
+                str(p).strip().lower() for p in (req["constraints"].get("platforms") or [])
             ]
         browser_platforms = [p for p in constraints_platforms if p in {"tiktok", "douyin"}]
         if not browser_platforms and not constraints_platforms:

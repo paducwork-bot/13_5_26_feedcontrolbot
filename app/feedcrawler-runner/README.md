@@ -29,11 +29,12 @@ The direct provider uses `pydantic`, `structlog`, `wreq`, and `httpx` plus a pin
 namespaced Apache-2.0 upstream subset in `feedcrawler/_vendor/dtk`. It needs no
 Savetik, Seekin, external API server, Redis, or PostgreSQL.
 Inactive Facebook, Instagram and Threads modules remain in the repository.
-By default, crawler Chrome sessions use the runner-local `.chrome-feedcontrol-profile`
-profile. The
+By default, crawler Chrome sessions use the SoftwareFactory-managed profile at
+`shared/chrome-profiles/feedcontrolbot` (resolved automatically via `runner_chrome_profile_dir()`
+or overridden via `CHROME_PROFILE_DIR`). Do not store Chrome profiles inside this project. The
 runner creates that profile directory automatically and opens Chrome when a platform crawler
 needs CDP/browser access. `CHROME_PROFILE_MODE=original` keeps cookies and login sessions in
-`.chrome-feedcontrol-profile`; set `CHROME_PROFILE_MODE=copy` only when a temporary copied
+`shared/chrome-profiles/feedcontrolbot`; set `CHROME_PROFILE_MODE=copy` only when a temporary copied
 profile is preferred and new logins from that crawl do not need to persist.
 
 `ADMIN_USER_ID` belongs to the cloud project only. The runner keeps only local crawl, Cloud API, and Telegram media-sending config.
@@ -56,6 +57,7 @@ All retained videos, lossless extracted audio (`audio/audio.m4a`), subtitles/ASR
 .venv/bin/python -m feedcrawler.warehouse extract-audio
 .venv/bin/python -m feedcrawler.warehouse transcribe
 .venv/bin/python -m feedcrawler.warehouse lyrics-sync --scope music
+.venv/bin/python -m feedcrawler.warehouse repair-audio --dry-run
 .venv/bin/python -m feedcrawler.warehouse classify --scope all --concurrency 4
 .venv/bin/python -m feedcrawler.warehouse backfill-metrics
 .venv/bin/python -m feedcrawler.warehouse publish-telegram --dry-run

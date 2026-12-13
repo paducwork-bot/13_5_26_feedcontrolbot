@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { assertInternalAuth, assertWebhookAuth } from "./auth";
+import { assertInternalAuth, assertWebhookAuth, isConfiguredAdminId } from "./auth";
 import { callTelegramApi } from "./telegram";
 import {
   type ParsedLink,
@@ -24,6 +24,11 @@ import {
   handleRecommendationStateMessage,
   handleRecommendationCallback,
 } from "./recommendations";
+import {
+  weakAccountsApi,
+  handleWeakAccountsCommand,
+  handleWeakAccountCallback,
+} from "./weak-accounts";
 
 type Bindings = {
   DB: D1Database;
@@ -35,6 +40,7 @@ type Bindings = {
   WEBHOOK_SECRET?: string;
   REQUIRE_WEBHOOK_SECRET?: string;
   ENABLE_ACCOUNT_DISCOVERY?: string;
+  SHARED_INTAKE_AUTO_APPROVE?: string;
 };
 
 type TelegramMessage = {
@@ -113,6 +119,7 @@ export const BOT_COMMANDS: TelegramBotCommand[] = [
   { command: "discovery", description: "Configure daily auto account discovery" },
   { command: "profile", description: "View your taste profile from saved videos" },
   { command: "review_accounts", description: "Review pending accounts" },
+  { command: "weak_accounts", description: "Review weak accounts to archive" },
   { command: "pools", description: "Show account pools" },
   { command: "intake", description: "Queue or recheck account links" },
   { command: "pool_status", description: "Show intake queue status" },
@@ -210,20 +217,18 @@ function truncateLines(lines: string[], limit = 3900) {
 
 function isAdminPrivate(message: TelegramMessage, env: Bindings) {
   return (
-    message.chat?.type === "private" &&
-    String(message.from?.id || "") === String(env.ADMIN_USER_ID || "")
+    message.chat?.type === "private" && isConfiguredAdminId(message.from?.id, env.ADMIN_USER_ID)
   );
 }
 
 function isAdminAuthorizedCallback(query: TelegramCallbackQuery, env: Bindings) {
+  if (!isConfiguredAdminId(query.from?.id, env.ADMIN_USER_ID)) return false;
   const chat = query.message?.chat;
   const isPrivate = chat?.type === "private";
   const isReviewGroup =
-    String(chat?.id || "") === String(env.GROUP_CHAT_ID || "") &&
+    isConfiguredAdminId(chat?.id, env.GROUP_CHAT_ID) &&
     ["group", "supergroup"].includes(chat?.type || "");
-  return (
-    (isPrivate || isReviewGroup) && String(query.from?.id || "") === String(env.ADMIN_USER_ID || "")
-  );
+  return isPrivate || isReviewGroup;
 }
 
 function adminUserId(message: TelegramMessage | TelegramCallbackQuery, env: Bindings) {
@@ -277,29 +282,53 @@ async function answerCallback(env: Bindings, callbackQueryId: string, text?: str
 }
 
 let botCommandsSynced = false;
+let botCommandsSyncInFlight: Promise<void> | null = null;
 
 async function syncBotCommandMenu(env: Bindings) {
   if (botCommandsSynced) return;
-  try {
-    await telegram(env, "setMyCommands", {
-      commands: BOT_COMMANDS,
-      scope: { type: "default" },
-    });
-    await telegram(env, "setMyCommands", {
-      commands: BOT_COMMANDS,
-      scope: { type: "all_private_chats" },
-    });
-    if (env.ADMIN_USER_ID) {
-      const adminChatId = /^\d+$/.test(env.ADMIN_USER_ID)
-        ? Number(env.ADMIN_USER_ID)
-        : env.ADMIN_USER_ID;
-      await telegram(env, "deleteMyCommands", {
-        scope: { type: "chat", chat_id: adminChatId },
+  if (botCommandsSyncInFlight) return botCommandsSyncInFlight;
+  botCommandsSyncInFlight = (async () => {
+    try {
+      await telegram(env, "setMyCommands", {
+        commands: BOT_COMMANDS,
+        scope: { type: "default" },
       });
+      await telegram(env, "setMyCommands", {
+        commands: BOT_COMMANDS,
+        scope: { type: "all_private_chats" },
+      });
+      if (env.ADMIN_USER_ID) {
+        const adminChatId = /^\d+$/.test(env.ADMIN_USER_ID)
+          ? Number(env.ADMIN_USER_ID)
+          : env.ADMIN_USER_ID;
+        await telegram(env, "deleteMyCommands", {
+          scope: { type: "chat", chat_id: adminChatId },
+        });
+      }
+      botCommandsSynced = true;
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          event: "sync_bot_commands_failed",
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+    } finally {
+      botCommandsSyncInFlight = null;
     }
-    botCommandsSynced = true;
-  } catch (error) {
-    console.error("sync_bot_commands_failed", error);
+  })();
+  return botCommandsSyncInFlight;
+}
+
+function parseJsonObjectSafe(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
   }
 }
 
@@ -317,13 +346,15 @@ async function setAdminState(
 }
 
 async function getAdminState(env: Bindings, userId: string): Promise<AdminState | null> {
-  const row = await env.DB.prepare("SELECT action, payload FROM Admin_State WHERE user_id = ?")
+  const row = await env.DB.prepare(
+    "SELECT action, payload FROM Admin_State WHERE user_id = ? AND updated_at >= datetime('now', '-24 hours')",
+  )
     .bind(userId)
     .first<{ action: string; payload: string }>();
   if (!row) return null;
   return {
     action: row.action,
-    payload: JSON.parse(row.payload || "{}") as Record<string, unknown>,
+    payload: parseJsonObjectSafe(row.payload),
   };
 }
 
@@ -331,31 +362,44 @@ async function clearAdminState(env: Bindings, userId: string) {
   await env.DB.prepare("DELETE FROM Admin_State WHERE user_id = ?").bind(userId).run();
 }
 
+async function createCallbackTokensBatch(
+  env: Bindings,
+  items: Array<{ action: string; payload?: Record<string, unknown> }>,
+): Promise<string[]> {
+  if (!items.length) return [];
+  const tokens = items.map(() => crypto.randomUUID().replace(/-/g, ""));
+  const statements: D1PreparedStatement[] = [
+    env.DB.prepare("DELETE FROM Callback_Tokens WHERE created_at < datetime('now', '-7 days')"),
+    ...items.map((item, idx) =>
+      env.DB.prepare(
+        "INSERT INTO Callback_Tokens (token, action, payload, created_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+      ).bind(tokens[idx], item.action, JSON.stringify(item.payload || {})),
+    ),
+  ];
+  await runChunkedBatch(env.DB, statements);
+  return tokens.map((token) => `${CALLBACK_PREFIX}${token}`);
+}
+
 async function createCallbackToken(
   env: Bindings,
   action: string,
   payload: Record<string, unknown> = {},
 ) {
-  const token = crypto.randomUUID().replace(/-/g, "");
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM Callback_Tokens WHERE created_at < datetime('now', '-7 days')"),
-    env.DB.prepare(
-      "INSERT INTO Callback_Tokens (token, action, payload, created_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
-    ).bind(token, action, JSON.stringify(payload)),
-  ]);
-  return `${CALLBACK_PREFIX}${token}`;
+  const [callbackData] = await createCallbackTokensBatch(env, [{ action, payload }]);
+  return callbackData;
 }
 
 async function consumeCallbackToken(env: Bindings, callbackData: string) {
   const token = callbackData.slice(CALLBACK_PREFIX.length);
-  const row = await env.DB.prepare("SELECT action, payload FROM Callback_Tokens WHERE token = ?")
+  const row = await env.DB.prepare(
+    "DELETE FROM Callback_Tokens WHERE token = ? AND created_at >= datetime('now', '-7 days') RETURNING action, payload",
+  )
     .bind(token)
     .first<CallbackTokenRow>();
   if (!row) throw new Error("This button has expired. Please run the command again.");
-  await env.DB.prepare("DELETE FROM Callback_Tokens WHERE token = ?").bind(token).run();
   return {
     action: row.action,
-    payload: JSON.parse(row.payload || "{}") as Record<string, unknown>,
+    payload: parseJsonObjectSafe(row.payload),
   };
 }
 
@@ -394,15 +438,21 @@ async function existingLinksByNormalizedUrl(env: Bindings) {
 }
 
 async function buildTopicSelectionKeyboard(env: Bindings, topics: TopicRow[]) {
+  const callbackTokens = await createCallbackTokensBatch(
+    env,
+    topics.map((topic) => ({
+      action: "add_link_select_topic",
+      payload: { topicName: topic.topic_name },
+    })),
+  );
   const rows: TelegramInlineButton[][] = [];
   for (let index = 0; index < topics.length; index += 2) {
     const row: TelegramInlineButton[] = [];
-    for (const topic of topics.slice(index, index + 2)) {
+    for (let offset = 0; offset < 2 && index + offset < topics.length; offset++) {
+      const topic = topics[index + offset];
       row.push({
         text: topic.topic_name,
-        callback_data: await createCallbackToken(env, "add_link_select_topic", {
-          topicName: topic.topic_name,
-        }),
+        callback_data: callbackTokens[index + offset],
       });
     }
     rows.push(row);
@@ -437,18 +487,19 @@ function paginate<T>(items: T[], page: number, pageSize: number) {
 
 async function buildDeleteLinksKeyboard(env: Bindings, links: LinkRow[], page: number) {
   const pageData = paginate(links, page, DELETE_PAGE_SIZE);
-  const rows: TelegramInlineButton[][] = [];
-
-  for (const link of pageData.items) {
-    rows.push([
-      {
-        text: link.profile_url,
-        callback_data: await createCallbackToken(env, "delete_link_item", {
-          profileUrl: link.profile_url,
-        }),
-      },
-    ]);
-  }
+  const callbackTokens = await createCallbackTokensBatch(
+    env,
+    pageData.items.map((link) => ({
+      action: "delete_link_item",
+      payload: { profileUrl: link.profile_url },
+    })),
+  );
+  const rows: TelegramInlineButton[][] = pageData.items.map((link, idx) => [
+    {
+      text: link.profile_url,
+      callback_data: callbackTokens[idx],
+    },
+  ]);
 
   const previousPage = Math.max(0, pageData.currentPage - 1);
   const nextPage = Math.min(pageData.pageCount - 1, pageData.currentPage + 1);
@@ -466,18 +517,19 @@ async function buildDeleteLinksKeyboard(env: Bindings, links: LinkRow[], page: n
 
 async function buildDeleteTopicsKeyboard(env: Bindings, topics: TopicRow[], page: number) {
   const pageData = paginate(topics, page, DELETE_PAGE_SIZE);
-  const rows: TelegramInlineButton[][] = [];
-
-  for (const topic of pageData.items) {
-    rows.push([
-      {
-        text: topic.topic_name,
-        callback_data: await createCallbackToken(env, "delete_topic_item", {
-          topicName: topic.topic_name,
-        }),
-      },
-    ]);
-  }
+  const callbackTokens = await createCallbackTokensBatch(
+    env,
+    pageData.items.map((topic) => ({
+      action: "delete_topic_item",
+      payload: { topicName: topic.topic_name },
+    })),
+  );
+  const rows: TelegramInlineButton[][] = pageData.items.map((topic, idx) => [
+    {
+      text: topic.topic_name,
+      callback_data: callbackTokens[idx],
+    },
+  ]);
 
   const previousPage = Math.max(0, pageData.currentPage - 1);
   const nextPage = Math.min(pageData.pageCount - 1, pageData.currentPage + 1);
@@ -931,6 +983,10 @@ async function handleAdminCommand(env: Bindings, message: TelegramMessage) {
       return handleProfileCommand(env, message);
     }
 
+    if (command === "/weak_accounts" || command === "/weak") {
+      return handleWeakAccountsCommand(env, message, args);
+    }
+
     if (
       ["/review_accounts", "/pools", "/discover", "/intake", "/label", "/pool_status"].includes(
         command,
@@ -985,6 +1041,16 @@ async function handleAdminCallback(env: Bindings, query: TelegramCallbackQuery) 
       }
       return handleProfileCallback(env, query);
     }
+    if (data.startsWith("weak:")) {
+      if (
+        query.message?.chat?.type !== "private" ||
+        String(query.from?.id || "") !== String(env.ADMIN_USER_ID || "")
+      ) {
+        await answerCallback(env, query.id, "Unauthorized.");
+        return;
+      }
+      return handleWeakAccountCallback(env, query);
+    }
     if (
       data.startsWith("review:") ||
       data.startsWith("intake:") ||
@@ -994,6 +1060,11 @@ async function handleAdminCallback(env: Bindings, query: TelegramCallbackQuery) 
     ) {
       return handlePoolCallback(env, query);
     }
+    if (query.message?.chat?.type !== "private") {
+      await answerCallback(env, query.id, "Unauthorized.");
+      return;
+    }
+
     if (data === FLOW_CANCEL_CALLBACK) {
       await clearAdminState(env, userId);
       await answerCallback(env, query.id, "Canceled.");
@@ -1124,7 +1195,7 @@ async function handleAdminCallback(env: Bindings, query: TelegramCallbackQuery) 
 }
 
 function scheduleBotCommandSync(c: { env: Bindings; executionCtx?: ExecutionContext }) {
-  if (botCommandsSynced) return;
+  if (botCommandsSynced || botCommandsSyncInFlight) return;
   try {
     const ctx = c.executionCtx;
     if (ctx && typeof ctx.waitUntil === "function") {
@@ -1132,14 +1203,42 @@ function scheduleBotCommandSync(c: { env: Bindings; executionCtx?: ExecutionCont
       return;
     }
   } catch {
-    // No Cloudflare ExecutionContext in unit test runtime
+    // No Cloudflare ExecutionContext in unit test runtime; skip floating network sync.
   }
-  void syncBotCommandMenu(c.env);
 }
 
+app.onError((error, c) => {
+  const isDb = error instanceof Error && error.message.startsWith("D1_");
+  console.error(
+    JSON.stringify({
+      event: "worker_unhandled_error",
+      path: new URL(c.req.url).pathname,
+      error: error instanceof Error ? error.message : String(error),
+    }),
+  );
+  return c.json({ error: isDb ? "database_unavailable" : "internal_error" }, isDb ? 503 : 500);
+});
+
 app.post("/webhook", async (c) => {
-  if (!assertWebhookAuth(c.req.raw, c.env)) return jsonError("unauthorized", 401);
-  const update = await c.req.json<any>();
+  if (!(await assertWebhookAuth(c.req.raw, c.env))) {
+    const reason = !(c.env.WEBHOOK_SECRET || "").trim()
+      ? "missing_webhook_secret"
+      : c.req.raw.headers.get("x-telegram-bot-api-secret-token")
+        ? "invalid_webhook_secret"
+        : "missing_telegram_secret_header";
+    console.error(JSON.stringify({ event: "webhook_auth_rejected", reason }));
+    return jsonError("unauthorized", 401);
+  }
+  let update: Record<string, unknown>;
+  try {
+    const parsed = await c.req.json<unknown>();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return jsonError("invalid_json_payload", 400);
+    }
+    update = parsed as Record<string, unknown>;
+  } catch {
+    return jsonError("invalid_json_payload", 400);
+  }
   try {
     const message = update.message as TelegramMessage | undefined;
     if (message && isAdminPrivate(message, c.env)) {
@@ -1152,16 +1251,22 @@ app.post("/webhook", async (c) => {
       await handleAdminCallback(c.env, callbackQuery);
     }
   } catch (error) {
-    console.error("telegram_webhook_error", error);
+    console.error(
+      JSON.stringify({
+        event: "telegram_webhook_error",
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
   }
   return c.json({ ok: true });
 });
 
+app.route("/api/catalog/weak-accounts", weakAccountsApi);
 app.route("/api/catalog", poolApi);
 app.route("/api/recommendations", recommendationApi);
 
 app.get("/api/targets", async (c) => {
-  if (!assertInternalAuth(c.req.raw, c.env)) return jsonError("unauthorized", 401);
+  if (!(await assertInternalAuth(c.req.raw, c.env))) return jsonError("unauthorized", 401);
   const { results } = await c.env.DB.prepare(
     "SELECT Links.profile_url, Links.topic_name, Topics.thread_id FROM Links JOIN Topics ON Topics.topic_name = Links.topic_name ORDER BY Links.profile_url",
   ).all<{ profile_url: string; topic_name: string; thread_id: number }>();
@@ -1173,7 +1278,7 @@ app.get("/api/targets", async (c) => {
 });
 
 app.get("/api/history", async (c) => {
-  if (!assertInternalAuth(c.req.raw, c.env)) return jsonError("unauthorized", 401);
+  if (!(await assertInternalAuth(c.req.raw, c.env))) return jsonError("unauthorized", 401);
   const rawLimit = c.req.query("limit");
   const rawOffset = c.req.query("offset");
   const since = (c.req.query("since") || "").trim();
@@ -1207,14 +1312,31 @@ app.get("/api/history", async (c) => {
   return c.json(results.map((row) => row.video_id));
 });
 
+const SYNC_MAX_ITEMS = 1000;
+
 app.post("/api/sync", async (c) => {
-  if (!assertInternalAuth(c.req.raw, c.env)) return jsonError("unauthorized", 401);
-  const payload = await c.req.json<{ sent?: SyncItem[]; failed?: SyncItem[] }>();
-  const sent = Array.isArray(payload.sent) ? payload.sent : [];
-  const failed = Array.isArray(payload.failed) ? payload.failed : [];
+  if (!(await assertInternalAuth(c.req.raw, c.env))) return jsonError("unauthorized", 401);
+  let payload: { sent?: SyncItem[]; failed?: SyncItem[] };
+  try {
+    payload = await c.req.json<{ sent?: SyncItem[]; failed?: SyncItem[] }>();
+  } catch {
+    return jsonError("invalid_json_payload", 400);
+  }
+  const rawSent = Array.isArray(payload?.sent) ? payload.sent : [];
+  const rawFailed = Array.isArray(payload?.failed) ? payload.failed : [];
+  if (rawSent.length + rawFailed.length > SYNC_MAX_ITEMS) {
+    return jsonError("sync_payload_too_large", 413);
+  }
+  const sent = rawSent.filter((item) => item && typeof item.video_id === "string" && item.video_id);
+  const failed = rawFailed
+    .filter((item) => item && typeof item.video_id === "string" && item.video_id)
+    .map((item) => ({
+      ...item,
+      error: typeof item.error === "string" ? item.error.slice(0, 1000) : item.error,
+    }));
   const statements: D1PreparedStatement[] = [];
 
-  for (const item of sent.filter((item) => item.video_id)) {
+  for (const item of sent) {
     statements.push(
       c.env.DB.prepare(
         "INSERT INTO Sent_History (video_id, profile_url, timestamp) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(video_id) DO UPDATE SET timestamp = excluded.timestamp",
@@ -1223,15 +1345,15 @@ app.post("/api/sync", async (c) => {
     statements.push(deliveryStatusStatement(c.env, item, "sent"));
   }
 
-  for (const item of failed.filter((item) => item.video_id)) {
+  for (const item of failed) {
     statements.push(deliveryStatusStatement(c.env, item, "failed"));
   }
 
   if (statements.length) await runChunkedBatch(c.env.DB, statements);
   return c.json({
     ok: true,
-    sent_synced: sent.filter((item) => item.video_id).length,
-    failed_synced: failed.filter((item) => item.video_id).length,
+    sent_synced: sent.length,
+    failed_synced: failed.length,
   });
 });
 

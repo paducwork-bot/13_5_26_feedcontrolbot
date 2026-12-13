@@ -57,6 +57,10 @@ function setup(options = {}) {
   sql.exec(readFileSync("migrations/0009_recommendation_candidate_feedback.sql", "utf8"));
   sql.exec(readFileSync("migrations/0010_scheduled_discovery.sql", "utf8"));
   sql.exec(readFileSync("migrations/0011_discovery_limit_range.sql", "utf8"));
+  sql.exec(readFileSync("migrations/0012_d1_read_optimization_indexes.sql", "utf8"));
+  sql.exec(readFileSync("migrations/0013_weak_account_reviews.sql", "utf8"));
+  sql.exec(readFileSync("migrations/0014_performance_indexes.sql", "utf8"));
+  sql.exec(readFileSync("migrations/0015_weak_account_video_cleanup.sql", "utf8"));
 
   const execute = (query, args, kind) => {
     const st = sql.prepare(query);
@@ -1343,8 +1347,8 @@ test("/discovery controls daily limit, prompt, interval, platforms, and auto-enq
   }
 });
 
-test("/api/recommendations/claim with include_scheduled=false skips scheduled discovery and claims manual /find_new only", async () => {
-  const { env } = setup();
+test("/api/recommendations/claim with include_scheduled=false skips auto-enqueue but claims already-queued discovery runs", async () => {
+  const { sql, env } = setup();
   const tg = mockTelegram();
   try {
     // Open /discovery so Discovery_Schedules row is enabled and immediately due (next_run_at IS NULL).
@@ -1357,7 +1361,7 @@ test("/api/recommendations/claim with include_scheduled=false skips scheduled di
       },
     });
 
-    // Instant 30s poller sends include_scheduled=false -> does NOT enqueue or claim scheduled discovery.
+    // Instant 30s poller sends include_scheduled=false -> does NOT auto-enqueue due scheduled discovery.
     const skipped = await recApi(env, "/claim", {
       lease_seconds: 300,
       include_scheduled: false,
@@ -1365,7 +1369,43 @@ test("/api/recommendations/claim with include_scheduled=false skips scheduled di
     assert.equal(skipped.status, 200);
     assert.equal(skipped.data, null);
 
-    // Morning batch sends default (include_scheduled=true) -> enqueues and claims scheduled discovery.
+    // User triggers "/discovery run" ("Chạy ngay") -> instant 30s poller MUST claim the queued run immediately.
+    await webhook(env, {
+      message: {
+        message_id: 302,
+        chat: { id: 1, type: "private" },
+        from: { id: 1 },
+        text: "/discovery run",
+      },
+    });
+    const instantQueued = await recApi(env, "/claim", {
+      lease_seconds: 300,
+      include_scheduled: false,
+    });
+    assert.equal(instantQueued.status, 200);
+    assert.ok(instantQueued.data);
+    assert.equal(instantQueued.data.request_source, "discovery");
+    await recApi(env, `/${instantQueued.data.request_id}/finish`, {
+      claim_token: instantQueued.data.claim_token,
+      status: "completed",
+      result_summary: {},
+      candidates: [],
+    });
+
+    // Morning jitter grace: if next_run_at is within 4h (e.g., yesterday's crawl finished later),
+    // morning batch (include_scheduled=true) still enqueues today's daily discovery instead of skipping a day.
+    const soonIso = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+    sql
+      .prepare("UPDATE Discovery_Schedules SET next_run_at = ? WHERE user_id = 'default'")
+      .run(soonIso);
+
+    const instantStillSkips = await recApi(env, "/claim", {
+      lease_seconds: 300,
+      include_scheduled: false,
+    });
+    assert.equal(instantStillSkips.status, 200);
+    assert.equal(instantStillSkips.data, null);
+
     const morning = await recApi(env, "/claim", {
       lease_seconds: 300,
       include_scheduled: true,
@@ -1557,6 +1597,136 @@ test("/profile renders unbuilt state, full video taste profile overview/details/
     assert.equal(groupAck.payload.callback_query_id, "cb-prof-group");
     assert.equal(groupAck.payload.text, "Unauthorized.");
     assert.equal(tg.calls.filter((c) => c.method === "editMessageText").length, editsBeforeUnauth);
+  } finally {
+    tg.restore();
+  }
+});
+
+test("parser recognizes knowledge-only, no_entertainment, min_peak_likes, min_followers, and min_p2_consistency while /discovery enforces high-quality defaults", async () => {
+  const parsed = parseRecommendationQuery(
+    "chỉ tìm kênh kiến thức đạo đức, tâm lý học, phật giáo, hạn chế tối đa giải trí và nhảy hay hát, có video trên 100k tim, follower 80k, đồng đều trên 85/100",
+  );
+  assert.equal(parsed.constraints.knowledge_only, true);
+  assert.ok(parsed.constraints.exclude_traits.includes("no_entertainment"));
+  assert.equal(parsed.constraints.min_peak_likes, 100_000);
+  assert.equal(parsed.constraints.min_followers, 80_000);
+  assert.equal(parsed.constraints.min_p2_consistency, 85);
+  assert.deepEqual(parsed.unresolved_fields, []);
+  assert.ok(BOT_COMMANDS.some((cmd) => cmd.command === "weak_accounts"));
+
+  const parsedLabel = parseRecommendationQuery(
+    "Chủ đề: thí nghiệm hóa học, giải thích cơ chế\nLoại trừ: giải trí, nhảy hay hát",
+  );
+  assert.deepEqual(parsedLabel.constraints.exclude_traits, ["no_entertainment"]);
+  assert.deepEqual(parsedLabel.unresolved_fields, []);
+
+  const { env } = setup();
+  const tg = mockTelegram();
+  try {
+    await webhook(env, {
+      message: {
+        message_id: 601,
+        chat: { id: 1, type: "private" },
+        from: { id: 1 },
+        text: "/discovery",
+      },
+    });
+    const cardMsg = tg.calls.filter((c) => c.method === "sendMessage").at(-1);
+    assert.ok(cardMsg.payload.text.includes("Chỉ kênh kiến thức"));
+    assert.ok(cardMsg.payload.text.includes("≥100K tim"));
+    assert.ok(cardMsg.payload.text.includes("≥100K follow (TikTok/Douyin)"));
+    assert.ok(cardMsg.payload.text.includes("≥50K (YouTube/Bilibili)"));
+    assert.ok(cardMsg.payload.text.includes("điểm đồng đều P2 >85/100"));
+
+    // Auto-enqueued discovery with empty prompt enforces knowledge_only, no_entertainment, 100K peak likes, platform followers, and P2 > 85
+    const claimed = await recApi(env, "/claim", { lease_seconds: 300 });
+    assert.equal(claimed.status, 200);
+    assert.equal(claimed.data.request_source, "discovery");
+    assert.equal(claimed.data.mode, "query_with_taste");
+    assert.equal(claimed.data.parsed_constraints.knowledge_only, true);
+    assert.ok(claimed.data.parsed_constraints.exclude_traits.includes("no_entertainment"));
+    assert.equal(claimed.data.parsed_constraints.min_peak_likes, 100_000);
+    assert.equal(claimed.data.parsed_constraints.min_p2_consistency, 85);
+    assert.deepEqual(claimed.data.parsed_constraints.min_followers_by_platform, {
+      tiktok: 100_000,
+      douyin: 100_000,
+      youtube: 50_000,
+      bilibili: 50_000,
+    });
+
+    // Empty discovery result includes diagnostic failure breakdown
+    const finishEmpty = await recApi(env, `/${claimed.data.request_id}/finish`, {
+      claim_token: claimed.data.claim_token,
+      status: "completed",
+      result_summary: {
+        scanned_candidates: 25,
+        excluded_existing: 4,
+        failed_hard_constraints: 8,
+        failed_entertainment_or_topic: 3,
+        failed_peak_likes: 2,
+        failed_followers: 1,
+        failed_p2_consistency: 2,
+      },
+      candidates: [],
+    });
+    assert.equal(finishEmpty.status, 200);
+    const emptyMsg = tg.calls.filter((c) => c.method === "sendMessage").at(-1);
+    assert.ok(emptyMsg.payload.text.includes("3 giải trí/lệch kiến thức"));
+    assert.ok(emptyMsg.payload.text.includes("2 chưa đủ đỉnh tim"));
+    assert.ok(emptyMsg.payload.text.includes("1 chưa đủ follower"));
+    assert.ok(emptyMsg.payload.text.includes("2 chưa đạt đồng đều P2 >85/100"));
+  } finally {
+    tg.restore();
+  }
+});
+
+test("parser extracts multiple spoken_languages (zh, en, de, ko, ja, es, vi), selects all 4 platforms when zh+non-zh are combined, and /discovery defaults to multilingual education", async () => {
+  const multiFree = parseRecommendationQuery(
+    "Tìm kênh giáo dục nói tiếng Trung, tiếng Anh, tiếng Đức, tiếng Hàn, tiếng Nhật, tiếng Tây Ban Nha và tiếng Việt",
+  );
+  assert.equal(multiFree.constraints.spoken_language, null);
+  assert.deepEqual(multiFree.constraints.spoken_languages, [
+    "zh",
+    "en",
+    "de",
+    "ko",
+    "ja",
+    "es",
+    "vi",
+  ]);
+  assert.deepEqual(multiFree.selected_platforms, ["tiktok", "youtube", "douyin", "bilibili"]);
+  assert.deepEqual(multiFree.unresolved_fields, []);
+
+  const multiLabel = parseRecommendationQuery(
+    "Chủ đề: khoa học\nNgôn ngữ nói: tiếng Đức hoặc tiếng Hàn hoặc tiếng Nhật\nĐịnh dạng: video",
+  );
+  assert.equal(multiLabel.constraints.spoken_language, null);
+  assert.deepEqual(multiLabel.constraints.spoken_languages, ["de", "ko", "ja"]);
+  assert.deepEqual(multiLabel.selected_platforms, ["tiktok", "youtube"]);
+
+  const { env } = setup();
+  const tg = mockTelegram();
+  try {
+    await webhook(env, {
+      message: {
+        message_id: 701,
+        chat: { id: 1, type: "private" },
+        from: { id: 1 },
+        text: "/discovery",
+      },
+    });
+    const claimed = await recApi(env, "/claim", { lease_seconds: 300 });
+    assert.equal(claimed.status, 200);
+    assert.deepEqual(claimed.data.parsed_constraints.spoken_languages, [
+      "zh",
+      "en",
+      "de",
+      "ko",
+      "ja",
+      "es",
+      "vi",
+    ]);
+    assert.deepEqual(claimed.data.parsed_constraints.low_weight_languages, ["vi"]);
   } finally {
     tg.restore();
   }

@@ -209,6 +209,38 @@ class WarehouseConcurrencyAndReconcileTest(unittest.TestCase):
             self.assertEqual(restored.execute("SELECT id FROM demo").fetchone()[0], 42)
             restored.close()
 
+    def test_delivery_retry_after_raises_on_final_attempt_and_history_file_supported(self):
+        import asyncio
+
+        from feedcrawler import delivery, ingestion
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_file = Path(tmp) / "history.txt"
+            hist_file.write_text("tiktok:111\nyoutube:222\n", encoding="utf-8")
+            parsed = ingestion.history_ids_from_env({"CRAWLER_HISTORY_FILE": str(hist_file)})
+            self.assertEqual(parsed, {"tiktok:111", "youtube:222"})
+
+        async def always_retry_after():
+            raise delivery.RetryAfter(0)
+
+        with (
+            mock.patch.object(delivery.asyncio, "sleep", new=mock.AsyncMock()),
+            self.assertRaises(delivery.RetryAfter),
+        ):
+            asyncio.run(delivery.telegram_call_with_retry(always_retry_after))
+
+    def test_connect_db_persists_user_version_and_replica_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "warehouse"
+            warehouse.init_warehouse(warehouse_dir=root)
+            with warehouse.connect_db_readonly(root) as ro:
+                ver = ro.execute("PRAGMA user_version").fetchone()[0]
+                self.assertEqual(ver, warehouse.SCHEMA_USER_VERSION)
+                indexes = {
+                    r[1] for r in ro.execute("PRAGMA index_list(telegram_replicas)").fetchall()
+                }
+                self.assertIn("idx_telegram_replicas_video_fidelity", indexes)
+
 
 if __name__ == "__main__":
     unittest.main()

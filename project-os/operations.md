@@ -1,6 +1,6 @@
 # How to Operate FeedControl
 
-Updated: 2026-11-24. Sections 1-4 describe current runtime; section 5 is design.
+Updated: 2026-12-11. Sections 1-4 describe current runtime; section 5 is design.
 Setup/environment names live in [setup](setup.md); data rules in
 [safety](safety.md). Commands below start from the repository root unless stated.
 
@@ -10,7 +10,7 @@ Setup/environment names live in [setup](setup.md); data rules in
 | --- | --- | --- |
 | Offline code validation | Follow [engineering](engineering.md) | Local test outputs |
 | Inspect one URL | Run single-target command below | Network, Chrome, local files |
-| Daily delivery | Run batch command below | Telegram sends, D1 sync, media deletion |
+| Daily delivery | Run batch command below | Telegram sends, D1 sync, warehouse ingest, staging cleanup |
 | Diagnose schedule | Inspect launchctl status and wrapper logs | Read-only |
 | Review/classify catalog | Follow proposed design in section 5 | Not an implemented command |
 
@@ -31,9 +31,11 @@ cd app/feedcrawler-runner
 .venv/bin/python run_daily.py
 ```
 
-This command sends new posts, syncs results, then deletes sent media after a
-successful sync. It does NOT build a persistent video archive. Do not use a batch
-run to test documentation or catalog design.
+This command ingests validated posts into the local Video Warehouse
+(`DATA_DIR/warehouse/` + `warehouse.sqlite3`), sends new posts to Telegram,
+syncs results to D1, runs post-crawl enrichment/ML stages, and cleans up
+delivered staging directories only (retained warehouse bundles are preserved).
+Do not use a batch run to test documentation or catalog design.
 
 ## 2. Inspect results
 
@@ -82,8 +84,9 @@ Do not run overlapping jobs against the same browser profile/debug port.
 
 The repository plist schedules 06:00 in the Mac's local timezone, not necessarily
 the operator's timezone. See [setup](setup.md#development-environment) for
-installed wrapper, lock, log paths and status commands. Manual run_daily.py
-does not acquire the launchd wrapper's lock.
+installed wrapper, lock, log paths and status commands. Both manual and launchd
+invocations of `run_daily.py` and `run_account_pools.py` coordinate via shared
+`feedcrawler.runtime` locks (crawl/Chrome lock separate from morning ML lock).
 
 Runtime data, browser profiles, sessions, archived databases, and upstream clones
 are excluded from agent orientation. Ignored by Git does not mean disposable.

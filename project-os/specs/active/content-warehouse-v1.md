@@ -1,7 +1,7 @@
 # Content Warehouse v1
 
-Status: Partially implemented (local Video Warehouse + automated video classification/grading implemented 2026-11-30; human per-video review callbacks & cloud projection remain Proposed). Updated: 2026-11-30.
-Implemented locally: `app/feedcrawler-runner/feedcrawler/warehouse.py` and `feedcrawler/video_classifier.py` manage a single runner-local folder (`DATA_DIR/warehouse/` or `WAREHOUSE_DIR`) with `warehouse.sqlite3`, relative-only asset paths, per-post self-contained bundles (`videos/<platform>/<post_id>/`), checksum verification/restore, lossless `audio.m4a` extraction, normalized `script.txt` generation, local Apple Silicon `mlx-whisper` ASR, 3-keyframe extraction, and multimodal LLM classification/grading against `taxonomy.json` (`auto_v1.json`).
+Status: Partially implemented (local Video Warehouse + automated video classification/grading implemented 2026-11-30; video scoring v2/calibration, 5-pillar Account Quality Score, 14d/120h mature crawl cadence, and 30d/50-post median baseline + paid-boost ads gate implemented 2026-12-08; human per-video review callbacks & cloud projection remain Proposed). Updated: 2026-12-08.
+Implemented locally: `app/feedcrawler-runner/feedcrawler/warehouse.py`, `feedcrawler/video_classifier.py`, `feedcrawler/channel_baseline.py`, and `feedcrawler/intelligence/{schemas,content_assessor,engagement,ranking,account_scoring,predownload_triage}.py` manage a single runner-local folder (`DATA_DIR/warehouse/` or `WAREHOUSE_DIR`) with `warehouse.sqlite3`, relative-only asset paths, per-post self-contained bundles (`videos/<platform>/<post_id>/`), checksum verification/restore, lossless `audio.m4a` extraction, normalized `script.txt` generation, local Apple Silicon `mlx-whisper` ASR, adaptive keyframes/OCR, multimodal LLM classification/grading (`auto_v3` with rubric auto-resolve + `value_score`), Bayesian engagement scoring (`engagement.v2`: `views`-based + disharmony ads gate for TikTok/YouTube/Bilibili and `likes_viewless` for Douyin, because Douyin's public web API always returns a constant `play_count=0` placeholder for non-owners), cross-rubric calibration (`ranking.v2`), 5-pillar Account Quality Score (`account_quality.v2`, zero LLM tokens, computed on every newly added channel during `account_pools.classify()` and persisted to `_catalog/jobs/*.json`, D1 `profile_stats` `aqs_*`, `_state/channel_baselines.json`, `/find_new`, and Control Center Tab 2), and the 3-tier evidence-based pre-download funnel (`CRAWLER_ACCOUNT_CADENCE_DAYS=14`, `CRAWLER_MIN_POST_AGE_HOURS=120`; Tier 1 multi-signal `Reach + SaveVol + Save/Like + Format-Aware Duration` with Tier-adaptive cutoffs, `Save-Depth Rescue`, `Anti-Clickbait`, `Paid-Boost Ads Gate`, and `Organic Viral Breakout >= 3x` protection; Tier 2 fail-open single-batch LLM caption triage before media download; Tier 3 weekly self-learning calibration into `_state/predownload_model.json` using `warehouse.sqlite3` + `rub_reco.sqlite3`, plus explicit-only `--apply` Grade-D low-value prune, and automatic post-backfill `enrich_warehouse_videos()`).
 Remaining design scope: human per-video review callbacks, remote Telegram replica verification, and cloud catalog projection.
 
 ## Objective
@@ -60,6 +60,27 @@ Use [domain model](../../domain-model.md) as the only entity/field vocabulary.
 10. Reconcile uncertain sends before retrying; do not assume exactly-once delivery.
 
 ## Intended operator flow
+
+```mermaid
+flowchart LR
+    subgraph AccountTrack["Account Intake & Pools (Creator-level)"]
+        A1["Shared URL / Candidate"] --> A2["Resolve Platform ID & Sample Posts"]
+        A2 --> A3["Propose Account Labels"]
+        A3 --> A4["Human Review"]
+        A4 -->|"Approved"| A5["Small Topic Pools"]
+    end
+
+    subgraph VideoTrack["Video Warehouse & Grading (Post-level, Independent)"]
+        B1["Discover & Validate Post"] --> B2["Retain Local Asset + Checksum"]
+        B2 --> B3{"Spoken Audio?"}
+        B3 -->|"Yes"| B4["Transcribe & Inspect Audio Gate"]
+        B3 -->|"No"| B5["Classify & Grade Video (auto_v3 + engagement.v2)"]
+        B4 --> B5
+        B5 --> B6["Deliver via Routing Policy & Reconcile"]
+    end
+
+    A5 -.->|"Monitored supply (never copies labels)"| B1
+```
 
 Shared URL or candidate account -> resolve -> sample -> propose account labels -> review -> add approved account to lists.
 Approval admits the account to curated pools; rejection leaves an auditable

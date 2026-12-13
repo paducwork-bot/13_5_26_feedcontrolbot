@@ -775,6 +775,197 @@ class WarehouseTests(unittest.TestCase):
             ):
                 self.assertIn(expected_name, restored_names)
 
+    def test_ingest_and_repair_translated_subtitles_prefer_original_track(self) -> None:
+        from feedcrawler.warehouse import repair_translated_subtitles
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            wh = base / "warehouse"
+            fake_probe = {
+                "ok": True,
+                "has_video": True,
+                "has_audio": True,
+                "video_codec": "h264",
+                "audio_codec": "aac",
+                "width": 720,
+                "height": 1280,
+                "duration_sec": 30.0,
+                "subtitle_streams": [],
+            }
+
+            # Case 1: Fresh ingest WITH metadata/subtitles.json where translated vi is longer & 01
+            staging1 = base / "staging1"
+            staging1.mkdir()
+            vid1 = staging1 / "video.mp4"
+            vid1.write_bytes(b"fake-video-1")
+            (staging1 / "subtitle_01_vi.vtt").write_text(
+                "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n"
+                "Đây là bản dịch tiếng Việt dài hơn rất nhiều, \n\n"
+                "00:00:01.000 --> 00:00:02.000\nso với câu gốc tiếng Anh.\n",
+                encoding="utf-8",
+            )
+            (staging1 / "subtitle_02_en.vtt").write_text(
+                "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nOriginal English line.\n",
+                encoding="utf-8",
+            )
+            (staging1 / "subtitles.json").write_text(
+                json.dumps(
+                    {
+                        "status": "downloaded",
+                        "track_count": 2,
+                        "tracks": [
+                            {
+                                "language": "vi",
+                                "source": "translated",
+                                "status": "downloaded",
+                                "files": ["subtitle_01_vi.vtt"],
+                            },
+                            {
+                                "language": "en",
+                                "source": "automatic",
+                                "status": "downloaded",
+                                "files": ["subtitle_02_en.vtt"],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with patch("feedcrawler.warehouse.probe_media", return_value=fake_probe):
+                m1 = ingest_post(
+                    warehouse_dir=wh,
+                    data_dir=base,
+                    history_id="tiktok:7900000000000000001",
+                    media_files=[vid1],
+                    staging_dir=staging1,
+                    extract_audio=False,
+                )
+
+            tr_by_name = {Path(t["relpath"]).name: t for t in m1["transcripts"]}
+            self.assertEqual(tr_by_name["subtitle_01_vi.vtt"]["source"], "platform_translated")
+            self.assertEqual(tr_by_name["subtitle_02_en.vtt"]["source"], "platform_automatic")
+            self.assertIsNone(tr_by_name["subtitle_01_vi.vtt"]["script_relpath"])
+            self.assertIsNotNone(tr_by_name["subtitle_02_en.vtt"]["script_relpath"])
+            script1 = (wh / m1["bundle_relpath"] / "transcripts" / "script.txt").read_text(
+                encoding="utf-8"
+            )
+            self.assertEqual(script1.strip(), "Original English line.")
+
+            # Case 2: Legacy bundle WITHOUT subtitles.json, poisoned script & video_language='vi'
+            staging2 = base / "staging2"
+            staging2.mkdir()
+            vid2 = staging2 / "video.mp4"
+            vid2.write_bytes(b"fake-video-2")
+            (staging2 / "subtitle_01_vi.vtt").write_text(
+                "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nSự thật là, \n\n"
+                "00:00:01.000 --> 00:00:02.000\nbạn càng biết rõ ai đó.\n",
+                encoding="utf-8",
+            )
+            (staging2 / "subtitle_02_en.vtt").write_text(
+                "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nThe truth is you know someone.\n",
+                encoding="utf-8",
+            )
+            with patch("feedcrawler.warehouse.probe_media", return_value=fake_probe):
+                m2 = ingest_post(
+                    warehouse_dir=wh,
+                    data_dir=base,
+                    history_id="tiktok:7900000000000000002",
+                    media_files=[vid2],
+                    staging_dir=staging2,
+                    extract_audio=False,
+                )
+
+            # Simulate legacy poisoned manifest + assessment before repair
+            b2 = wh / m2["bundle_relpath"]
+            asmt_rel = f"{m2['bundle_relpath']}/assessments/auto_v3.json"
+            asmt_path = wh / asmt_rel
+            asmt_path.parent.mkdir(parents=True, exist_ok=True)
+            asmt_doc = {
+                "schema_version": 3,
+                "version": "auto_v3",
+                "audio_type": "speech",
+                "classification": {
+                    "status": "classified_auto",
+                    "video_language": "vi",
+                    "languages": ["vi"],
+                    "instruction_language": "vi",
+                    "target_language": None,
+                    "on_screen_languages": ["en"],
+                },
+            }
+            asmt_bytes = (json.dumps(asmt_doc, indent=2) + "\n").encode("utf-8")
+            asmt_path.write_bytes(asmt_bytes)
+            mf2 = json.loads((b2 / "manifest.json").read_text(encoding="utf-8"))
+            for t in mf2["transcripts"]:
+                t["source"] = "platform_automatic"
+                if Path(t["relpath"]).name == "subtitle_01_vi.vtt":
+                    t["script_relpath"] = f"{m2['bundle_relpath']}/transcripts/script.txt"
+                else:
+                    t["script_relpath"] = None
+            mf2["video_language"] = "vi"
+            mf2["languages"] = ["vi"]
+            mf2["active_assessment_version"] = "auto_v3"
+            mf2["assessments"] = [
+                {
+                    "version": "auto_v3",
+                    "status": "classified_auto",
+                    "audio_type": "speech",
+                    "video_language": "vi",
+                    "languages": ["vi"],
+                    "instruction_language": "vi",
+                    "target_language": None,
+                    "on_screen_languages": ["en"],
+                    "relpath": asmt_rel,
+                }
+            ]
+            mf2["assets"].append(
+                {
+                    "role": "assessment",
+                    "relpath": asmt_rel,
+                    "sha256": checksum_bytes(asmt_bytes),
+                    "size_bytes": len(asmt_bytes),
+                    "media_type": "application/json",
+                    "verified_at": "2026-12-08T00:00:00Z",
+                }
+            )
+            (b2 / "manifest.json").write_text(json.dumps(mf2, indent=2) + "\n", encoding="utf-8")
+
+            report = repair_translated_subtitles(
+                warehouse_dir=wh, video_keys=["tiktok:7900000000000000002"]
+            )
+            self.assertEqual(report["repaired_videos"], 1)
+            self.assertEqual(report["fixed_languages"], 1)
+            self.assertEqual(report["rebuilt_scripts"], 1)
+            self.assertTrue(verify_warehouse(warehouse_dir=wh)["ok"])
+
+            with connect_db(wh) as conn:
+                vrow = conn.execute(
+                    "SELECT video_language, languages_json FROM videos WHERE video_key = ?",
+                    ("tiktok:7900000000000000002",),
+                ).fetchone()
+                trows = {
+                    Path(r["relpath"]).name: dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT relpath, source, script_relpath
+                        FROM transcripts
+                        WHERE video_key = ?
+                        """,
+                        ("tiktok:7900000000000000002",),
+                    ).fetchall()
+                }
+            self.assertEqual(vrow["video_language"], "en")
+            self.assertEqual(json.loads(vrow["languages_json"]), ["en"])
+            self.assertEqual(trows["subtitle_01_vi.vtt"]["source"], "platform_translated")
+            self.assertIsNone(trows["subtitle_01_vi.vtt"]["script_relpath"])
+            self.assertEqual(trows["subtitle_02_en.vtt"]["source"], "platform_automatic")
+            self.assertIsNotNone(trows["subtitle_02_en.vtt"]["script_relpath"])
+            self.assertEqual(
+                (b2 / "transcripts" / "script.txt").read_text(encoding="utf-8").strip(),
+                "The truth is you know someone.",
+            )
+
 
 def checksum_bytes(data: bytes) -> str:
     import hashlib

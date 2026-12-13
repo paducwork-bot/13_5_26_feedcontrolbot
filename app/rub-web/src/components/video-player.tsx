@@ -1,22 +1,94 @@
 import {
   ArrowLeft,
   Captions,
+  ChevronLeft,
   Ellipsis,
+  List,
   Maximize,
   Minimize,
   Pause,
   Play,
-  Volume2,
+  Settings,
   VolumeX,
 } from "lucide-react";
-import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  lazy,
+  type PointerEvent as ReactPointerEvent,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
-import type { Orientation, WarehouseVideo } from "../../shared/contracts";
+import {
+  type Orientation,
+  resolveVideoTargetLanguage,
+  type SubtitleCue,
+  type SystemVolumeSource,
+  type WarehouseVideo,
+  type WatchExitDirection,
+  type WatchMicroSignals,
+} from "../../shared/contracts";
+import { isDocumentFullscreen } from "../lib/feed-scroller";
 import { formatPlaybackTime } from "../lib/format";
 import type { SlidePreloadMode } from "../lib/preload";
+import { useSubtitleSettings } from "../lib/subtitle-settings-context";
+import { useMediaSession } from "../lib/use-media-session";
+import { useSubtitleTimeline } from "../lib/use-subtitle-timeline";
+import { type HardwareVolumeChangeEvent, toPerceptualGain } from "../lib/use-system-volume";
+import {
+  buildSwBypassMediaUrl,
+  invalidateAcceleratorMediaUrl,
+  isBufferHealthyForPreload,
+  isVideoHlsReady,
+  loadHlsModule,
+  loadVideoQualityMode,
+  resolveHlsMasterUrl,
+  resolvePosterImageUrl,
+  resolveVideoStreamUrl,
+  saveVideoQualityMode,
+  subscribeHlsReady,
+  type VideoQualityMode,
+} from "../lib/video-accelerator";
 import type { PlaybackSnapshot } from "../providers/playback";
+import { SubtitleOverlay } from "./subtitle-overlay";
+import { VolumeControl } from "./volume-control";
+
+const SubtitleListPanel = lazy(() =>
+  import("./subtitle-list-panel").then((mod) => ({ default: mod.SubtitleListPanel })),
+);
+const SubtitleSettingsModal = lazy(() =>
+  import("./subtitle-settings-modal").then((mod) => ({ default: mod.SubtitleSettingsModal })),
+);
 
 const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
+const QUALITY_MODES: readonly VideoQualityMode[] = ["auto", "1080p", "540p", "original"];
+
+interface HlsControllerLike {
+  loadSource(url: string): void;
+  attachMedia(media: HTMLMediaElement): void;
+  startLoad(): void;
+  recoverMediaError(): void;
+  destroy(): void;
+  currentLevel: number;
+  nextLevel: number;
+  levels: Array<{ height?: number; width?: number; bitrate?: number }>;
+  config?: { maxBufferLength?: number; maxMaxBufferLength?: number };
+  on(event: string, listener: (...args: any[]) => void): void;
+}
+
+function readBufferedEnd(element: HTMLVideoElement): number {
+  if (element.buffered.length === 0) return 0;
+  const current = element.currentTime;
+  for (let i = 0; i < element.buffered.length; i += 1) {
+    if (element.buffered.start(i) <= current + 0.5 && element.buffered.end(i) >= current) {
+      return element.buffered.end(i);
+    }
+  }
+  return element.buffered.end(element.buffered.length - 1);
+}
 
 interface ScreenOrientationWithLock extends ScreenOrientation {
   lock?: (orientation: string) => Promise<void>;
@@ -63,21 +135,36 @@ function RotateLandscapeIcon() {
   );
 }
 
+export interface SlideNavigationTracker {
+  wasEnteredFromNext: (slideIndex: number) => boolean;
+  getExitDirection: (slideIndex: number) => WatchExitDirection;
+}
+
 export interface WatchTelemetryPayload {
   videoKey: string;
   watchSec: number;
   durationSec: number | null;
   maxProgress: number;
   replays: number;
+  signals?: WatchMicroSignals;
   isBeacon?: boolean;
 }
 
 export function VideoPlayer({
   video,
   active,
+  slideIndex = 0,
   preloadMode,
   muted,
   onMutedChange,
+  volume = 1,
+  onVolumeChange,
+  systemVolumeSynced = false,
+  systemVolumeSource = "browser",
+  hardwareVolumeOnly = false,
+  canConnectLocalBridge = false,
+  onConnectLocalBridge,
+  externalVolumeChange = null,
   captionsEnabled,
   onCaptionsChange,
   playbackRate,
@@ -86,23 +173,36 @@ export function VideoPlayer({
   onAutoNextChange,
   progressTarget,
   onRetry,
+  onPrev,
   onNext,
   onReady,
+  onBufferHealthChange,
   onDispose,
   onWatchCommit,
+  navigationTracker,
   onIntrinsicSize,
   effectiveOrientation,
   landscapeFullscreen,
   onLandscapeFullscreenChange,
   cleanView,
   onCleanViewChange,
+  onOpenCreator,
   getFullscreenTarget,
 }: {
   video: WarehouseVideo;
   active: boolean;
+  slideIndex?: number;
   preloadMode: Exclude<SlidePreloadMode, "none">;
   muted: boolean;
   onMutedChange: (muted: boolean) => void;
+  volume?: number;
+  onVolumeChange?: (volume: number, immediate?: boolean) => void;
+  systemVolumeSynced?: boolean;
+  systemVolumeSource?: SystemVolumeSource;
+  hardwareVolumeOnly?: boolean;
+  canConnectLocalBridge?: boolean;
+  onConnectLocalBridge?: () => void;
+  externalVolumeChange?: HardwareVolumeChangeEvent | null;
   captionsEnabled: boolean;
   onCaptionsChange: (enabled: boolean) => void;
   playbackRate: number;
@@ -111,32 +211,68 @@ export function VideoPlayer({
   onAutoNextChange: (autoNext: boolean) => void;
   progressTarget: HTMLElement | null;
   onRetry: () => void;
+  onPrev?: () => void;
   onNext?: () => void;
   onReady?: () => void;
+  onBufferHealthChange?: (healthy: boolean, buffering: boolean) => void;
   onDispose?: () => void;
   onWatchCommit?: (payload: WatchTelemetryPayload) => void;
+  navigationTracker?: SlideNavigationTracker;
   onIntrinsicSize?: (width: number, height: number) => void;
   effectiveOrientation: Orientation;
   landscapeFullscreen: boolean;
   onLandscapeFullscreenChange: (value: boolean) => void;
   cleanView: boolean;
   onCleanViewChange: (value: boolean) => void;
+  onOpenCreator?: () => void;
   getFullscreenTarget: () => HTMLElement | null;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const optionsMenu = useRef<HTMLDetailsElement>(null);
   const readyNotifiedRef = useRef(false);
+  const lastBufferHealthRef = useRef<{ healthy: boolean; buffering: boolean }>({
+    healthy: false,
+    buffering: false,
+  });
+  const onBufferHealthChangeRef = useRef(onBufferHealthChange);
+  onBufferHealthChangeRef.current = onBufferHealthChange;
   const enteredNativeFsRef = useRef(false);
   const onDisposeRef = useRef(onDispose);
   onDisposeRef.current = onDispose;
   const onWatchCommitRef = useRef(onWatchCommit);
   onWatchCommitRef.current = onWatchCommit;
+  const navigationTrackerRef = useRef(navigationTracker);
+  navigationTrackerRef.current = navigationTracker;
+  const slideIndexRef = useRef(slideIndex);
+  slideIndexRef.current = slideIndex;
+  const volumeDragStartRef = useRef<number | null>(null);
+  const effectiveVolumeRef = useRef(muted ? 0 : volume);
+  const lastExternalSeqRef = useRef(externalVolumeChange?.seq ?? 0);
+  const prevSyncedRef = useRef(systemVolumeSynced);
   const watchStatsRef = useRef({
-    activeSinceMs: 0,
+    activeSegmentStartMs: 0,
+    accumulatedDwellMs: 0,
     watchedSec: 0,
     lastTime: 0,
     maxProgress: 0,
     replays: 0,
+    wasEnded: false,
+    pauseCount: 0,
+    pauseSec: 0,
+    pausedAtMs: 0,
+    seekBackCount: 0,
+    seekForwardCount: 0,
+    unmuteCount: 0,
+    muteCount: 0,
+    volumeUpCount: 0,
+    volumeDownCount: 0,
+    initialVolume: muted ? 0 : volume,
+    currentVolume: muted ? 0 : volume,
+    returnedFromNext: false,
+    fullscreenEntered: false,
+    slowdownUsed: false,
+    speedupUsed: false,
+    subtitleInteractions: 0,
     durationSec: video.durationSec,
     committed: false,
   });
@@ -150,15 +286,382 @@ export function VideoPlayer({
   });
   const [seek, setSeek] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [fullscreen, setFullscreen] = useState(false);
+  const [fullscreen, setFullscreen] = useState(() => isDocumentFullscreen());
   const [hudVisible, setHudVisible] = useState(true);
   const [hudTick, setHudTick] = useState(0);
   const [viewError, setViewError] = useState("");
   const [activeTrackIndex, setActiveTrackIndex] = useState(0);
+  const [creatorPullPx, setCreatorPullPx] = useState(0);
+  const [subtitleListOpen, setSubtitleListOpen] = useState(false);
+  const [subtitleSettingsOpen, setSubtitleSettingsOpen] = useState(false);
+  const [activeCue, setActiveCue] = useState<SubtitleCue | null>(null);
+  const [autoplayMutedFallback, setAutoplayMutedFallback] = useState(false);
+  const [showBufferingBadge, setShowBufferingBadge] = useState(false);
+  const [bypassSw, setBypassSw] = useState(false);
+  const [mediaErrorCode, setMediaErrorCode] = useState<number | null>(null);
+  const [qualityMode, setQualityMode] = useState<VideoQualityMode>(() => loadVideoQualityMode());
+  const [hlsFallbackToMp4, setHlsFallbackToMp4] = useState(false);
+  const [hlsActiveHeight, setHlsActiveHeight] = useState<number | null>(null);
+  const hlsMasterUrl = resolveHlsMasterUrl(video);
+  const [useHlsSession, setUseHlsSession] = useState<boolean>(
+    () => loadVideoQualityMode() !== "original" && Boolean(hlsMasterUrl) && isVideoHlsReady(video),
+  );
+  const hlsInstanceRef = useRef<HlsControllerLike | null>(null);
+  const hlsStartedLoadRef = useRef(false);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const preloadModeRef = useRef(preloadMode);
+  preloadModeRef.current = preloadMode;
+  const qualityModeRef = useRef(qualityMode);
+  qualityModeRef.current = qualityMode;
+  const playbackReadyRef = useRef(false);
+  playbackReadyRef.current = playback.ready;
+  const needsReloadOnActiveRef = useRef(false);
+  const autoRecoveryAttemptRef = useRef(0);
+  const resumeTimeAfterRecoveryRef = useRef<number | null>(null);
+  const networkRetryTimerRef = useRef<number | null>(null);
+  const baseVideoSrc = resolveVideoStreamUrl(video);
+  const effectiveVideoSrc = bypassSw ? buildSwBypassMediaUrl(baseVideoSrc) : baseVideoSrc;
+  const activeUseHls =
+    !hlsFallbackToMp4 && qualityMode !== "original" && Boolean(hlsMasterUrl) && useHlsSession;
+  const {
+    settings: subtitleSettings,
+    updateSettings: updateSubtitleSettings,
+    resetSettings: resetSubtitleSettings,
+  } = useSubtitleSettings();
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const suppressClickRef = useRef(false);
+  const swipeStateRef = useRef<{
+    pointerId: number | null;
+    startX: number;
+    startY: number;
+    startTime: number;
+    axis: "none" | "horizontal" | "vertical";
+  }>({
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    startTime: 0,
+    axis: "none",
+  });
 
   const hasSubtitles = video.subtitles.length > 0;
+  const subtitlesOn = hasSubtitles && subtitleSettings.enableVideoLearning;
+  const effectiveTrackIndex = hasSubtitles ? Math.min(activeTrackIndex, video.subtitles.length - 1) : 0;
+  const resolvedTargetLang = resolveVideoTargetLanguage(subtitleSettings);
+  const {
+    timeline: subtitleTimeline,
+    loading: subtitleLoading,
+    loadingMore: subtitleLoadingMore,
+    translating: subtitleTranslating,
+    totalCues: subtitleTotalCues,
+    translatedCount: subtitleTranslatedCount,
+    error: subtitleError,
+    warmWindowAround,
+    warmCueRange,
+    retry: retrySubtitleTimeline,
+  } = useSubtitleTimeline({
+    video,
+    active,
+    prefetch: !active && preloadMode === "auto",
+    enabled: subtitlesOn || subtitleListOpen || subtitleSettingsOpen,
+    trackIndex: effectiveTrackIndex,
+    targetLang: resolvedTargetLang,
+    needTranslation:
+      subtitleSettings.videoShowTranslation ||
+      subtitleSettings.videoSubtitleListShowTranslation ||
+      subtitleSettings.videoShowMiniDictionary,
+    needPronunciation:
+      subtitleSettings.videoShowPronunciation ||
+      subtitleSettings.videoSubtitleListShowPronunciation,
+    needGlossAlignment: subtitleSettings.videoShowMiniDictionary,
+  });
   const isFullscreenActive = fullscreen || landscapeFullscreen;
   const isPlaying = playback.status === "playing" || playback.status === "buffering";
+
+  // Delay visual buffering badge by 400ms so brief decoder/seek handoffs stay visually seamless like TikTok
+  useEffect(() => {
+    if (!active || playback.status !== "buffering") {
+      setShowBufferingBadge(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setShowBufferingBadge(true);
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [active, playback.status]);
+
+  useEffect(() => {
+    setBypassSw(false);
+    setMediaErrorCode(null);
+    setHlsFallbackToMp4(false);
+    setHlsActiveHeight(null);
+    const savedQuality = loadVideoQualityMode();
+    setQualityMode(savedQuality);
+    setUseHlsSession(
+      savedQuality !== "original" && Boolean(resolveHlsMasterUrl(video)) && isVideoHlsReady(video),
+    );
+    needsReloadOnActiveRef.current = false;
+    autoRecoveryAttemptRef.current = 0;
+    resumeTimeAfterRecoveryRef.current = null;
+    if (networkRetryTimerRef.current !== null) {
+      window.clearTimeout(networkRetryTimerRef.current);
+      networkRetryTimerRef.current = null;
+    }
+    return () => {
+      if (networkRetryTimerRef.current !== null) {
+        window.clearTimeout(networkRetryTimerRef.current);
+        networkRetryTimerRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [video.key]);
+
+  // Promote an inactive/unstarted slide to HLS ABR as soon as the server finishes transcoding it
+  useEffect(() => {
+    if (!hlsMasterUrl || useHlsSession) return;
+    const maybeAdoptHls = () => {
+      if (qualityModeRef.current === "original") return;
+      if (activeRef.current && playbackReadyRef.current) return;
+      if (isVideoHlsReady(video)) {
+        setUseHlsSession(true);
+      }
+    };
+    maybeAdoptHls();
+    return subscribeHlsReady(maybeAdoptHls);
+  }, [hlsMasterUrl, useHlsSession, video]);
+
+  // Attach dynamically-loaded hls.js (or native Safari HLS) when ABR cache is ready
+  useEffect(() => {
+    const element = videoRef.current;
+    if (!element || !activeUseHls || !hlsMasterUrl) {
+      if (hlsInstanceRef.current) {
+        hlsInstanceRef.current.destroy();
+        hlsInstanceRef.current = null;
+      }
+      setHlsActiveHeight(null);
+      return;
+    }
+
+    let cancelled = false;
+    let fatalRecoveryCount = 0;
+
+    const attach = async () => {
+      try {
+        const mod = await loadHlsModule();
+        if (cancelled) return;
+        const HlsCtor = mod.default;
+
+        if (HlsCtor.isSupported()) {
+          const initialMode = qualityModeRef.current;
+          const shouldStartLoadNow = activeRef.current || preloadModeRef.current === "auto";
+          hlsStartedLoadRef.current = shouldStartLoadNow;
+          const hls = new HlsCtor({
+            startLevel: initialMode === "1080p" ? -1 : 0,
+            autoStartLoad: shouldStartLoadNow,
+            enableWorker: true,
+            lowLatencyMode: false,
+            maxBufferLength: activeRef.current ? 18 : 4,
+            maxMaxBufferLength: activeRef.current ? 30 : 8,
+            backBufferLength: 10,
+            abrEwmaDefaultEstimate: 4_000_000,
+            xhrSetup: (xhr: XMLHttpRequest) => {
+              xhr.withCredentials = true;
+            },
+          });
+          hlsInstanceRef.current = hls as unknown as HlsControllerLike;
+
+          hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
+            if (cancelled) return;
+            const curMode = qualityModeRef.current;
+            if (curMode === "540p") {
+              hls.currentLevel = 0;
+            } else if (curMode === "1080p") {
+              hls.currentLevel = Math.max(0, hls.levels.length - 1);
+            } else {
+              hls.currentLevel = -1;
+            }
+            if ((activeRef.current || preloadModeRef.current === "auto") && !hlsStartedLoadRef.current) {
+              hlsStartedLoadRef.current = true;
+              hls.startLoad();
+            }
+            if (activeRef.current) {
+              void element.play().catch(() => {});
+            }
+          });
+
+          hls.on(HlsCtor.Events.LEVEL_SWITCHED, (_evt: unknown, data: { level: number }) => {
+            if (cancelled) return;
+            const lvl = hls.levels[data.level];
+            if (lvl?.width && lvl?.height) {
+              setHlsActiveHeight(Math.min(lvl.width, lvl.height));
+            } else if (lvl?.height) {
+              setHlsActiveHeight(lvl.height);
+            }
+          });
+
+          hls.on(
+            HlsCtor.Events.ERROR,
+            (_evt: unknown, data: { fatal?: boolean; type?: string }) => {
+              if (cancelled || !data?.fatal) return;
+              if (fatalRecoveryCount < 1) {
+                fatalRecoveryCount += 1;
+                if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR) {
+                  hls.startLoad();
+                  return;
+                }
+                if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR) {
+                  hls.recoverMediaError();
+                  return;
+                }
+              }
+              if (element.currentTime > 0.2) {
+                resumeTimeAfterRecoveryRef.current = element.currentTime;
+              }
+              invalidateAcceleratorMediaUrl(baseVideoSrc);
+              hls.destroy();
+              hlsInstanceRef.current = null;
+              setHlsFallbackToMp4(true);
+            },
+          );
+
+          hls.loadSource(hlsMasterUrl);
+          hls.attachMedia(element);
+          return;
+        }
+
+        // Native HLS fallback (iOS Safari / macOS Safari when MSE unavailable)
+        if (element.canPlayType("application/vnd.apple.mpegurl")) {
+          element.src = hlsMasterUrl;
+          element.load();
+          if (activeRef.current) {
+            void element.play().catch(() => {});
+          }
+          return;
+        }
+
+        setHlsFallbackToMp4(true);
+      } catch {
+        if (!cancelled) {
+          setHlsFallbackToMp4(true);
+        }
+      }
+    };
+
+    void attach();
+
+    return () => {
+      cancelled = true;
+      hlsStartedLoadRef.current = false;
+      if (hlsInstanceRef.current) {
+        hlsInstanceRef.current.destroy();
+        hlsInstanceRef.current = null;
+      }
+      setHlsActiveHeight(null);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeUseHls, hlsMasterUrl]);
+
+  // Expand HLS buffer budget and start loading when an off-screen/metadata slide activates or upgrades to "auto"
+  useEffect(() => {
+    const hls = hlsInstanceRef.current;
+    if (!hls || !activeUseHls) return;
+    if (hls.config) {
+      hls.config.maxBufferLength = active ? 18 : 4;
+      hls.config.maxMaxBufferLength = active ? 30 : 8;
+    }
+    if ((active || preloadMode === "auto") && !hlsStartedLoadRef.current) {
+      hlsStartedLoadRef.current = true;
+      hls.startLoad();
+    }
+  }, [active, activeUseHls, preloadMode]);
+
+  // Apply in-place ABR tier switches (auto / 1080p / 540p) without reloading the video
+  useEffect(() => {
+    const hls = hlsInstanceRef.current;
+    if (!hls || !activeUseHls) return;
+    if (qualityMode === "540p") {
+      hls.nextLevel = 0;
+    } else if (qualityMode === "1080p") {
+      hls.nextLevel = Math.max(0, hls.levels.length - 1);
+    } else if (qualityMode === "auto") {
+      hls.nextLevel = -1;
+    }
+  }, [activeUseHls, qualityMode]);
+
+  useEffect(() => {
+    setActiveTrackIndex(0);
+    setActiveCue(null);
+    if (!active) {
+      setSubtitleListOpen(false);
+      setSubtitleSettingsOpen(false);
+    }
+  }, [active, video.key]);
+
+  useEffect(() => {
+    if (!subtitleSettings.videoShowSubtitleList && subtitleListOpen) {
+      setSubtitleListOpen(false);
+    }
+  }, [subtitleListOpen, subtitleSettings.videoShowSubtitleList]);
+
+  useEffect(() => {
+    if (subtitleListOpen && !subtitleTimeline && !subtitleLoading && subtitleError) {
+      retrySubtitleTimeline();
+    }
+  }, [
+    retrySubtitleTimeline,
+    subtitleError,
+    subtitleListOpen,
+    subtitleLoading,
+    subtitleTimeline,
+  ]);
+
+  const toggleSubtitlesMaster = useCallback(() => {
+    const next = !subtitleSettings.enableVideoLearning;
+    if (next && active) {
+      watchStatsRef.current.subtitleInteractions += 1;
+    }
+    updateSubtitleSettings({ enableVideoLearning: next });
+    onCaptionsChange(next);
+  }, [active, onCaptionsChange, subtitleSettings.enableVideoLearning, updateSubtitleSettings]);
+
+  const recordSubtitleInteraction = useCallback(
+    (kind: "lookup" | "seek_back" | "seek_forward" | "copy") => {
+      if (!active) return;
+      const st = watchStatsRef.current;
+      st.subtitleInteractions += 1;
+      if (kind === "seek_back") {
+        st.seekBackCount += 1;
+      } else if (kind === "seek_forward") {
+        st.seekForwardCount += 1;
+      }
+      if (videoRef.current) {
+        st.lastTime = videoRef.current.currentTime;
+      }
+    },
+    [active],
+  );
+
+  const seekToSubtitleCue = useCallback(
+    (cue: SubtitleCue) => {
+      const el = videoRef.current;
+      if (!el) return;
+      const prevTime = el.currentTime;
+      const targetSec = Math.max(0, cue.start - subtitleSettings.videoSubtitleOffset);
+      el.currentTime = targetSec;
+      const st = watchStatsRef.current;
+      st.lastTime = targetSec;
+      st.subtitleInteractions += 1;
+      if (targetSec <= prevTime + 0.25) {
+        st.seekBackCount += 1;
+      } else if (targetSec > prevTime + 1.5) {
+        st.seekForwardCount += 1;
+      }
+      setPlayback((prev) => ({ ...prev, currentTime: targetSec }));
+      void el.play().catch(() => {});
+    },
+    [subtitleSettings.videoSubtitleOffset],
+  );
 
   const notifyReady = useCallback(() => {
     if (!readyNotifiedRef.current) {
@@ -167,47 +670,229 @@ export function VideoPlayer({
     }
   }, [onReady]);
 
-  // Track active slide watch time, completion progress, and replays; commit on swipe-away or pagehide
-  useEffect(() => {
-    const flushWatch = (isBeacon = false) => {
-      const st = watchStatsRef.current;
-      if (st.committed || st.activeSinceMs <= 0) return;
-      st.committed = true;
-      const wallElapsedSec = Math.max(0, (performance.now() - st.activeSinceMs) / 1000);
-      // Require >= 0.35s presence to ignore rapid multi-slide fling jumps
-      const effectiveWatchSec =
-        st.watchedSec > 0 ? st.watchedSec : Math.min(wallElapsedSec, 2.5);
-      if (wallElapsedSec < 0.35 && effectiveWatchSec < 0.35) return;
-      onWatchCommitRef.current?.({
-        videoKey: video.key,
-        watchSec: Number(effectiveWatchSec.toFixed(2)),
-        durationSec: st.durationSec,
-        maxProgress: Number(Math.min(1, Math.max(0, st.maxProgress)).toFixed(3)),
-        replays: st.replays,
-        isBeacon,
+  const reportBufferHealth = useCallback(
+    (element: HTMLVideoElement | null, buffering: boolean) => {
+      if (!active || !element) return;
+      const dur =
+        Number.isFinite(element.duration) && element.duration > 0
+          ? element.duration
+          : (video.durationSec ?? 0);
+      const bufEnd = readBufferedEnd(element);
+      const healthy = isBufferHealthyForPreload({
+        currentTime: element.currentTime,
+        bufferedEnd: bufEnd,
+        duration: dur,
+        readyState: element.readyState,
+        buffering,
       });
+      const prev = lastBufferHealthRef.current;
+      if (prev.healthy !== healthy || prev.buffering !== buffering) {
+        lastBufferHealthRef.current = { healthy, buffering };
+        onBufferHealthChangeRef.current?.(healthy, buffering);
+      }
+      if (healthy) {
+        notifyReady();
+      }
+    },
+    [active, notifyReady, video.durationSec],
+  );
+
+  const displayedVolume =
+    playback.muted || autoplayMutedFallback
+      ? 0
+      : hardwareVolumeOnly
+        ? 1
+        : Math.max(0, Math.min(1, volume));
+  const mediaGain = systemVolumeSynced || hardwareVolumeOnly ? 1 : toPerceptualGain(volume);
+  effectiveVolumeRef.current = displayedVolume;
+
+  // Re-anchor initialVolume baseline once when host macOS volume finishes hydrating
+  useEffect(() => {
+    const wasSynced = prevSyncedRef.current;
+    prevSyncedRef.current = systemVolumeSynced;
+    if (!wasSynced && systemVolumeSynced && active) {
+      const st = watchStatsRef.current;
+      if (
+        st.volumeUpCount === 0 &&
+        st.volumeDownCount === 0 &&
+        st.muteCount === 0 &&
+        st.unmuteCount === 0
+      ) {
+        const eff = muted || autoplayMutedFallback ? 0 : Math.max(0, Math.min(1, volume));
+        st.initialVolume = eff;
+        st.currentVolume = eff;
+      }
+    }
+  }, [active, autoplayMutedFallback, muted, systemVolumeSynced, volume]);
+
+  // Attribute host macOS hardware volume keys (F10/F11/F12) & Control Center changes to the active video
+  useEffect(() => {
+    if (!externalVolumeChange) return;
+    if (!active) {
+      lastExternalSeqRef.current = externalVolumeChange.seq;
+      return;
+    }
+    if (externalVolumeChange.seq === lastExternalSeqRef.current) return;
+    lastExternalSeqRef.current = externalVolumeChange.seq;
+    const st = watchStatsRef.current;
+    st.currentVolume = externalVolumeChange.nextEffective;
+    if (
+      (!externalVolumeChange.prevMuted && externalVolumeChange.nextMuted) ||
+      (externalVolumeChange.prevEffective > 0.005 && externalVolumeChange.nextEffective <= 0.005)
+    ) {
+      st.muteCount += 1;
+    } else if (
+      (externalVolumeChange.prevMuted && !externalVolumeChange.nextMuted) ||
+      (externalVolumeChange.prevEffective <= 0.005 && externalVolumeChange.nextEffective > 0.005)
+    ) {
+      st.unmuteCount += 1;
+    }
+    if (externalVolumeChange.nextEffective > externalVolumeChange.prevEffective + 0.015) {
+      st.volumeUpCount += 1;
+    } else if (externalVolumeChange.nextEffective < externalVolumeChange.prevEffective - 0.015) {
+      st.volumeDownCount += 1;
+    }
+  }, [active, externalVolumeChange]);
+
+  // Track active slide watch time, dwell time, replays, pauses, seeks, volume, & return navigation
+  useEffect(() => {
+    const closePauseSegment = (st: typeof watchStatsRef.current, nowMs: number) => {
+      if (st.pausedAtMs > 0) {
+        const pausedDelta = Math.max(0, (nowMs - st.pausedAtMs) / 1000);
+        st.pauseSec += Math.min(45, pausedDelta);
+        st.pausedAtMs = 0;
+      }
     };
 
-    if (active) {
+    const resetStatsWindow = (returnedFromNext: boolean) => {
+      const curVol = effectiveVolumeRef.current;
       watchStatsRef.current = {
-        activeSinceMs: performance.now(),
+        activeSegmentStartMs: document.visibilityState === "visible" ? performance.now() : 0,
+        accumulatedDwellMs: 0,
         watchedSec: 0,
         lastTime: videoRef.current?.currentTime ?? 0,
         maxProgress: 0,
         replays: 0,
+        wasEnded: false,
+        pauseCount: 0,
+        pauseSec: 0,
+        pausedAtMs: 0,
+        seekBackCount: 0,
+        seekForwardCount: 0,
+        unmuteCount: 0,
+        muteCount: 0,
+        volumeUpCount: 0,
+        volumeDownCount: 0,
+        initialVolume: curVol,
+        currentVolume: curVol,
+        returnedFromNext,
+        fullscreenEntered: false,
+        slowdownUsed: false,
+        speedupUsed: false,
+        subtitleInteractions: 0,
         durationSec: video.durationSec,
         committed: false,
       };
-      const onPageHide = () => flushWatch(true);
+    };
+
+    const flushWatch = (isBeacon = false, allowResumeAfter = false) => {
+      const st = watchStatsRef.current;
+      if (st.committed) return;
+      const nowMs = performance.now();
+      closePauseSegment(st, nowMs);
+      if (st.activeSegmentStartMs > 0) {
+        st.accumulatedDwellMs += Math.max(0, nowMs - st.activeSegmentStartMs);
+        st.activeSegmentStartMs = 0;
+      }
+
+      const dwellSec = Math.max(0, st.accumulatedDwellMs / 1000);
+      const effectiveWatchSec =
+        st.watchedSec > 0
+          ? st.watchedSec
+          : st.pauseCount > 0
+            ? Math.min(dwellSec, 1.0)
+            : Math.min(dwellSec, 2.5);
+      const hasAnyMicro = Boolean(
+        st.pauseCount > 0 ||
+          st.seekBackCount > 0 ||
+          st.seekForwardCount > 0 ||
+          st.unmuteCount > 0 ||
+          st.muteCount > 0 ||
+          st.volumeUpCount > 0 ||
+          st.volumeDownCount > 0 ||
+          st.returnedFromNext ||
+          st.fullscreenEntered ||
+          st.slowdownUsed ||
+          st.subtitleInteractions > 0,
+      );
+
+      // Require >= 0.35s presence (unless user actively interacted) to ignore rapid fling jumps
+      if (dwellSec < 0.35 && effectiveWatchSec < 0.35 && !hasAnyMicro) {
+        if (!allowResumeAfter) st.committed = true;
+        return;
+      }
+      st.committed = true;
+
+      const exitDirection: WatchExitDirection = isBeacon
+        ? "exit"
+        : (navigationTrackerRef.current?.getExitDirection(slideIndexRef.current) ?? "exit");
+      const volumeDelta = Number((st.currentVolume - st.initialVolume).toFixed(2));
+
+      const signals: WatchMicroSignals = {
+        dwellSec: Number(Math.min(dwellSec, 7200).toFixed(2)),
+        exitDirection,
+        ...(st.pauseCount > 0 ? { pauseCount: st.pauseCount } : {}),
+        ...(st.pauseSec >= 0.2 ? { pauseSec: Number(Math.min(st.pauseSec, 1800).toFixed(2)) } : {}),
+        ...(st.seekBackCount > 0 ? { seekBackCount: st.seekBackCount } : {}),
+        ...(st.seekForwardCount > 0 ? { seekForwardCount: st.seekForwardCount } : {}),
+        ...(st.unmuteCount > 0 ? { unmuteCount: st.unmuteCount } : {}),
+        ...(st.muteCount > 0 ? { muteCount: st.muteCount } : {}),
+        ...(st.volumeUpCount > 0 ? { volumeUpCount: st.volumeUpCount } : {}),
+        ...(st.volumeDownCount > 0 ? { volumeDownCount: st.volumeDownCount } : {}),
+        ...(Math.abs(volumeDelta) >= 0.02 ? { volumeDelta } : {}),
+        ...(st.returnedFromNext ? { returnedFromNext: true } : {}),
+        ...(st.fullscreenEntered ? { fullscreenEntered: true } : {}),
+        ...(st.slowdownUsed ? { slowdownUsed: true } : {}),
+        ...(st.speedupUsed ? { speedupUsed: true } : {}),
+        ...(st.subtitleInteractions > 0 ? { subtitleInteractions: st.subtitleInteractions } : {}),
+      };
+
+      onWatchCommitRef.current?.({
+        videoKey: video.key,
+        watchSec: Number(Math.min(effectiveWatchSec, 7200).toFixed(2)),
+        durationSec: st.durationSec,
+        maxProgress: Number(Math.min(1, Math.max(0, st.maxProgress)).toFixed(3)),
+        replays: st.replays,
+        signals,
+        isBeacon,
+      });
+
+      if (allowResumeAfter) {
+        resetStatsWindow(false);
+        watchStatsRef.current.activeSegmentStartMs = 0;
+      }
+    };
+
+    if (active) {
+      const enteredViaBack = Boolean(
+        navigationTrackerRef.current?.wasEnteredFromNext(slideIndexRef.current),
+      );
+      resetStatsWindow(enteredViaBack);
+      const onPageHide = () => flushWatch(true, false);
       const onVisChange = () => {
-        if (document.visibilityState === "hidden") flushWatch(true);
+        if (document.visibilityState === "hidden") {
+          flushWatch(true, true);
+        } else if (document.visibilityState === "visible") {
+          watchStatsRef.current.activeSegmentStartMs = performance.now();
+          watchStatsRef.current.committed = false;
+        }
       };
       window.addEventListener("pagehide", onPageHide);
       document.addEventListener("visibilitychange", onVisChange);
       return () => {
         window.removeEventListener("pagehide", onPageHide);
         document.removeEventListener("visibilitychange", onVisChange);
-        flushWatch(false);
+        flushWatch(false, false);
       };
     }
     return undefined;
@@ -218,9 +903,13 @@ export function VideoPlayer({
   };
 
   useEffect(() => {
-    if (!active) return;
+    setFullscreen(isDocumentFullscreen());
+    if (!active) {
+      enteredNativeFsRef.current = false;
+      return;
+    }
     const update = () => {
-      const isFs = document.fullscreenElement !== null;
+      const isFs = isDocumentFullscreen();
       setFullscreen(isFs);
       if (!isFs && enteredNativeFsRef.current) {
         enteredNativeFsRef.current = false;
@@ -270,21 +959,26 @@ export function VideoPlayer({
   const syncTracks = useCallback(
     (element: HTMLVideoElement | null) => {
       if (!element) return;
+      // Keep native browser <track> hidden because custom OnlyDict SubtitleOverlay renders captions
       const tracks = element.textTracks;
       for (let i = 0; i < tracks.length; i += 1) {
         const track = tracks[i];
         if (!track) continue;
-        track.mode = active && captionsEnabled && i === activeTrackIndex ? "showing" : "hidden";
+        track.mode = "hidden";
       }
     },
-    [active, activeTrackIndex, captionsEnabled],
+    [],
   );
 
-  // Release hardware decoder & abort in-flight Range streams cleanly on unmount
+  // Release hardware decoder, HLS instance & abort in-flight Range streams cleanly on unmount
   useEffect(() => {
     const element = videoRef.current;
     return () => {
       onDisposeRef.current?.();
+      if (hlsInstanceRef.current) {
+        hlsInstanceRef.current.destroy();
+        hlsInstanceRef.current = null;
+      }
       if (!element) return;
       element.pause();
       element.removeAttribute("src");
@@ -292,11 +986,11 @@ export function VideoPlayer({
     };
   }, []);
 
-  // When a metadata-preloaded slide upgrades to "auto", ensure ready state notifies cascade if already buffered
+  // When a metadata-preloaded slide upgrades to "auto", ensure ready state notifies cascade if frame 0 is already decoded
   useEffect(() => {
     const element = videoRef.current;
     if (!element || active || preloadMode !== "auto") return;
-    if (element.readyState >= 3) {
+    if (element.readyState >= 2) {
       notifyReady();
     }
   }, [active, notifyReady, preloadMode]);
@@ -307,37 +1001,76 @@ export function VideoPlayer({
     if (!element) return;
 
     if (!active) {
+      if (networkRetryTimerRef.current !== null) {
+        window.clearTimeout(networkRetryTimerRef.current);
+        networkRetryTimerRef.current = null;
+      }
       element.pause();
       element.muted = true;
+      setAutoplayMutedFallback(false);
       closeOptions();
       return;
     }
 
-    // Re-fire readiness immediately when promoting an already-buffered slide to active
+    // If a background preload hit a transient network/SW error off-screen, recover cleanly on activation
+    if ((needsReloadOnActiveRef.current || element.error !== null) && !activeUseHls) {
+      needsReloadOnActiveRef.current = false;
+      setMediaErrorCode(null);
+      setPlayback((prev) => ({
+        ...prev,
+        status: prev.ready ? "buffering" : "loading",
+      }));
+      element.load();
+    }
+
+    // Re-fire readiness & real buffer health immediately when promoting an already-buffered slide to active
+    lastBufferHealthRef.current = { healthy: false, buffering: false };
     if (element.readyState >= 2) {
-      onReady?.();
       setPlayback((prev) => ({
         ...prev,
         ready: true,
         duration: Number.isFinite(element.duration) ? element.duration : prev.duration,
       }));
+      reportBufferHealth(element, false);
     }
 
     if (element.ended) {
       element.currentTime = 0;
     }
     element.muted = muted;
+    element.volume = mediaGain;
     element.playbackRate = playbackRate;
+    setAutoplayMutedFallback(false);
+    setPlayback((prev) => ({ ...prev, muted }));
     syncTracks(element);
 
     let cancelled = false;
     const startPlay = async () => {
       try {
         await element.play();
+        if (!cancelled) {
+          setAutoplayMutedFallback(false);
+          setPlayback((prev) => ({ ...prev, muted: element.muted }));
+        }
       } catch (err) {
         if (cancelled) return;
         const name = err instanceof DOMException ? err.name : "";
         if (name === "NotAllowedError") {
+          // Preserve user's saved unmuted preference while letting video autoplay muted
+          // until the first user gesture unlocks audio cleanly.
+          if (!element.muted) {
+            element.muted = true;
+            setAutoplayMutedFallback(true);
+            setPlayback((prev) => ({ ...prev, muted: true }));
+            try {
+              await element.play();
+              return;
+            } catch (mutedErr) {
+              if (cancelled) return;
+              const mutedName = mutedErr instanceof DOMException ? mutedErr.name : "";
+              if (mutedName !== "NotAllowedError") return;
+            }
+          }
           setPlayback((prev) => ({ ...prev, status: "blocked", ready: true }));
         }
       }
@@ -348,16 +1081,209 @@ export function VideoPlayer({
       cancelled = true;
       element.pause();
     };
-    // Only re-trigger autoplay when active state or video source changes.
+    // Only re-trigger autoplay when active state or resolved video source (including SW-bypass / ABR mode) changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, video.videoUrl]);
+  }, [active, activeUseHls, effectiveVideoSrc]);
 
   useEffect(() => {
     const element = videoRef.current;
     if (!element || !active) return;
-    element.muted = muted;
-    setPlayback((prev) => ({ ...prev, muted }));
-  }, [active, muted]);
+    if (muted) {
+      setAutoplayMutedFallback(false);
+      element.muted = true;
+      setPlayback((prev) => ({ ...prev, muted: true }));
+      return;
+    }
+    if (autoplayMutedFallback) return;
+    element.muted = false;
+    setPlayback((prev) => ({ ...prev, muted: false }));
+    // If async hydration switched muted->false before user gesture, handle browser pause gracefully
+    if (!element.paused) {
+      void element.play().catch((err) => {
+        const name = err instanceof DOMException ? err.name : "";
+        if (name === "NotAllowedError") {
+          element.muted = true;
+          setAutoplayMutedFallback(true);
+          setPlayback((prev) => ({ ...prev, muted: true }));
+          void element.play().catch(() => {});
+        }
+      });
+    }
+  }, [active, autoplayMutedFallback, muted]);
+
+  // Automatically restore saved unmuted sound on the user's very first interaction anywhere
+  useEffect(() => {
+    if (!active || !autoplayMutedFallback || muted) return;
+    const unlockAudio = (event: Event) => {
+      if (event instanceof KeyboardEvent && (event.key === "m" || event.key === "M")) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (target?.closest(".toolbar-audio, .toolbar-volume-wrap, .mobile-sound-prompt")) {
+        return;
+      }
+      const el = videoRef.current;
+      setAutoplayMutedFallback(false);
+      const restoredVol = hardwareVolumeOnly ? 1 : Math.max(0, Math.min(1, volume));
+      if (el) {
+        el.muted = false;
+        el.volume = systemVolumeSynced || hardwareVolumeOnly ? 1 : toPerceptualGain(restoredVol);
+        if (el.paused) void el.play().catch(() => {});
+      }
+      watchStatsRef.current.initialVolume = restoredVol;
+      watchStatsRef.current.currentVolume = restoredVol;
+      setPlayback((prev) => ({ ...prev, muted: false }));
+    };
+    window.addEventListener("pointerdown", unlockAudio, { capture: true, passive: true });
+    window.addEventListener("keydown", unlockAudio, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlockAudio, { capture: true });
+      window.removeEventListener("keydown", unlockAudio, { capture: true });
+    };
+  }, [active, autoplayMutedFallback, hardwareVolumeOnly, muted, systemVolumeSynced, volume]);
+
+  useEffect(() => {
+    const element = videoRef.current;
+    if (!element || !active) return;
+    element.volume = mediaGain;
+  }, [active, mediaGain]);
+
+  const handleToggleMute = useCallback(() => {
+    const el = videoRef.current;
+    const st = watchStatsRef.current;
+    if (autoplayMutedFallback && !muted) {
+      setAutoplayMutedFallback(false);
+      const fallbackVol = hardwareVolumeOnly
+        ? 1
+        : volume > 0.01
+          ? volume
+          : systemVolumeSynced
+            ? 0.5
+            : 0.75;
+      if (el && active) {
+        el.muted = false;
+        el.volume = systemVolumeSynced || hardwareVolumeOnly ? 1 : toPerceptualGain(fallbackVol);
+        if (el.paused) void el.play().catch(() => {});
+      }
+      if (systemVolumeSynced && volume <= 0.01) {
+        onVolumeChange?.(fallbackVol, true);
+      }
+      if (active) {
+        st.unmuteCount += 1;
+        st.currentVolume = fallbackVol;
+      }
+      effectiveVolumeRef.current = fallbackVol;
+      setPlayback((prev) => ({ ...prev, muted: false }));
+      return;
+    }
+    const nextMuted = !muted && displayedVolume > 0;
+    const restoredVol = hardwareVolumeOnly
+      ? 1
+      : !nextMuted && volume <= 0.01
+        ? systemVolumeSynced
+          ? 0.5
+          : 0.75
+        : volume;
+    setAutoplayMutedFallback(false);
+    if (el && active) {
+      el.muted = nextMuted;
+      if (!nextMuted) {
+        el.volume = systemVolumeSynced || hardwareVolumeOnly ? 1 : toPerceptualGain(restoredVol);
+        if (el.paused) void el.play().catch(() => {});
+      }
+    }
+    if (active) {
+      if (nextMuted) {
+        st.muteCount += 1;
+        st.currentVolume = 0;
+      } else {
+        st.unmuteCount += 1;
+        st.currentVolume = restoredVol;
+      }
+    }
+    effectiveVolumeRef.current = nextMuted ? 0 : restoredVol;
+    setPlayback((prev) => ({ ...prev, muted: nextMuted }));
+    if (systemVolumeSynced) {
+      if (!nextMuted && volume <= 0.01) {
+        onVolumeChange?.(restoredVol, true);
+      } else {
+        onMutedChange(nextMuted);
+      }
+      return;
+    }
+    if (!hardwareVolumeOnly && !nextMuted && volume <= 0.01) {
+      onVolumeChange?.(restoredVol, true);
+    }
+    onMutedChange(nextMuted);
+  }, [
+    active,
+    autoplayMutedFallback,
+    displayedVolume,
+    hardwareVolumeOnly,
+    muted,
+    onMutedChange,
+    onVolumeChange,
+    systemVolumeSynced,
+    volume,
+  ]);
+
+  const applyVolumeLevel = useCallback(
+    (nextRaw: number, meta: { immediate: boolean; countGesture: boolean }) => {
+      const clamped = Math.max(0, Math.min(1, Number(nextRaw.toFixed(2))));
+      const prevEff = effectiveVolumeRef.current;
+      const el = videoRef.current;
+      const nextMuted = clamped <= 0.005;
+      const nextEff = nextMuted ? 0 : clamped;
+      effectiveVolumeRef.current = nextEff;
+      setAutoplayMutedFallback(false);
+      if (el && active) {
+        el.volume = systemVolumeSynced || hardwareVolumeOnly ? 1 : toPerceptualGain(clamped);
+        el.muted = nextMuted;
+        if (!nextMuted && el.paused) void el.play().catch(() => {});
+      }
+      setPlayback((prev) => ({ ...prev, muted: nextMuted }));
+      onVolumeChange?.(clamped, meta.immediate);
+      if (!systemVolumeSynced && nextMuted !== muted) {
+        onMutedChange(nextMuted);
+      }
+      if (active) {
+        const st = watchStatsRef.current;
+        st.currentVolume = nextEff;
+        if (meta.countGesture) {
+          if (prevEff <= 0.005 && clamped > 0.005) {
+            st.unmuteCount += 1;
+          } else if (prevEff > 0.005 && nextMuted) {
+            st.muteCount += 1;
+          }
+          if (clamped > prevEff + 0.015) {
+            st.volumeUpCount += 1;
+          } else if (clamped < prevEff - 0.015) {
+            st.volumeDownCount += 1;
+          }
+        }
+      }
+    },
+    [active, hardwareVolumeOnly, muted, onMutedChange, onVolumeChange, systemVolumeSynced],
+  );
+
+  const commitVolumeDragGesture = useCallback(() => {
+    const startVol = volumeDragStartRef.current;
+    volumeDragStartRef.current = null;
+    if (!active || startVol === null) return;
+    const endVol = effectiveVolumeRef.current;
+    const st = watchStatsRef.current;
+    st.currentVolume = endVol;
+    if (startVol <= 0.005 && endVol > 0.005) {
+      st.unmuteCount += 1;
+    } else if (startVol > 0.005 && endVol <= 0.005) {
+      st.muteCount += 1;
+    }
+    if (endVol > startVol + 0.015) {
+      st.volumeUpCount += 1;
+    } else if (endVol < startVol - 0.015) {
+      st.volumeDownCount += 1;
+    }
+  }, [active]);
 
   useEffect(() => {
     const element = videoRef.current;
@@ -369,48 +1295,99 @@ export function VideoPlayer({
     syncTracks(videoRef.current);
   }, [syncTracks]);
 
+  const recordUserPause = useCallback(() => {
+    if (!active || document.visibilityState !== "visible") return;
+    const st = watchStatsRef.current;
+    st.pauseCount += 1;
+    if (st.pausedAtMs <= 0) {
+      st.pausedAtMs = performance.now();
+    }
+  }, [active]);
+
   const togglePlayback = useCallback(() => {
     if (!active) return;
     const element = videoRef.current;
     if (!element) return;
     if (!element.paused && !element.ended) {
+      recordUserPause();
       element.pause();
     } else {
+      const st = watchStatsRef.current;
+      if (st.pausedAtMs > 0) {
+        st.pauseSec += Math.min(45, Math.max(0, (performance.now() - st.pausedAtMs) / 1000));
+        st.pausedAtMs = 0;
+      }
+      if (element.ended || st.wasEnded) {
+        st.replays += 1;
+        st.wasEnded = false;
+      }
       void element.play().catch(() => {
         setPlayback((prev) => ({ ...prev, status: "blocked", ready: true }));
       });
     }
-  }, [active]);
+  }, [active, recordUserPause]);
 
   const seekBy = useCallback(
     (deltaSeconds: number) => {
       if (!active) return;
       const element = videoRef.current;
       if (!element || !Number.isFinite(element.duration) || element.duration <= 0) return;
-      const next = Math.max(0, Math.min(element.duration, element.currentTime + deltaSeconds));
+      const prevTime = element.currentTime;
+      const next = Math.max(0, Math.min(element.duration, prevTime + deltaSeconds));
       element.currentTime = next;
+      const st = watchStatsRef.current;
+      st.lastTime = next;
+      if (deltaSeconds < -0.5) {
+        st.seekBackCount += 1;
+        if (prevTime >= element.duration * 0.75 && next <= element.duration * 0.15) {
+          st.replays += 1;
+        }
+      } else if (deltaSeconds > 1.0) {
+        st.seekForwardCount += 1;
+      }
       setPlayback((prev) => ({ ...prev, currentTime: next }));
     },
     [active],
   );
+
+  useMediaSession({
+    active,
+    video,
+    playing: isPlaying,
+    onPlay: () => {
+      if (videoRef.current?.paused) togglePlayback();
+    },
+    onPause: () => {
+      if (videoRef.current && !videoRef.current.paused) togglePlayback();
+    },
+    onPrev,
+    onNext,
+    onSeekBackward: () => seekBy(-5),
+    onSeekForward: () => seekBy(5),
+  });
 
   const enterLandscapeFullscreen = useCallback(async () => {
     closeOptions();
     setViewError("");
     setHudVisible(true);
     setHudTick((value) => value + 1);
+    if (active) {
+      watchStatsRef.current.fullscreenEntered = true;
+    }
     onLandscapeFullscreenChange(true);
     const target = getFullscreenTarget();
     if (document.fullscreenEnabled && target?.requestFullscreen) {
       try {
-        await target.requestFullscreen();
+        if (document.fullscreenElement !== target) {
+          await target.requestFullscreen();
+        }
         enteredNativeFsRef.current = true;
         await tryLockLandscapeOrientation();
       } catch {
         enteredNativeFsRef.current = false;
       }
     }
-  }, [getFullscreenTarget, onLandscapeFullscreenChange]);
+  }, [active, getFullscreenTarget, onLandscapeFullscreenChange]);
 
   const exitLandscapeFullscreen = useCallback(async () => {
     closeOptions();
@@ -441,11 +1418,15 @@ export function VideoPlayer({
     }
     try {
       if (document.fullscreenElement) await document.exitFullscreen();
-      else await getFullscreenTarget()?.requestFullscreen();
+      else {
+        if (active) watchStatsRef.current.fullscreenEntered = true;
+        await getFullscreenTarget()?.requestFullscreen();
+      }
     } catch {
       setViewError("Trình duyệt chưa cho phép toàn màn hình.");
     }
   }, [
+    active,
     effectiveOrientation,
     enterLandscapeFullscreen,
     exitLandscapeFullscreen,
@@ -458,7 +1439,12 @@ export function VideoPlayer({
     if (!active) return;
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
-      if (target?.closest('input, textarea, select, [contenteditable="true"], dialog')) {
+      if (
+        subtitleSettingsOpen ||
+        target?.closest(
+          'input, textarea, select, [contenteditable="true"], [role="slider"], dialog, [role="dialog"]',
+        )
+      ) {
         return;
       }
       if (event.key === "Escape" && landscapeFullscreen && !optionsMenu.current?.open) {
@@ -475,10 +1461,16 @@ export function VideoPlayer({
         seekBy(5);
       } else if (event.key === "m" || event.key === "M") {
         event.preventDefault();
-        onMutedChange(!muted);
+        handleToggleMute();
+      } else if (event.key === "=" || event.key === "+") {
+        event.preventDefault();
+        applyVolumeLevel(effectiveVolumeRef.current + 0.06, { immediate: true, countGesture: true });
+      } else if (event.key === "-" || event.key === "_") {
+        event.preventDefault();
+        applyVolumeLevel(effectiveVolumeRef.current - 0.06, { immediate: true, countGesture: true });
       } else if ((event.key === "c" || event.key === "C") && hasSubtitles) {
         event.preventDefault();
-        onCaptionsChange(!captionsEnabled);
+        toggleSubtitlesMaster();
       } else if (event.key === "f" || event.key === "F") {
         event.preventDefault();
         void toggleFullscreen();
@@ -488,34 +1480,61 @@ export function VideoPlayer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     active,
+    applyVolumeLevel,
     captionsEnabled,
     exitLandscapeFullscreen,
+    handleToggleMute,
     hasSubtitles,
     landscapeFullscreen,
-    muted,
-    onCaptionsChange,
-    onMutedChange,
     seekBy,
+    subtitleSettingsOpen,
     toggleFullscreen,
     togglePlayback,
+    toggleSubtitlesMaster,
   ]);
-
-  const readBufferedEnd = (element: HTMLVideoElement): number => {
-    if (element.buffered.length === 0) return 0;
-    const current = element.currentTime;
-    for (let i = 0; i < element.buffered.length; i += 1) {
-      if (element.buffered.start(i) <= current + 0.5 && element.buffered.end(i) >= current) {
-        return element.buffered.end(i);
-      }
-    }
-    return element.buffered.end(element.buffered.length - 1);
-  };
 
   const cycleRate = () => {
     const idx = PLAYBACK_RATES.indexOf(playbackRate as (typeof PLAYBACK_RATES)[number]);
     const next = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length] ?? 1;
+    if (active) {
+      if (next < 1) watchStatsRef.current.slowdownUsed = true;
+      else if (next > 1) watchStatsRef.current.speedupUsed = true;
+    }
     onPlaybackRateChange(next);
   };
+
+  const cycleQualityMode = () => {
+    const idx = QUALITY_MODES.indexOf(qualityMode);
+    const next = QUALITY_MODES[(idx + 1) % QUALITY_MODES.length] ?? "auto";
+    saveVideoQualityMode(next);
+    const el = videoRef.current;
+    const crossingHlsBoundary = (qualityMode === "original") !== (next === "original");
+    if (crossingHlsBoundary && el && el.currentTime > 0.2) {
+      resumeTimeAfterRecoveryRef.current = el.currentTime;
+    }
+    setQualityMode(next);
+    if (next !== "original" && hlsMasterUrl && isVideoHlsReady(video)) {
+      setHlsFallbackToMp4(false);
+      setUseHlsSession(true);
+    }
+  };
+
+  const qualityLabel =
+    qualityMode === "original"
+      ? "Bản gốc (100%)"
+      : qualityMode === "540p"
+        ? activeUseHls
+          ? "540p Mượt (ABR)"
+          : "540p (Đang chuẩn bị…)"
+        : qualityMode === "1080p"
+          ? activeUseHls
+            ? "1080p HD (ABR)"
+            : "1080p (Đang chuẩn bị…)"
+          : activeUseHls
+            ? hlsActiveHeight
+              ? `Tự động (ABR · ${hlsActiveHeight}p)`
+              : "Tự động (ABR)"
+            : "Tự động (Đang tối ưu…)";
 
   const position = seek ?? Math.min(playback.currentTime, playback.duration || playback.currentTime);
   const progress = playback.duration > 0 ? Math.min(100, (position / playback.duration) * 100) : 0;
@@ -526,15 +1545,111 @@ export function VideoPlayer({
 
   function commitSeek() {
     if (seek !== null && videoRef.current) {
+      const prevTime = videoRef.current.currentTime;
+      const dur =
+        Number.isFinite(videoRef.current.duration) && videoRef.current.duration > 0
+          ? videoRef.current.duration
+          : (video.durationSec ?? 0);
       videoRef.current.currentTime = seek;
+      if (active) {
+        const st = watchStatsRef.current;
+        st.lastTime = seek;
+        if (seek < prevTime - 0.8) {
+          st.seekBackCount += 1;
+          if (dur >= 1.5 && prevTime >= dur * 0.75 && seek <= dur * 0.15) {
+            st.replays += 1;
+          }
+        } else if (seek > prevTime + 1.5) {
+          st.seekForwardCount += 1;
+        }
+      }
       setPlayback((prev) => ({ ...prev, currentTime: seek }));
     }
     setSeek(null);
     setDragging(false);
   }
 
+  useEffect(() => {
+    if (!active) {
+      setCreatorPullPx(0);
+      swipeStateRef.current.pointerId = null;
+      swipeStateRef.current.axis = "none";
+    }
+  }, [active, video.key]);
+
+  const canSwipeCreator = Boolean(active && onOpenCreator && !landscapeFullscreen);
+  const creatorSwipeThreshold = Math.min(84, (viewportRef.current?.clientWidth || 340) * 0.22);
+
+  const handleViewportPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!canSwipeCreator || event.button > 0) return;
+    if (
+      (event.target as HTMLElement | null)?.closest(
+        "button, a, summary, input, [role='slider'], .od-subtitle-overlay, .od-subtitle-list-panel, .od-mobile-sub-rail",
+      )
+    ) {
+      return;
+    }
+    swipeStateRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startTime: performance.now(),
+      axis: "none",
+    };
+    suppressClickRef.current = false;
+  };
+
+  const handleViewportPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const st = swipeStateRef.current;
+    if (st.pointerId !== event.pointerId || !canSwipeCreator) return;
+    const dx = event.clientX - st.startX;
+    const dy = event.clientY - st.startY;
+
+    if (st.axis === "none") {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      if (dx < 0 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+        st.axis = "horizontal";
+        suppressClickRef.current = true;
+        try {
+          event.currentTarget.setPointerCapture(event.pointerId);
+        } catch {
+          // Ignore pointer capture failure on synthetic events
+        }
+      } else {
+        st.axis = "vertical";
+        return;
+      }
+    }
+
+    if (st.axis === "horizontal") {
+      setCreatorPullPx(Math.max(0, Math.min(150, -dx)));
+    }
+  };
+
+  const finishViewportPointer = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const st = swipeStateRef.current;
+    if (st.pointerId !== event.pointerId) return;
+    const dx = event.clientX - st.startX;
+    const dt = Math.max(1, performance.now() - st.startTime);
+    const wasHorizontal = st.axis === "horizontal";
+
+    st.pointerId = null;
+    st.axis = "none";
+    setCreatorPullPx(0);
+
+    if (wasHorizontal && canSwipeCreator) {
+      const fastFlick = dx < -34 && Math.abs(dx) / dt > 0.4;
+      if (dx <= -creatorSwipeThreshold || fastFlick) {
+        onOpenCreator?.();
+      }
+    }
+  };
+
+  const pullProgress = creatorPullPx > 0 ? Math.min(1, creatorPullPx / creatorSwipeThreshold) : 0;
+  const pullArmed = creatorPullPx >= creatorSwipeThreshold;
+
   return (
-    <div className="video-player">
+    <div className={`video-player ${subtitleListOpen ? "has-subtitle-list-open" : ""}`}>
       {active && (
         <div className="mobile-playback-access">
           <button
@@ -547,13 +1662,14 @@ export function VideoPlayer({
           </button>
         </div>
       )}
-      {active && playback.ready && playback.muted && (
+      {active && playback.ready && (playback.muted || autoplayMutedFallback) && (
         <button
           type="button"
-          className="mobile-sound-prompt"
-          onClick={() => onMutedChange(false)}
+          className={`mobile-sound-prompt ${autoplayMutedFallback ? "is-autoplay-blocked" : ""}`}
+          onClick={handleToggleMute}
         >
-          <VolumeX size={14} aria-hidden="true" /> Chạm để bật tiếng
+          <VolumeX size={14} aria-hidden="true" />{" "}
+          {autoplayMutedFallback ? "Chạm để mở lại tiếng" : "Chạm để bật tiếng"}
         </button>
       )}
       {active && landscapeFullscreen && (
@@ -576,20 +1692,40 @@ export function VideoPlayer({
           </span>
         </div>
       )}
-      <div className="player-viewport">
-        <div className="native-video-surface">
+      <div
+        ref={viewportRef}
+        className={`player-viewport ${canSwipeCreator ? "has-creator-swipe" : ""}`}
+        onPointerDown={handleViewportPointerDown}
+        onPointerMove={handleViewportPointerMove}
+        onPointerUp={finishViewportPointer}
+        onPointerCancel={finishViewportPointer}
+      >
+        <div
+          className={`native-video-surface ${creatorPullPx > 0 ? "is-creator-pulling" : ""}`}
+          style={
+            creatorPullPx > 0
+              ? ({
+                  transform: `translate3d(${-Math.min(30, creatorPullPx * 0.24)}px, 0, 0)`,
+                } as CSSProperties)
+              : undefined
+          }
+        >
           <video
             ref={videoRef}
-            className="native-video-element"
-            src={video.videoUrl ?? undefined}
-            poster={video.posterUrl ?? undefined}
+            className={`native-video-element ${hasSubtitles ? "has-custom-subtitles" : ""}`}
+            src={activeUseHls ? undefined : (effectiveVideoSrc ?? undefined)}
+            poster={resolvePosterImageUrl(video) ?? undefined}
             playsInline
             preload={htmlPreload}
             loop={!autoNext}
-            muted={!active || muted}
+            muted={!active || muted || autoplayMutedFallback}
             onClick={
               active
                 ? () => {
+                    if (suppressClickRef.current) {
+                      suppressClickRef.current = false;
+                      return;
+                    }
                     if (landscapeFullscreen) {
                       setHudVisible((prev) => !prev);
                       setHudTick((value) => value + 1);
@@ -605,6 +1741,17 @@ export function VideoPlayer({
               if (el.videoWidth > 0 && el.videoHeight > 0) {
                 onIntrinsicSize?.(el.videoWidth, el.videoHeight);
               }
+              if (
+                resumeTimeAfterRecoveryRef.current !== null &&
+                resumeTimeAfterRecoveryRef.current > 0.2
+              ) {
+                const targetTime = resumeTimeAfterRecoveryRef.current;
+                resumeTimeAfterRecoveryRef.current = null;
+                if (Number.isFinite(el.duration) && el.duration > 1) {
+                  el.currentTime = Math.min(targetTime, Math.max(0, el.duration - 0.5));
+                }
+              }
+              setMediaErrorCode(null);
               syncTracks(el);
               setPlayback((prev) => ({
                 ...prev,
@@ -613,12 +1760,19 @@ export function VideoPlayer({
                 buffered: readBufferedEnd(el),
               }));
             }}
-            onLoadedData={() => {
-              if (preloadMode === "auto" || active) notifyReady();
+            onLoadedData={(event) => {
+              // Background preloaded slide (active+1) notifies cascade as soon as frame 0 is decoded;
+              // active slide waits for a healthy buffer (onCanPlay/onProgress) so background preloads never starve it.
+              if (!active && preloadMode === "auto") {
+                notifyReady();
+              } else if (active) {
+                reportBufferHealth(event.currentTarget, false);
+              }
             }}
             onCanPlay={(event) => {
               const el = event.currentTarget;
-              notifyReady();
+              if (!active) notifyReady();
+              else reportBufferHealth(el, false);
               setPlayback((prev) => ({
                 ...prev,
                 ready: true,
@@ -631,11 +1785,27 @@ export function VideoPlayer({
                     : prev.status,
               }));
             }}
-            onPlay={() =>
-              setPlayback((prev) => ({ ...prev, status: "playing", ready: true }))
-            }
-            onPlaying={() => {
-              notifyReady();
+            onCanPlayThrough={(event) => {
+              if (!active) notifyReady();
+              else reportBufferHealth(event.currentTarget, false);
+            }}
+            onPlay={() => {
+              if (active) {
+                const st = watchStatsRef.current;
+                if (st.pausedAtMs > 0) {
+                  st.pauseSec += Math.min(
+                    45,
+                    Math.max(0, (performance.now() - st.pausedAtMs) / 1000),
+                  );
+                  st.pausedAtMs = 0;
+                }
+              }
+              setPlayback((prev) => ({ ...prev, status: "playing", ready: true }));
+            }}
+            onPlaying={(event) => {
+              autoRecoveryAttemptRef.current = 0;
+              setMediaErrorCode(null);
+              reportBufferHealth(event.currentTarget, false);
               setPlayback((prev) => ({ ...prev, status: "playing", ready: true }));
             }}
             onPause={() =>
@@ -644,12 +1814,16 @@ export function VideoPlayer({
                 status: prev.status === "error" ? "error" : "paused",
               }))
             }
-            onWaiting={() => {
-              if (active) setPlayback((prev) => ({ ...prev, status: "buffering" }));
+            onWaiting={(event) => {
+              if (active) {
+                reportBufferHealth(event.currentTarget, true);
+                setPlayback((prev) => ({ ...prev, status: "buffering" }));
+              }
             }}
             onTimeUpdate={(event) => {
               if (!active) return;
               const el = event.currentTarget;
+              reportBufferHealth(el, false);
               const cur = el.currentTime;
               const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : video.durationSec;
               const st = watchStatsRef.current;
@@ -661,53 +1835,131 @@ export function VideoPlayer({
               if (delta > 0 && delta <= 2.5) {
                 st.watchedSec += delta;
               } else if (
+                !dragging &&
+                seek === null &&
                 dur &&
-                dur >= 3 &&
-                st.lastTime >= dur * 0.8 &&
-                cur <= Math.min(2.0, dur * 0.25)
+                dur >= 1.5 &&
+                st.lastTime >= dur * 0.78 &&
+                cur <= Math.min(2.5, dur * 0.3)
               ) {
                 // Native HTML5 <video loop> wrapped seamlessly back to the beginning
                 st.replays += 1;
               }
               st.lastTime = cur;
-              setPlayback((prev) => ({
-                ...prev,
-                currentTime: cur,
-                duration: Number.isFinite(el.duration) ? el.duration : prev.duration,
-                buffered: readBufferedEnd(el),
-              }));
+              const nextDur = Number.isFinite(el.duration) ? el.duration : undefined;
+              const nextBuf = readBufferedEnd(el);
+              setPlayback((prev) => {
+                const durResolved = nextDur ?? prev.duration;
+                if (
+                  !dragging &&
+                  seek === null &&
+                  Math.abs(cur - prev.currentTime) < 0.25 &&
+                  Math.abs(nextBuf - prev.buffered) < 1 &&
+                  durResolved === prev.duration
+                ) {
+                  return prev;
+                }
+                return {
+                  ...prev,
+                  currentTime: cur,
+                  duration: durResolved,
+                  buffered: nextBuf,
+                };
+              });
             }}
             onProgress={(event) => {
+              if (!active) return;
               const el = event.currentTarget;
-              setPlayback((prev) => ({
-                ...prev,
-                buffered: readBufferedEnd(el),
-              }));
+              reportBufferHealth(el, el.readyState < 3 && !el.paused);
+              const nextBuf = readBufferedEnd(el);
+              setPlayback((prev) =>
+                Math.abs(nextBuf - prev.buffered) < 0.5 ? prev : { ...prev, buffered: nextBuf },
+              );
             }}
             onEnded={() => {
               if (active) {
                 watchStatsRef.current.maxProgress = 1;
+                watchStatsRef.current.wasEnded = true;
               }
               setPlayback((prev) => ({ ...prev, status: "ended" }));
               if (active && autoNext && onNext) onNext();
             }}
-            onError={() => {
-              // Do not stall lookahead cascade if a video fails to decode
+            onError={(event) => {
+              const el = event.currentTarget;
+              const errCode = el.error?.code ?? 0;
+              invalidateAcceleratorMediaUrl(baseVideoSrc);
+
+              // If HLS playback errored at the <video> element level, fall back cleanly to original MP4
+              if (activeUseHls) {
+                if (el.currentTime > 0.2) {
+                  resumeTimeAfterRecoveryRef.current = el.currentTime;
+                }
+                setHlsFallbackToMp4(true);
+                return;
+              }
+
+              // Background preloaded slide errored off-screen (e.g., tunnel reset or aborted preload):
+              // never lock the slide in error state — reload cleanly if/when user swipes to it!
+              if (!active) {
+                needsReloadOnActiveRef.current = true;
+                notifyReady();
+                return;
+              }
+
+              // MEDIA_ERR_ABORTED (1) is benign cancellation
+              if (errCode === 1) return;
+
+              // First active error: transparently fall back to direct network stream (bypassing SW)
+              // while preserving playback position so transient SW/tunnel resets are invisible to the user.
+              if (autoRecoveryAttemptRef.current === 0) {
+                autoRecoveryAttemptRef.current = 1;
+                resumeTimeAfterRecoveryRef.current = el.currentTime > 0.2 ? el.currentTime : null;
+                setMediaErrorCode(null);
+                setPlayback((prev) => ({
+                  ...prev,
+                  status: prev.ready ? "buffering" : "loading",
+                }));
+                if (!bypassSw) {
+                  setBypassSw(true);
+                  return;
+                }
+                networkRetryTimerRef.current = window.setTimeout(() => {
+                  networkRetryTimerRef.current = null;
+                  const cur = videoRef.current;
+                  if (!cur) return;
+                  cur.load();
+                  void cur.play().catch(() => {});
+                }, 350);
+                return;
+              }
+
+              // Second chance for transient network disconnects (e.g., Cloudflare Tunnel edge reconnect)
+              if (autoRecoveryAttemptRef.current === 1 && (errCode === 2 || errCode === 0)) {
+                autoRecoveryAttemptRef.current = 2;
+                if (el.currentTime > 0.2) {
+                  resumeTimeAfterRecoveryRef.current = el.currentTime;
+                }
+                setPlayback((prev) => ({
+                  ...prev,
+                  status: prev.ready ? "buffering" : "loading",
+                }));
+                networkRetryTimerRef.current = window.setTimeout(() => {
+                  networkRetryTimerRef.current = null;
+                  const cur = videoRef.current;
+                  if (!cur) return;
+                  cur.load();
+                  void cur.play().catch(() => {});
+                }, 650);
+                return;
+              }
+
+              // Do not stall lookahead cascade if a video genuinely fails after direct retries
               notifyReady();
+              onBufferHealthChangeRef.current?.(true, false);
+              setMediaErrorCode(errCode);
               setPlayback((prev) => ({ ...prev, status: "error", ready: false }));
             }}
           >
-            {active &&
-              video.subtitles.map((track, idx) => (
-                <track
-                  key={track.url}
-                  kind="subtitles"
-                  src={track.url}
-                  srcLang={track.lang}
-                  label={track.label}
-                  default={captionsEnabled && idx === activeTrackIndex}
-                />
-              ))}
           </video>
 
           {active && playback.ready && (playback.status === "paused" || (landscapeFullscreen && hudVisible)) && (
@@ -752,7 +2004,139 @@ export function VideoPlayer({
             </button>
           )}
         </div>
+        {active && hasSubtitles && (
+          <SubtitleOverlay
+            videoRef={videoRef}
+            timeline={subtitleTimeline}
+            loading={subtitleLoading}
+            translating={subtitleTranslating}
+            error={subtitleError}
+            onRetry={retrySubtitleTimeline}
+            active={active}
+            cleanView={cleanView}
+            landscapeFullscreen={landscapeFullscreen}
+            settings={subtitleSettings}
+            onUpdateSettings={updateSubtitleSettings}
+            onActiveCueChange={(cue) => setActiveCue(cue)}
+            onWarmWindow={warmWindowAround}
+            onSubtitleInteraction={recordSubtitleInteraction}
+          />
+        )}
+
+        {active && hasSubtitles && (
+          <div
+            className="od-mobile-sub-rail"
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className={`od-mobile-rail-btn ${subtitlesOn ? "is-active" : ""}`}
+              aria-pressed={subtitlesOn}
+              aria-label={subtitlesOn ? "Tắt phụ đề" : "Bật phụ đề"}
+              onClick={toggleSubtitlesMaster}
+            >
+              <Captions size={17} />
+              <span>{subtitlesOn ? "BẬT" : "TẮT"}</span>
+            </button>
+            {subtitleSettings.videoShowSubtitleList && (
+              <button
+                type="button"
+                className={`od-mobile-rail-btn ${subtitleListOpen ? "is-active" : ""}`}
+                aria-pressed={subtitleListOpen}
+                aria-label="Mở danh sách phụ đề"
+                onClick={() => setSubtitleListOpen((prev) => !prev)}
+              >
+                <List size={17} />
+                <span>Sub</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="od-mobile-rail-btn"
+              aria-label="Mở cài đặt phụ đề"
+              onClick={() => setSubtitleSettingsOpen(true)}
+            >
+              <Settings size={17} />
+              <span>Cài đặt</span>
+            </button>
+          </div>
+        )}
+
+        {creatorPullPx > 6 && (
+          <div
+            className={`creator-swipe-hint ${pullArmed ? "is-armed" : ""}`}
+            style={
+              {
+                opacity: Math.min(1, 0.25 + pullProgress * 0.75),
+                transform: `translate3d(${(1 - pullProgress) * 44}px, -50%, 0)`,
+              } as CSSProperties
+            }
+            aria-hidden="true"
+          >
+            <ChevronLeft size={16} />
+            <span>{pullArmed ? `Mở kênh @${video.creator}` : `Xem kênh @${video.creator}`}</span>
+          </div>
+        )}
       </div>
+
+      {active && hasSubtitles && subtitleSettings.videoShowSubtitleList && subtitleListOpen && (
+        <Suspense fallback={null}>
+          <SubtitleListPanel
+            open={subtitleListOpen}
+            onClose={() => setSubtitleListOpen(false)}
+            onOpenSettings={() => setSubtitleSettingsOpen(true)}
+            timeline={subtitleTimeline}
+            loading={subtitleLoading}
+            loadingMore={subtitleLoadingMore}
+            translating={subtitleTranslating}
+            totalCues={subtitleTotalCues}
+            translatedCount={subtitleTranslatedCount}
+            error={subtitleError}
+            onRetry={retrySubtitleTimeline}
+            onWarmCueRange={warmCueRange}
+            activeCueId={activeCue?.id ?? null}
+            settings={subtitleSettings}
+            onUpdateSettings={updateSubtitleSettings}
+            onSeekToCue={seekToSubtitleCue}
+            onPauseVideo={() => {
+              recordUserPause();
+              videoRef.current?.pause();
+            }}
+            onSubtitleInteraction={recordSubtitleInteraction}
+          />
+        </Suspense>
+      )}
+
+      {active && subtitleSettingsOpen && (
+        <Suspense fallback={null}>
+          <SubtitleSettingsModal
+            open={subtitleSettingsOpen}
+            onClose={() => setSubtitleSettingsOpen(false)}
+            settings={subtitleSettings}
+            onUpdate={updateSubtitleSettings}
+            onReset={resetSubtitleSettings}
+            sourceLanguage={subtitleTimeline?.sourceLanguage ?? video.subtitles[effectiveTrackIndex]?.lang}
+            transliterationKind={subtitleTimeline?.transliterationKind}
+            availableTranslations={subtitleTimeline?.availableTranslations}
+            sampleCue={
+              activeCue
+                ? {
+                    text: activeCue.text,
+                    pronunciation: activeCue.sourceTransliteration,
+                    translation: activeCue.translation,
+                  }
+                : subtitleTimeline?.cues[0]
+                  ? {
+                      text: subtitleTimeline.cues[0].text,
+                      pronunciation: subtitleTimeline.cues[0].sourceTransliteration,
+                      translation: subtitleTimeline.cues[0].translation,
+                    }
+                  : undefined
+            }
+          />
+        </Suspense>
+      )}
 
       {active &&
         progressTarget &&
@@ -827,31 +2211,61 @@ export function VideoPlayer({
               </button>
 
               {hasSubtitles && (
-                <button
-                  type="button"
-                  className={`toolbar-cc ${captionsEnabled ? "is-active" : ""}`}
-                  aria-label={captionsEnabled ? "Tắt phụ đề" : "Bật phụ đề"}
-                  aria-pressed={captionsEnabled}
-                  title={
-                    captionsEnabled
-                      ? `Phụ đề: ${video.subtitles[activeTrackIndex]?.label ?? "Bật"}`
-                      : "Bật phụ đề"
-                  }
-                  onClick={() => onCaptionsChange(!captionsEnabled)}
-                >
-                  <Captions size={18} />
-                </button>
+                <div className={`od-toolbar-pill ${subtitlesOn ? "is-enabled" : ""}`}>
+                  <button
+                    type="button"
+                    className="od-pill-toggle"
+                    aria-label={subtitlesOn ? "Tắt phụ đề" : "Bật phụ đề"}
+                    aria-pressed={subtitlesOn}
+                    title={
+                      subtitlesOn
+                        ? `Phụ đề: ${video.subtitles[effectiveTrackIndex]?.label ?? "BẬT"} (Phím C)`
+                        : "Bật phụ đề (Phím C)"
+                    }
+                    onClick={toggleSubtitlesMaster}
+                  >
+                    <Captions size={15} />
+                    <span>{subtitlesOn ? "BẬT" : "TẮT"}</span>
+                  </button>
+                  {subtitleSettings.videoShowSubtitleList && (
+                    <button
+                      type="button"
+                      className={`od-pill-icon ${subtitleListOpen ? "is-active" : ""}`}
+                      aria-label="Mở hoặc đóng danh sách phụ đề"
+                      aria-pressed={subtitleListOpen}
+                      title="Danh sách phụ đề"
+                      onClick={() => setSubtitleListOpen((prev) => !prev)}
+                    >
+                      <List size={15} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="od-pill-icon"
+                    aria-label="Mở cài đặt phụ đề video"
+                    title="Cài đặt phụ đề"
+                    onClick={() => setSubtitleSettingsOpen(true)}
+                  >
+                    <Settings size={15} />
+                  </button>
+                </div>
               )}
 
-              <button
-                type="button"
-                className="toolbar-audio"
+              <VolumeControl
+                displayedVolume={displayedVolume}
                 disabled={!playback.ready}
-                aria-label={playback.muted ? "Bật âm thanh" : "Tắt âm thanh"}
-                onClick={() => onMutedChange(!playback.muted)}
-              >
-                {playback.muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
-              </button>
+                systemSynced={systemVolumeSynced}
+                systemSource={systemVolumeSource}
+                hardwareVolumeOnly={hardwareVolumeOnly}
+                canConnectLocalBridge={canConnectLocalBridge}
+                onConnectLocalBridge={onConnectLocalBridge}
+                onToggleMute={handleToggleMute}
+                onChangeVolume={applyVolumeLevel}
+                onDragStart={() => {
+                  volumeDragStartRef.current = effectiveVolumeRef.current;
+                }}
+                onDragEnd={commitVolumeDragGesture}
+              />
 
               <details className="player-options" ref={optionsMenu}>
                 <summary aria-label="Tùy chọn video">
@@ -881,30 +2295,62 @@ export function VideoPlayer({
                     />
                     Tự chuyển video tiếp theo
                   </label>
-                  {hasSubtitles && (
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={captionsEnabled}
-                        onChange={(event) => {
-                          onCaptionsChange(event.target.checked);
-                          closeOptions();
-                        }}
-                      />
-                      Hiện phụ đề ({video.subtitles[activeTrackIndex]?.label})
-                    </label>
-                  )}
-                  {video.subtitles.length > 1 && (
+                  {video.hlsUrl && (
                     <button
                       type="button"
                       onClick={() => {
-                        setActiveTrackIndex((prev) => (prev + 1) % video.subtitles.length);
-                        onCaptionsChange(true);
+                        cycleQualityMode();
                         closeOptions();
                       }}
                     >
-                      Đổi ngôn ngữ phụ đề ({video.subtitles.length})
+                      Chất lượng: {qualityLabel}
                     </button>
+                  )}
+                  {hasSubtitles && (
+                    <>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={subtitlesOn}
+                          onChange={() => {
+                            toggleSubtitlesMaster();
+                            closeOptions();
+                          }}
+                        />
+                        Hiện phụ đề ({video.subtitles[effectiveTrackIndex]?.label})
+                      </label>
+                      {video.subtitles.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveTrackIndex((prev) => (prev + 1) % video.subtitles.length);
+                            closeOptions();
+                          }}
+                        >
+                          Đổi track phụ đề ({effectiveTrackIndex + 1}/{video.subtitles.length})
+                        </button>
+                      )}
+                      {subtitleSettings.videoShowSubtitleList && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSubtitleListOpen((prev) => !prev);
+                            closeOptions();
+                          }}
+                        >
+                          {subtitleListOpen ? "Đóng danh sách phụ đề" : "Danh sách phụ đề"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSubtitleSettingsOpen(true);
+                          closeOptions();
+                        }}
+                      >
+                        Cài đặt phụ đề (Pinyin / Dịch)…
+                      </button>
+                    </>
                   )}
                   <button
                     type="button"
@@ -921,7 +2367,7 @@ export function VideoPlayer({
                     className="mobile-only-option"
                     disabled={!playback.ready}
                     onClick={() => {
-                      onMutedChange(!playback.muted);
+                      handleToggleMute();
                       closeOptions();
                     }}
                   >
@@ -959,12 +2405,14 @@ export function VideoPlayer({
       {active && (
         <div className="playback-message" role="status" data-playback-state={playback.status}>
           {playback.status === "error"
-            ? `Không phát được tệp video (${video.videoCodec ?? "mp4"}). Trình duyệt có thể chưa hỗ trợ codec này.`
+            ? mediaErrorCode === 2
+              ? "Kết nối tải video bị gián đoạn. Nhấn Thử lại để tiếp tục."
+              : `Không phát được tệp video (${video.videoCodec ?? "mp4"}). Trình duyệt có thể chưa hỗ trợ codec này.`
             : playback.status === "blocked"
               ? "Nhấn phát để tiếp tục; trình duyệt đang chặn tự phát."
               : playback.status === "loading" && !playback.ready
                 ? "Đang tải video từ kho…"
-                : playback.status === "buffering"
+                : playback.status === "buffering" && showBufferingBadge
                   ? "Đang đệm video…"
                   : ""}
           {playback.status === "blocked" && (
@@ -974,7 +2422,14 @@ export function VideoPlayer({
           )}
           {playback.status === "error" && (
             <>
-              <button type="button" className="text-button" onClick={onRetry}>
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => {
+                  invalidateAcceleratorMediaUrl(baseVideoSrc);
+                  onRetry();
+                }}
+              >
                 Thử lại
               </button>
               {onNext && (

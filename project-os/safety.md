@@ -48,7 +48,9 @@ Production deployment, rollback, and migration procedures are intentionally not 
 
 ## Chrome Profile Safety Rules
 
-The dedicated runner Chrome profile lives at `app/feedcrawler-runner/.chrome-feedcontrol-profile/`.
+The dedicated runner Chrome profile is managed centrally by SoftwareFactory at
+`/Volumes/WD_BLACK/Documents/SoftwareFactory/shared/chrome-profiles/feedcontrolbot/`
+(never stored inside this project repo).
 
 - Keep it in `.gitignore` and never commit or print its cookies, tokens, `Login Data`, or session secrets.
 - Always launch it with canonical flags (`--profile-directory=Default` and `--use-mock-keychain`) via `app/feedcrawler-runner/bin/open-chrome-profile.sh`, Dashboard **Open Profile**, or `feedcrawler.chrome`. Never mix real macOS Keychain and mock keychain on the same profile.

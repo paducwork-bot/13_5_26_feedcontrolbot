@@ -777,3 +777,185 @@ class AccountPoolsTest(unittest.TestCase):
                     "/api/recommendations/claim",
                 ],
             )
+
+    def test_classify_fails_over_to_agy_cli_on_primary_503_and_infers_language(self):
+        import httpx
+
+        from feedcrawler import account_pools
+
+        request = httpx.Request("POST", "https://llm.example/v1/chat/completions")
+        response = httpx.Response(503, request=request, text="Service Unavailable")
+        http_503 = httpx.HTTPStatusError("503", request=request, response=response)
+
+        agy_payload = {
+            "topics": ["nature-outdoors"],
+            "language": [],
+            "consistency_score": 88,
+            "post_topics": ["nature-outdoors", "nature-outdoors"],
+            "creator_type": "individual",
+            "creator_gender": "unknown",
+            "creator_age_group": "unknown",
+            "commercial_intent": "pure_content",
+            "audience_gender": "all",
+            "audience_age_groups": ["general"],
+            "audience_confidence": "medium",
+            "style_summary": "Scenic visual nature clips.",
+            "audience_summary": "Broad nature and photography fans.",
+            "reasoning": "Visual outdoor nature clips.",
+        }
+        data = {**self.snapshot(["🌙", "❄️", "🌍"]), "region": "US"}
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "LLM_BASE_URL": "https://llm.example/v1",
+                    "LLM_API_KEY": "test-key",
+                    "LLM_MODEL": "test-model",
+                },
+            ),
+            patch.object(account_pools, "_PRIMARY_LLM_COOLDOWN_UNTIL", 0.0),
+            patch(
+                "feedcrawler.intelligence.content_assessor.agy_fallback_enabled", return_value=True
+            ),
+            patch("httpx.post", side_effect=http_503),
+            patch("feedcrawler.account_pools.time.sleep"),
+            patch.object(
+                account_pools,
+                "_call_agy_cli_classify_account",
+                return_value=(agy_payload, "agy:gemini-4-hydrogen-low", False),
+            ) as agy_mock,
+        ):
+            result = classify(data, "req-agy-failover")
+
+        agy_mock.assert_called_once()
+        self.assertEqual(result["topics"], ["nature-outdoors"])
+        self.assertEqual(result["language"], ["en"])
+        self.assertEqual(result["method_version"], "llm-classifier.v2")
+        self.assertIn("agy:gemini-4-hydrogen-low", result["evidence_summary"])
+
+    def test_shortvideo_snapshot_recovers_when_shared_video_raises_media_withheld(self):
+        import asyncio
+        from datetime import UTC, datetime
+        from types import SimpleNamespace
+
+        from feedcrawler import account_pools
+        from feedcrawler._vendor.dtk.core.errors import MediaWithheld
+
+        author = SimpleNamespace(
+            uid="12345",
+            sec_uid="sec-12345",
+            unique_id="phucthichdihoc",
+            nickname="Phuc",
+            signature="Study tips",
+            verified=False,
+            avatar=None,
+            stats=SimpleNamespace(
+                follower_count=10000,
+                total_digg=50000,
+                content_count=20,
+                following_count=10,
+            ),
+        )
+        post_item = SimpleNamespace(
+            content_id="7716520590621904136",
+            author=author,
+            description="Learning study habits",
+            title="Learning study habits",
+            created_at=datetime(2026, 12, 1, tzinfo=UTC),
+            stats=SimpleNamespace(
+                play_count=10000, digg_count=500, share_count=10, comment_count=5, collect_count=80
+            ),
+            kind=SimpleNamespace(value="video"),
+            duration_ms=30000,
+            tags=["study"],
+            music=None,
+            location=None,
+            web_url="https://www.tiktok.com/@phucthichdihoc/video/7716520590621904136",
+        )
+
+        class FakeClient:
+            def __init__(self, platform, url, args):
+                self.browser = SimpleNamespace(
+                    cdp=object(),
+                    resolved_url="https://www.tiktok.com/@phucthichdihoc/video/7716520590621904136",
+                )
+                self.endpoints = SimpleNamespace(AUTHOR_PROFILE="profile", AUTHOR_POSTS="posts")
+                self.parser = SimpleNamespace(parse_author=lambda payload: author)
+                self.subtitle_tracks = []
+
+            async def open(self):
+                return None
+
+            async def close(self):
+                return None
+
+            async def content(self, post_id):
+                raise MediaWithheld("shop video withheld")
+
+            async def request(self, endpoint, browser_fallback=False, **kwargs):
+                return {"userInfo": {"user": {"uniqueId": "phucthichdihoc"}}}
+
+            async def fetch_author_posts_window(self, sec_uid, **kwargs):
+                return [post_item], True, False
+
+        with (
+            patch("feedcrawler.platforms.direct_api.DirectClient", FakeClient),
+            patch("feedcrawler.platforms.direct_api.evaluate", return_value=""),
+        ):
+            snap = asyncio.run(
+                account_pools.shortvideo_snapshot(
+                    "https://vt.tiktok.com/ZSsodagHG", "tiktok", deep=False
+                )
+            )
+        self.assertEqual(snap["profile_url"], "https://www.tiktok.com/@phucthichdihoc")
+        self.assertEqual(snap["account_id"], "12345")
+        self.assertEqual(len(snap["posts"]), 1)
+
+    def test_run_cycle_scopes_promotion_enrich_to_ingested_video_keys(self):
+        from feedcrawler import account_pools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            enrich_calls: list[dict] = []
+
+            def fake_enrich(**kwargs):
+                enrich_calls.append(kwargs)
+                return {"classify": {"classified": len(kwargs.get("video_keys") or [])}}
+
+            promotion = {
+                "checked": 1,
+                "approved_reviews": 1,
+                "ingested_videos": 2,
+                "ingested_video_keys": ["tiktok:101", "tiktok:102"],
+                "cleaned_reviews": 0,
+                "pending_reviews": 0,
+            }
+
+            with (
+                patch.object(account_pools, "runner_data_dir", return_value=data_dir),
+                patch.object(account_pools, "api_request", return_value=None),
+                patch.object(
+                    account_pools, "reconcile_pending_review_samples", return_value=promotion
+                ),
+                patch.object(
+                    account_pools, "sync_taste_profile_if_needed", return_value={"rebuilt": False}
+                ),
+                patch.object(account_pools, "process_recommendation_requests", return_value=[]),
+                patch("feedcrawler.warehouse.enrich_warehouse_videos", side_effect=fake_enrich),
+            ):
+                report_instant = account_pools.run_cycle(
+                    max_jobs=0,
+                    maintenance=False,
+                    include_scheduled_discovery=False,
+                )
+                report_daily = account_pools.run_cycle(
+                    max_jobs=0,
+                    maintenance=False,
+                    include_scheduled_discovery=False,
+                    auto_enrich_backfill=False,
+                )
+
+        self.assertEqual(len(enrich_calls), 1)
+        self.assertEqual(enrich_calls[0]["video_keys"], ["tiktok:101", "tiktok:102"])
+        self.assertEqual(report_instant["warehouse_enrichment"]["classify"]["classified"], 2)
+        self.assertNotIn("warehouse_enrichment", report_daily)

@@ -97,6 +97,8 @@ def tracks_from_payload(platform, payload):
         track = Track(language, fmt, tuple(urls), source)
         seen[key] = track
         tracks.append(track)
+    source_rank = {"unspecified": 0, "automatic": 1, "translated": 2}
+    tracks.sort(key=lambda track: source_rank.get(track.source, 1))
     return tracks
 
 

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime
+import functools
 import hmac
 import json
 import os
@@ -13,6 +15,8 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,6 +42,7 @@ from feedcrawler.chrome import (  # noqa: E402
     close_chrome_profile as _close_chrome_profile,
 )
 from feedcrawler.config import runner_chrome_profile_dir, runner_data_dir  # noqa: E402
+from feedcrawler.intelligence.account_scoring import evaluate_warehouse_channels  # noqa: E402
 from feedcrawler.runtime import load_env_file  # noqa: E402
 from feedcrawler.warehouse import warehouse_db_path, warehouse_root  # noqa: E402
 
@@ -46,6 +51,51 @@ DEFAULT_PORT = 8787
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 CSRF_TOKEN = secrets.token_urlsafe(24)
 USER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_CACHE_LOCK = threading.Lock()
+_TTL_CACHE: dict[str, tuple[float, Any]] = {}
+_CLOUD_CACHE_TTL_SEC = 15.0
+_WAREHOUSE_CACHE_TTL_SEC = 10.0
+
+
+def safe_error_summary(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code}: {exc.reason}"
+    if isinstance(exc, urllib.error.URLError):
+        return f"Network error: {str(exc.reason)[:120]}"
+    text = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+    text = re.sub(r"https?://[^\s@]+@", "https://<redacted>@", text)
+    if len(text) > 140:
+        text = text[:137] + "..."
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+def _cache_get(key: str, max_age: float) -> tuple[bool, Any]:
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        entry = _TTL_CACHE.get(key)
+        if entry is not None and (now - entry[0]) <= max_age:
+            return True, entry[1]
+    return False, None
+
+
+def _cache_set(key: str, value: Any) -> Any:
+    with _CACHE_LOCK:
+        _TTL_CACHE[key] = (time.monotonic(), value)
+    return value
+
+
+def clear_dashboard_caches(*prefixes: str) -> None:
+    with _CACHE_LOCK:
+        if not prefixes:
+            _TTL_CACHE.clear()
+            return
+        for key in list(_TTL_CACHE):
+            if any(key.startswith(prefix) for prefix in prefixes):
+                _TTL_CACHE.pop(key, None)
+
+
+def _reap_process_async(proc: subprocess.Popen[Any]) -> None:
+    threading.Thread(target=proc.wait, daemon=True, name="dashboard-chrome-reaper").start()
 
 
 def is_loopback_host(host_header: str) -> bool:
@@ -118,6 +168,7 @@ def file_mtime(path: Path) -> str:
         return ""
 
 
+@functools.lru_cache(maxsize=1)
 def _load_taxonomy_labels() -> dict[str, dict[str, str]]:
     repo_root = RUNNER_ROOT.parents[1]
     candidates = [
@@ -188,11 +239,11 @@ def collect_local_runs(data_dir: Path) -> dict:
 
         for item in sent:
             video_id = str(item.get("video_id") or "")
-            if video_id:
+            if video_id and video_id not in sent_by_id:
                 sent_by_id[video_id] = {**item, "run_id": run_dir.name}
         for item in failed:
             video_id = str(item.get("video_id") or "")
-            if video_id:
+            if video_id and video_id not in failed_by_id:
                 failed_by_id[video_id] = {**item, "run_id": run_dir.name}
         crawled_count += len(items)
         timeout_count += sum(1 for record in records if record.get("timed_out"))
@@ -257,11 +308,19 @@ def collect_warehouse_profile(data_dir: Path) -> dict[str, Any]:
             "top_topics": [],
             "top_creators": [],
             "platform_limits": [],
+            "channel_scoring": {
+                "ok": False,
+                "tier_counts": {},
+                "flag_counts": {},
+                "top_channels": [],
+                "flagged_channels": [],
+            },
         }
 
     tax_labels = _load_taxonomy_labels()
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
     try:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(videos)").fetchall()}
         wanted = [
@@ -413,14 +472,16 @@ def collect_warehouse_profile(data_dir: Path) -> dict[str, Any]:
     platform_limits = []
     if douyin_no_views > 0:
         platform_limits.append(
-            f"Douyin ({douyin_no_views}/{douyin_total}): API Douyin không trả về lượt xem (views); "
-            "chỉ có likes/saves/comments/shares."
+            f"Douyin ({douyin_no_views}/{douyin_total}): API Douyin ẩn lượt xem (views); "
+            "engagement.v2 chấm theo chế độ likes_viewless (save/like, comment/like, share/like)."
         )
     if youtube_no_saves > 0:
         platform_limits.append(
             f"YouTube ({youtube_no_saves}/{youtube_total}): YouTube không công khai "
             "số lượt lưu (saves) và chia sẻ (shares)."
         )
+
+    channel_scoring = evaluate_warehouse_channels(data_dir=data_dir)
 
     return {
         "ok": True,
@@ -439,6 +500,7 @@ def collect_warehouse_profile(data_dir: Path) -> dict[str, Any]:
         "top_topics": top_topics,
         "top_creators": [{"name": k, "count": v} for k, v in by_creator.most_common(12)],
         "platform_limits": platform_limits,
+        "channel_scoring": channel_scoring,
     }
 
 
@@ -474,6 +536,7 @@ def _read_reco_db_fallback(data_dir: Path, selected_user_id: str | None) -> dict
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
     try:
         active_row = conn.execute(
             "SELECT value FROM app_settings WHERE key = 'active_default_user_id'"
@@ -593,7 +656,7 @@ def _read_reco_db_fallback(data_dir: Path, selected_user_id: str | None) -> dict
         "profiles": profiles,
         "profile": selected_profile,
         "inspect": {
-            "formulaVersion": "rub-reco-v1",
+            "formulaVersion": "rub-reco-v2",
             "weights": {
                 "session": 0.35,
                 "longTerm": 0.3,
@@ -704,7 +767,7 @@ def fetch_discovery_profile(data_dir: Path) -> dict[str, Any]:
             "rebuild_reason": "",
             "stats": {},
             "sources": [],
-            "error": str(exc),
+            "error": safe_error_summary(exc),
         }
 
 
@@ -782,7 +845,13 @@ def fetch_cloud_summary() -> dict:
             "error": "",
         }
     except Exception as error:
-        return {"ok": False, "targets": 0, "history": 0, "by_platform": {}, "error": str(error)}
+        return {
+            "ok": False,
+            "targets": 0,
+            "history": 0,
+            "by_platform": {},
+            "error": safe_error_summary(error),
+        }
 
 
 def chrome_profile_processes(profile_dir: Path) -> list[dict]:
@@ -840,9 +909,10 @@ def open_chrome_profile() -> dict:
         "start_new_session": True,
     }
     if Path(chrome_bin).exists():
-        subprocess.Popen([chrome_bin, *args], **popen_kwargs)
+        proc = subprocess.Popen([chrome_bin, *args], **popen_kwargs)
     else:
-        subprocess.Popen(["open", "-na", "Google Chrome", "--args", *args], **popen_kwargs)
+        proc = subprocess.Popen(["open", "-na", "Google Chrome", "--args", *args], **popen_kwargs)
+    _reap_process_async(proc)
     return {
         "ok": True,
         "message": "Chrome profile opened.",
@@ -855,19 +925,69 @@ def close_chrome_profile() -> dict:
     return _close_chrome_profile(profile_dir, fallback_ports=(_dashboard_debug_port(),))
 
 
+def _warehouse_cache_key(data_dir: Path) -> str:
+    db_path = warehouse_db_path(warehouse_root(data_dir=data_dir))
+    try:
+        st = db_path.stat()
+        sig = f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        sig = "missing"
+    return f"warehouse:{db_path}:{sig}"
+
+
+def _cached_call(key: str, ttl_sec: float, fn, *, force_refresh: bool = False):
+    if not force_refresh and "unittest" not in sys.modules:
+        hit, value = _cache_get(key, ttl_sec)
+        if hit:
+            return value
+    value = fn()
+    if "unittest" not in sys.modules:
+        _cache_set(key, value)
+    return value
+
+
 def dashboard_state(
     *,
     active_tab: str = "viewer",
     selected_user_id: str | None = None,
     flash: str = "",
+    force_refresh: bool = False,
 ) -> dict:
     data_dir = runner_data_dir()
-    local = collect_local_runs(data_dir)
-    cloud = fetch_cloud_summary()
-    profile = chrome_profile_summary()
-    warehouse_prof = collect_warehouse_profile(data_dir)
-    viewer = fetch_viewer_profile_state(data_dir, selected_user_id=selected_user_id)
-    discovery = fetch_discovery_profile(data_dir)
+    wh_key = _warehouse_cache_key(data_dir)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        local_f = pool.submit(collect_local_runs, data_dir)
+        cloud_f = pool.submit(
+            _cached_call,
+            "cloud:summary",
+            _CLOUD_CACHE_TTL_SEC,
+            fetch_cloud_summary,
+            force_refresh=force_refresh,
+        )
+        profile_f = pool.submit(chrome_profile_summary)
+        warehouse_f = pool.submit(
+            _cached_call,
+            wh_key,
+            _WAREHOUSE_CACHE_TTL_SEC,
+            lambda: collect_warehouse_profile(data_dir),
+            force_refresh=force_refresh,
+        )
+        viewer_f = pool.submit(
+            fetch_viewer_profile_state, data_dir, selected_user_id=selected_user_id
+        )
+        discovery_f = pool.submit(
+            _cached_call,
+            f"discovery:{data_dir}",
+            _CLOUD_CACHE_TTL_SEC,
+            lambda: fetch_discovery_profile(data_dir),
+            force_refresh=force_refresh,
+        )
+        local = local_f.result()
+        cloud = cloud_f.result()
+        profile = profile_f.result()
+        warehouse_prof = warehouse_f.result()
+        viewer = viewer_f.result()
+        discovery = discovery_f.result()
     supply_demand = build_supply_vs_demand(warehouse_prof, viewer)
     latest_run = local["runs"][0] if local["runs"] else {}
     tab = active_tab if active_tab in {"viewer", "warehouse", "ops"} else "viewer"
@@ -890,60 +1010,106 @@ def dashboard_state(
 from tools.dashboard_views import esc as esc  # noqa: E402
 from tools.dashboard_views import render_badge as render_badge  # noqa: E402
 from tools.dashboard_views import render_dashboard as _render_dashboard_html  # noqa: E402
+from tools.dashboard_views import safe_http_url as safe_http_url  # noqa: E402
 
 
-def render_dashboard(state: dict) -> str:
+def render_dashboard(state: dict, *, csp_nonce: str = "") -> str:
     return _render_dashboard_html(
         state,
         csrf_token=CSRF_TOKEN,
         rub_web_url=rub_web_base_url(),
+        csp_nonce=csp_nonce,
     )
 
 
+class _DashboardHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
+    timeout = 15
+
     def log_message(self, format: str, *args) -> None:
         return
+
+    def _send_security_headers(self, *, is_html: bool = False, csp_nonce: str = "") -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        if is_html:
+            script_src = f"'nonce-{csp_nonce}'" if csp_nonce else "'none'"
+            self.send_header(
+                "Content-Security-Policy",
+                (
+                    f"default-src 'none'; style-src 'unsafe-inline'; script-src {script_src}; "
+                    "img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; "
+                    "base-uri 'none'"
+                ),
+            )
 
     def send_json(self, payload: dict, status: int = 200) -> None:
         raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(raw)
 
-    def send_html(self, body: str, status: int = 200) -> None:
+    def send_html(self, body: str, status: int = 200, *, csp_nonce: str = "") -> None:
         raw = body.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        self._send_security_headers(is_html=True, csp_nonce=csp_nonce)
         self.end_headers()
         self.wfile.write(raw)
 
     def redirect_to(self, location: str = "/") -> None:
         self.send_response(303)
         self.send_header("Location", location)
+        self._send_security_headers()
         self.end_headers()
 
     def redirect_home(self) -> None:
         self.redirect_to("/")
 
     def do_GET(self) -> None:
+        if not is_loopback_host(self.headers.get("Host", "")):
+            self.send_error(403, "Forbidden host")
+            return
         parsed = urllib.parse.urlsplit(self.path)
         params = urllib.parse.parse_qs(parsed.query)
         tab = (params.get("tab") or ["viewer"])[0]
         user_id = (params.get("user") or [""])[0].strip() or None
         flash = (params.get("flash") or [""])[0].strip()
+        force_refresh = (params.get("refresh") or [""])[0] in {"1", "true"}
 
         if parsed.path in {"/", "/index.html"}:
+            nonce = secrets.token_urlsafe(16)
             self.send_html(
                 render_dashboard(
-                    dashboard_state(active_tab=tab, selected_user_id=user_id, flash=flash)
-                )
+                    dashboard_state(
+                        active_tab=tab,
+                        selected_user_id=user_id,
+                        flash=flash,
+                        force_refresh=force_refresh,
+                    ),
+                    csp_nonce=nonce,
+                ),
+                csp_nonce=nonce,
             )
             return
         if parsed.path == "/api/state":
-            self.send_json(dashboard_state(active_tab=tab, selected_user_id=user_id))
+            self.send_json(
+                dashboard_state(
+                    active_tab=tab,
+                    selected_user_id=user_id,
+                    force_refresh=force_refresh,
+                )
+            )
             return
         if parsed.path == "/api/health":
             self.send_json({"ok": True, "generated_at": now_text()})
@@ -1014,7 +1180,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
                 msg = f"Đã tạo hồ sơ test @{uid}."
             except Exception as exc:
-                msg = f"Không tạo được hồ sơ (rub-web offline?): {exc}"
+                msg = f"Không tạo được hồ sơ (rub-web offline?): {safe_error_summary(exc)}"
             self.redirect_to(
                 f"/?tab=viewer&user={urllib.parse.quote(uid)}&flash={urllib.parse.quote(msg)}"
             )
@@ -1022,11 +1188,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/viewer/profiles/activate":
             uid = form.get("user_id", "").strip().lower()
+            if not USER_ID_RE.match(uid):
+                self.redirect_to(
+                    "/?tab=viewer&flash=" + urllib.parse.quote("user_id không hợp lệ.")
+                )
+                return
             try:
                 _rub_internal_request("POST", "/api/internal/reco/active", {"userId": uid})
                 msg = f"rub-web hiện đã chuyển sang hồ sơ @{uid}."
             except Exception as exc:
-                msg = f"Không đổi được hồ sơ hoạt động: {exc}"
+                msg = f"Không đổi được hồ sơ hoạt động: {safe_error_summary(exc)}"
             self.redirect_to(
                 f"/?tab=viewer&user={urllib.parse.quote(uid)}&flash={urllib.parse.quote(msg)}"
             )
@@ -1034,11 +1205,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/viewer/profiles/reset":
             uid = form.get("user_id", "").strip().lower()
+            if not USER_ID_RE.match(uid):
+                self.redirect_to(
+                    "/?tab=viewer&flash=" + urllib.parse.quote("user_id không hợp lệ.")
+                )
+                return
             try:
                 _rub_internal_request("POST", "/api/internal/reco/reset", {"userId": uid})
                 msg = f"Đã reset toàn bộ lịch sử & gu của @{uid}."
             except Exception as exc:
-                msg = f"Không reset được hồ sơ: {exc}"
+                msg = f"Không reset được hồ sơ: {safe_error_summary(exc)}"
             self.redirect_to(
                 f"/?tab=viewer&user={urllib.parse.quote(uid)}&flash={urllib.parse.quote(msg)}"
             )
@@ -1046,11 +1222,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/viewer/profiles/delete":
             uid = form.get("user_id", "").strip().lower()
+            if not USER_ID_RE.match(uid):
+                self.redirect_to(
+                    "/?tab=viewer&flash=" + urllib.parse.quote("user_id không hợp lệ.")
+                )
+                return
             try:
                 _rub_internal_request("POST", "/api/internal/reco/delete", {"userId": uid})
                 msg = f"Đã xóa hồ sơ test @{uid}."
             except Exception as exc:
-                msg = f"Không xóa được hồ sơ: {exc}"
+                msg = f"Không xóa được hồ sơ: {safe_error_summary(exc)}"
             self.redirect_to(f"/?tab=viewer&flash={urllib.parse.quote(msg)}")
             return
 
@@ -1059,13 +1240,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 result = taste_profile.sync_taste_profile_if_needed(
                     sync_cloud.api_request, data_dir=runner_data_dir()
                 )
+                clear_dashboard_caches("discovery:")
                 msg = (
                     f"Đã rebuild Discovery Profile ({result.get('source_account_count', 0)} kênh)."
                     if result.get("rebuilt")
                     else f"Discovery Profile đã mới nhất ({result.get('reason', 'up_to_date')})."
                 )
             except Exception as exc:
-                msg = f"Không rebuild được Discovery Profile: {exc}"
+                msg = f"Không rebuild được Discovery Profile: {safe_error_summary(exc)}"
             self.redirect_to(f"/?tab=warehouse&flash={urllib.parse.quote(msg)}")
             return
 
@@ -1091,8 +1273,16 @@ def main() -> int:
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     args = parser.parse_args()
+    host = args.host.strip().lower()
+    if host not in LOOPBACK_HOSTS:
+        print(
+            f"Refusing to bind Control Center to non-loopback host '{args.host}'. "
+            f"Use one of: {', '.join(sorted(LOOPBACK_HOSTS))}",
+            file=sys.stderr,
+        )
+        return 2
     port = choose_port(args.host, args.port)
-    server = ThreadingHTTPServer((args.host, port), DashboardHandler)
+    server = _DashboardHTTPServer((args.host, port), DashboardHandler)
     print(f"http://{args.host}:{port}", flush=True)
     try:
         server.serve_forever()

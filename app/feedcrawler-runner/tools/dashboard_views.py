@@ -6,13 +6,26 @@ import html
 import urllib.parse
 from typing import Any
 
+_ALLOWED_BADGE_TONES = frozenset({"neutral", "good", "warn", "bad", "info", "accent"})
+
 
 def esc(value: object) -> str:
-    return html.escape(str(value if value is not None else ""))
+    return html.escape(str(value if value is not None else ""), quote=True)
+
+
+def safe_http_url(value: object, fallback: str = "") -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return fallback
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
+        return raw
+    return fallback
 
 
 def render_badge(text: str, tone: str = "neutral") -> str:
-    return f'<span class="badge {tone}">{esc(text)}</span>'
+    safe_tone = tone if tone in _ALLOWED_BADGE_TONES else "neutral"
+    return f'<span class="badge {safe_tone}">{esc(text)}</span>'
 
 
 def _fmt_score(value: object, signed: bool = True) -> str:
@@ -36,8 +49,8 @@ def _render_affinity_bars(items: list[dict[str, Any]], empty_text: str = "Chưa 
         tone = "pos" if score >= 0 else "neg"
         meta = ""
         if "exposures" in item:
-            pos_n = item.get("positives", 0)
-            neg_n = item.get("negatives", 0)
+            pos_n = esc(item.get("positives", 0))
+            neg_n = esc(item.get("negatives", 0))
             meta = f' <span class="muted">({pos_n}+ / {neg_n}-)</span>'
         rows.append(
             f"""
@@ -94,19 +107,20 @@ def _render_viewer_tab(state: dict[str, Any], csrf_token: str) -> str:
                   <button type="submit" class="small">Gắn cho rub-web</button>
                 </form>"""
             )
-        reset_msg = f"Xóa toàn bộ lịch sử xem và điểm gu của hồ sơ {esc(uid)}?"
+        reset_msg = f"Xóa toàn bộ lịch sử xem và điểm gu của hồ sơ {uid}?"
         actions.append(
             f"""<form method="post" action="/api/viewer/profiles/reset" class="inline-form"
-                  onsubmit="return confirm('{reset_msg}');">
+                  data-confirm="{esc(reset_msg)}">
               <input type="hidden" name="csrf_token" value="{esc(csrf_token)}">
               <input type="hidden" name="user_id" value="{esc(uid)}">
               <button type="submit" class="small">Reset gu</button>
             </form>"""
         )
         if uid != "owner":
+            del_msg = f"Xóa hẳn hồ sơ test {uid}?"
             actions.append(
                 f"""<form method="post" action="/api/viewer/profiles/delete" class="inline-form"
-                      onsubmit="return confirm('Xóa hẳn hồ sơ test {esc(uid)}?');">
+                      data-confirm="{esc(del_msg)}">
                   <input type="hidden" name="csrf_token" value="{esc(csrf_token)}">
                   <input type="hidden" name="user_id" value="{esc(uid)}">
                   <button type="submit" class="small danger">Xóa</button>
@@ -148,6 +162,7 @@ def _render_viewer_tab(state: dict[str, Any], csrf_token: str) -> str:
 
     slot_badge_map = {
         "exploit": ("Bám gu", "accent"),
+        "relief": ("Đổi vị", "good"),
         "explore": ("Khám phá", "good"),
         "fresh": ("Mới nạp", "warn"),
     }
@@ -190,6 +205,8 @@ def _render_viewer_tab(state: dict[str, Any], csrf_token: str) -> str:
         "save": ("🔖 Lưu", "accent"),
         "unsave": ("Bỏ lưu", "warn"),
         "details": ("Chi tiết", "neutral"),
+        "creator_visit": ("👤 Vào kênh", "good"),
+        "external_open": ("↗ Nguồn", "accent"),
     }
     event_rows = []
     for ev in recent_events:
@@ -206,6 +223,18 @@ def _render_viewer_tab(state: dict[str, Any], csrf_token: str) -> str:
             watch_text = f"{float(ev.get('watchSec') or 0):.1f}s{dur_str} ({pct}%)"
             if int(ev.get("replays") or 0) > 0:
                 watch_text += f" · ↻{ev['replays']}"
+            sig = ev.get("signals") or {}
+            if isinstance(sig, dict):
+                if sig.get("returnedFromNext"):
+                    watch_text += " · ↩"
+                if int(sig.get("pauseCount") or 0) > 0:
+                    watch_text += f" · ⏸{int(sig['pauseCount'])}"
+                if int(sig.get("seekBackCount") or 0) > 0:
+                    watch_text += f" · ⏪{int(sig['seekBackCount'])}"
+                if int(sig.get("volumeUpCount") or 0) > 0 or int(sig.get("unmuteCount") or 0) > 0:
+                    watch_text += " · 🔊+"
+                if int(sig.get("volumeDownCount") or 0) > 0 or int(sig.get("muteCount") or 0) > 0:
+                    watch_text += " · 🔉-"
         ev_sub = (
             f"@{esc(ev.get('creator') or '-')} · "
             f"{esc(ev.get('primaryTopicLabel') or ev.get('videoKey'))}"
@@ -225,11 +254,19 @@ def _render_viewer_tab(state: dict[str, Any], csrf_token: str) -> str:
             """
         )
 
+    psych = inspect.get("psychology") or {}
+    fatigue_pct = int(round(float(psych.get("cognitiveFatigue") or 0) * 100))
+    phase_suffix = (
+        f" · Pha: {esc(psych.get('phaseLabel'))} (Tải não {fatigue_pct}%)"
+        if psych.get("phaseLabel")
+        else ""
+    )
     formula_line = (
-        f"Công thức {esc(inspect.get('formulaVersion') or 'rub-reco-v1')}: "
-        f"{weights.get('session')}·Session + {weights.get('longTerm')}·Long + "
-        f"{weights.get('prior')}·Prior + {weights.get('freshness')}·Fresh + "
-        f"{weights.get('explore')}·Explore − Seen"
+        f"Công thức {esc(inspect.get('formulaVersion') or 'rub-reco-v2')}: "
+        f"{esc(weights.get('session'))}·Session + {esc(weights.get('longTerm'))}·Long + "
+        f"{esc(weights.get('circadian', 0))}·Time + {esc(weights.get('pacing', 0))}·Pace + "
+        f"{esc(weights.get('prior'))}·Prior + {esc(weights.get('freshness'))}·Fresh + "
+        f"{esc(weights.get('explore'))}·Explore − Seen − Satiation{phase_suffix}"
     )
     sess_creators = _render_affinity_bars(
         session_mood.get("topCreators") or [], "Chưa có tương tác trong 2 giờ qua"
@@ -433,6 +470,124 @@ def _render_warehouse_tab(state: dict[str, Any], csrf_token: str) -> str:
         for c in (wh.get("top_creators") or [])
     )
 
+    def _fmt_compact(val: object) -> str:
+        if val is None or isinstance(val, bool):
+            return "-"
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return "-"
+        if num >= 1_000_000:
+            return f"{num / 1_000_000:.1f}M"
+        if num >= 1_000:
+            return f"{num / 1_000:.1f}K"
+        return str(int(round(num)))
+
+    def _fmt_pct(val: object, digits: int = 1) -> str:
+        if val is None or isinstance(val, bool):
+            return "-"
+        try:
+            return f"{float(val) * 100:.{digits}f}%"
+        except (TypeError, ValueError):
+            return "-"
+
+    ch_scoring = wh.get("channel_scoring") or {}
+    tier_counts = ch_scoring.get("tier_counts") or {}
+    tier_order = [
+        ("S", "good"),
+        ("A", "good"),
+        ("B", "neutral"),
+        ("C", "warn"),
+        ("D", "bad"),
+        ("P", "neutral"),
+    ]
+    tier_badges = " ".join(
+        render_badge(f"Tier {t}: {tier_counts.get(t, 0)}", tone)
+        for t, tone in tier_order
+        if tier_counts.get(t, 0) > 0
+    )
+    flag_counts = ch_scoring.get("flag_counts") or {}
+    flag_badges = " ".join(
+        render_badge(
+            f"{fl}: {cnt}",
+            "warn"
+            if fl not in {"zombie_follower", "suspected_paid_boost", "dead_comments"}
+            else "bad",
+        )
+        for fl, cnt in sorted(flag_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        if cnt > 0
+    )
+
+    def _render_channel_rows(items: list[dict[str, Any]], *, show_flags: bool) -> str:
+        out_rows = []
+        for ch in items:
+            tier = str(ch.get("tier") or "P")
+            t_tone = (
+                "good"
+                if tier in {"S", "A"}
+                else ("warn" if tier == "C" else ("bad" if tier == "D" else "neutral"))
+            )
+            p = ch.get("pillars") or {}
+            m = ch.get("metrics") or {}
+            pillars_str = (
+                f"{p.get('scale_vitality', 0):.0f}·{p.get('consistency_stability', 0):.0f}·"
+                f"{p.get('correlation_depth', 0):.0f}·{p.get('content_coherence', 0):.0f}·"
+                f"{p.get('content_value_integrity', 0):.0f}"
+            )
+            p25 = f"{float(m['like_p25_p50']):.2f}" if m.get("like_p25_p50") is not None else "-"
+            extra_col = (
+                " ".join(
+                    render_badge(
+                        fl,
+                        "bad"
+                        if fl in {"zombie_follower", "suspected_paid_boost", "dead_comments"}
+                        else "warn",
+                    )
+                    for fl in (ch.get("flags") or [])
+                )
+                if show_flags
+                else esc(m.get("top_topic") or m.get("top_macro_cluster") or "-")
+            )
+            score_badge = render_badge(
+                f"{tier} · {float(ch.get('account_quality_score') or 0):.1f}", t_tone
+            )
+            ch_label = str(ch.get("display_name") or ch.get("handle") or "-")[:28]
+            out_rows.append(
+                f"""
+                <tr>
+                  <td>{score_badge}</td>
+                  <td class="mono">{esc(ch.get("platform") or "-")}</td>
+                  <td><strong>{esc(ch_label)}</strong></td>
+                  <td class="mono">{esc(ch.get("warehouse_videos", 0))}</td>
+                  <td class="mono">{esc(_fmt_compact(m.get("followers")))}</td>
+                  <td class="mono">{esc(_fmt_compact(m.get("med_likes")))}</td>
+                  <td class="mono">{esc(p25)}</td>
+                  <td class="mono">{esc(_fmt_pct(m.get("med_comment_to_like"), 1))}</td>
+                  <td class="mono">{esc(_fmt_pct(m.get("med_save_to_like"), 0))}</td>
+                  <td class="mono small">{esc(pillars_str)}</td>
+                  <td class="small">{extra_col}</td>
+                </tr>
+                """
+            )
+        return "".join(out_rows)
+
+    flag_badges_html = (
+        '<div class="tag-wrap" style="margin-bottom:10px;">'
+        f'<span class="muted small">Cờ cảnh báo:</span> {flag_badges}</div>'
+        if flag_badges
+        else ""
+    )
+    empty_flagged_row = (
+        '<tr><td colspan="11" class="muted">'
+        "Không có kênh nào bị cờ cảnh báo nghiêm trọng.</td></tr>"
+    )
+    top_ch_rows = _render_channel_rows(
+        (ch_scoring.get("top_channels") or [])[:15], show_flags=False
+    )
+    flagged_ch_rows = _render_channel_rows(
+        (ch_scoring.get("flagged_channels") or [])[:12], show_flags=True
+    )
+
     def _kv_badges(items: list[dict[str, Any]]) -> str:
         if not items:
             return '<span class="muted small">Chưa có dữ liệu</span>'
@@ -626,6 +781,69 @@ def _render_warehouse_tab(state: dict[str, Any], csrf_token: str) -> str:
 
     <section class="panel" style="margin-top:14px;">
       <div class="row">
+        <h2>🏆 Đánh giá Kênh 5 Trụ cột (Account Quality Score v2)</h2>
+        <span class="muted small">
+          {esc(ch_scoring.get("evaluated_channels", 0))}/{
+        esc(ch_scoring.get("total_channels", 0))
+    } kênh đủ mẫu ·
+          P1 Quy mô/Fan · P2 Đồng đều · P3 Tương quan L-C-S · P4 Đồng nhất · P5 Giá trị
+        </span>
+      </div>
+      <div class="tag-wrap" style="margin:8px 0;">{
+        tier_badges or '<span class="muted small">Chưa đủ mẫu kênh</span>'
+    }</div>
+      {flag_badges_html}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Hạng · Điểm</th>
+              <th>Nền tảng</th>
+              <th>Kênh</th>
+              <th>Video</th>
+              <th>Followers</th>
+              <th>Med Likes</th>
+              <th>P25/P50</th>
+              <th>C/L</th>
+              <th>S/L</th>
+              <th>5 Trụ cột (P1·P2·P3·P4·P5)</th>
+              <th>Chủ đề chính</th>
+            </tr>
+          </thead>
+          <tbody>
+            {
+        top_ch_rows or '<tr><td colspan="11" class="muted">Chưa có kênh đủ mẫu đánh giá.</td></tr>'
+    }
+          </tbody>
+        </table>
+      </div>
+      <div class="subhead" style="margin-top:14px;">⚠️ Kênh Cần Rà Soát (Red-Flag Audit)</div>
+      <div class="table-wrap" style="margin-top:6px;">
+        <table>
+          <thead>
+            <tr>
+              <th>Hạng · Điểm</th>
+              <th>Nền tảng</th>
+              <th>Kênh</th>
+              <th>Video</th>
+              <th>Followers</th>
+              <th>Med Likes</th>
+              <th>P25/P50</th>
+              <th>C/L</th>
+              <th>S/L</th>
+              <th>5 Trụ cột (P1·P2·P3·P4·P5)</th>
+              <th>Cờ cảnh báo</th>
+            </tr>
+          </thead>
+          <tbody>
+            {flagged_ch_rows or empty_flagged_row}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" style="margin-top:14px;">
+      <div class="row">
         <h2>⚖️ Đối chiếu Supply (Kho) vs Demand (Viewer rub-web)</h2>
         <span class="muted small">Góc nhìn quản trị — không tự động trộn 2 hồ sơ</span>
       </div>
@@ -692,18 +910,27 @@ def _render_ops_tab(
         """
         for run in runs
     )
-    html_sent = "\n".join(
-        f"""
+    sent_rows: list[str] = []
+    for item in sent_items:
+        safe_url = safe_http_url(item.get("post_url"))
+        post_link = (
+            f'<a href="{esc(safe_url)}" target="_blank" rel="noreferrer">post</a>'
+            if safe_url
+            else '<span class="muted">-</span>'
+        )
+        mids = ", ".join(str(mid) for mid in item.get("telegram_message_ids", []))
+        sent_rows.append(
+            f"""
         <tr>
           <td>{esc(item.get("video_id"))}</td>
           <td>{esc(item.get("topic_name"))}</td>
           <td>{esc(item.get("thread_id"))}</td>
-          <td>{esc(", ".join(str(mid) for mid in item.get("telegram_message_ids", [])))}</td>
-          <td><a href="{esc(item.get("post_url"))}" target="_blank" rel="noreferrer">post</a></td>
+          <td>{esc(mids)}</td>
+          <td>{post_link}</td>
         </tr>
         """
-        for item in sent_items
-    )
+        )
+    html_sent = "\n".join(sent_rows)
     html_failed = "\n".join(
         f"""
         <tr>
@@ -815,6 +1042,7 @@ def render_dashboard(
     *,
     csrf_token: str = "",
     rub_web_url: str = "http://127.0.0.1:3220",
+    csp_nonce: str = "",
 ) -> str:
     cloud = state["cloud"]
     profile = state["profile"]
@@ -1054,9 +1282,9 @@ def render_dashboard(
           {rub_badge}
           {cloud_badge}
           {chrome_badge}
-          <a class="button small" href="https://rub.mexxai.com"
+          <a class="button small" href="{esc(safe_http_url(rub_web_url, "https://rub.mexxai.com"))}"
              target="_blank" rel="noreferrer">Mở rub-web ↗</a>
-          <a class="button small" href="/?tab={esc(active_tab)}{user_q}">Làm mới</a>
+          <a class="button small" href="/?tab={esc(active_tab)}{user_q}&refresh=1">Làm mới</a>
         </div>
       </div>
       <nav class="tabs" aria-label="Phân khu quản trị">
@@ -1074,6 +1302,16 @@ def render_dashboard(
     {f'<div class="callout flash">{esc(flash)}</div>' if flash else ""}
     {body_html}
   </main>
+  <script nonce="{esc(csp_nonce)}">
+    document.addEventListener("submit", function (ev) {{
+      var form = ev.target;
+      if (form && form.dataset && form.dataset.confirm) {{
+        if (!window.confirm(form.dataset.confirm)) {{
+          ev.preventDefault();
+        }}
+      }}
+    }});
+  </script>
 </body>
 </html>
 """

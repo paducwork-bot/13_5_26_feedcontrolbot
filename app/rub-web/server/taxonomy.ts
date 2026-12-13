@@ -161,6 +161,17 @@ export class TaxonomyLookup {
       bigTopicLabel: bigInfo.label,
     };
   }
+
+  describeBigTopic(slug: string | null | undefined): string | null {
+    if (!slug) return null;
+    const cleaned = slug.trim().toLowerCase();
+    if (!cleaned) return null;
+    for (const info of Object.values(BIG_TOPIC_LABELS_VI)) {
+      if (info.slug === cleaned) return info.label;
+    }
+    const inferred = inferBigTopicFromPrefix(cleaned);
+    return inferred.slug === cleaned ? inferred.label : cleaned;
+  }
 }
 
 function inferBigTopicFromPrefix(prefix: string): { slug: string; label: string } {

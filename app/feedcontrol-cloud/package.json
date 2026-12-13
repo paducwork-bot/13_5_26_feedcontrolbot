@@ -5,7 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
+    "predeploy": "node scripts/webhook.mjs check",
     "deploy": "wrangler deploy",
+    "postdeploy": "node scripts/webhook.mjs check --telegram-if-configured",
+    "webhook:check": "node scripts/webhook.mjs check --telegram",
+    "webhook:sync": "node scripts/webhook.mjs sync",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.mjs",
     "format": "prettier --write .",

@@ -1,9 +1,22 @@
 {
   "version": 1,
   "id": "cloud.recommendations",
+  "title": "Creator Discovery & Taste Profile API",
+  "description": "Cloud workflow powering interactive new-creator discovery on Telegram (/find_new, /discovery, /profile), preserving durable taste history in D1, and coordinating atomic runner request leasing and candidate feedback.",
+  "capabilities": [
+    "Deterministically parse platform filters, topic constraints, exclusions, and unresolved fields before dispatching discovery",
+    "Maintain durable User_Taste_Sources and account-balanced Taste Profiles with bounded negative signals from dismissed candidates",
+    "Lease manual /find_new and scheduled /discovery jobs atomically to the local runner with version-locked drafts and heartbeats",
+    "Deliver verified and partial_unverified creator candidates on Telegram with inline Enqueue and Dismiss actions"
+  ],
+  "entryPoints": [
+    "Telegram /find_new · /discovery · /profile",
+    "/api/recommendations/*"
+  ],
   "owner": "feedcontrol-cloud",
   "status": "covered",
   "context": "project-os/decisions/README.md",
+  "test": "app/feedcontrol-cloud/tests/recommendations.test.mjs",
   "repairPaths": [
     "app/feedcontrol-cloud/src/recommendations.ts",
     "app/feedcontrol-cloud/src/recommendations-parser.ts",
@@ -18,23 +31,32 @@
   "flow": [
     {
       "id": "query-parser",
+      "label": "Constraint Parser",
       "path": "app/feedcontrol-cloud/src/recommendations-parser.ts",
       "next": ["recommendation-api"],
       "check": "Deterministically parse constraints, exclusions, unresolved fields, and platforms"
     },
     {
       "id": "recommendation-api",
+      "label": "Discovery & Taste API",
       "path": "app/feedcontrol-cloud/src/recommendations.ts",
+      "next": ["telegram-callbacks"],
+      "check": "Manage /find_new drafts, /discovery schedules, /profile taste commits, and atomic leasing"
+    },
+    {
+      "id": "telegram-callbacks",
+      "label": "Telegram Cards & Actions",
+      "path": "app/feedcontrol-cloud/src/index.ts",
       "next": [],
-      "check": "Manage /find_new, /discovery schedules, /profile, and atomic runner leasing"
+      "check": "Route private-chat rec:* callbacks to confirm drafts, enqueue candidates, or record dismissals"
     }
   ],
   "scenarios": [
     {
       "id": "find-new-and-discovery",
       "lane": "contract",
-      "nodes": ["query-parser", "recommendation-api"],
-      "expect": "Clarification gate, optimistic draft locking, taste revision safety, and scheduled discovery work",
+      "nodes": ["query-parser", "recommendation-api", "telegram-callbacks"],
+      "expect": "Clarification gate, optimistic draft locking, taste revision safety, candidate callbacks, and scheduled discovery work end-to-end",
       "test": "app/feedcontrol-cloud/tests/recommendations.test.mjs"
     }
   ],

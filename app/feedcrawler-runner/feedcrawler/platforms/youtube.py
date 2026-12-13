@@ -17,6 +17,12 @@ import urllib.request
 from pathlib import Path
 
 from feedcrawler.cdp import CDPClient
+from feedcrawler.channel_baseline import (
+    baseline_filter_enabled,
+    baseline_max_videos,
+    save_channel_baseline,
+    select_channel_quality_candidates,
+)
 from feedcrawler.chrome import (
     DEFAULT_RUNTIME_TEMP_DIR,
 )
@@ -41,9 +47,6 @@ from feedcrawler.ingestion import (
     extract_social_post_id as _extract_social_post_id,
 )
 from feedcrawler.ingestion import (
-    filter_new_candidates as _filter_new_candidates,
-)
-from feedcrawler.ingestion import (
     history_ids_from_env as _history_ids_from_env,
 )
 from feedcrawler.ingestion import (
@@ -54,12 +57,13 @@ from feedcrawler.ingestion import (
 )
 from feedcrawler.media_quality import (
     build_low_quality_warning,
-    is_below_min_quality,
+    needs_quality_warning,
     notify_low_video_quality,
     probe_video_quality,
 )
 from feedcrawler.paths import post_output_dir as _post_output_dir
 from feedcrawler.paths import write_crawl_marker as _write_crawl_marker
+from feedcrawler.platform_guard import post_min_age_hours
 
 PROFILE_DIR = str(runner_chrome_profile_dir())
 CHANNEL_URL = "https://www.youtube.com/@HiHi_Review"
@@ -777,13 +781,12 @@ def _downloader_args(
         else:
             args.extend(["--write-sub", "--write-auto-sub", "--sub-lang", subtitle_languages])
     else:
-        # Always pull highest available video + highest available audio (no 1080p/codec cap).
-        # Format-sort prioritizes resolution, FPS, HDR, video bitrate, and audio bitrate,
-        # breaking exact ties in favor of MP4/M4A.
+        # Always pull highest available video + highest available original-language audio
+        # (no 1080p/codec cap). Putting `lang` first keeps original audio ahead of dubbed tracks.
         formats = "bestvideo+bestaudio/best"
         args.extend(["--format", formats, "--merge-output-format", "mp4"])
         if backend == "yt-dlp":
-            args.extend(["--format-sort", "res,fps,hdr:12,vbr,abr,ext:mp4:m4a"])
+            args.extend(["--format-sort", "lang,res,fps,hdr:12,vbr,abr,ext:mp4:m4a"])
     args.extend(["--", video_url])
     return args
 
@@ -906,7 +909,7 @@ def download_youtube_media(
             os.replace(media, destination)
             quality = probe_video_quality(destination)
             low_quality_warning = ""
-            if is_below_min_quality(quality):
+            if needs_quality_warning(quality):
                 low_quality_warning = build_low_quality_warning(
                     platform=effective_platform,
                     quality=quality,
@@ -1009,6 +1012,20 @@ def _candidate_from_video_info(info, fallback_url="", kind=""):
     post_id = str(info.get("id") or _extract_social_post_id("youtube", video_url) or "").strip()
     if not kind:
         kind = "short" if "/shorts/" in video_url else "video"
+    raw_ts = info.get("timestamp") or info.get("release_timestamp")
+    upload_date = str(info.get("upload_date") or "").strip()
+    published_at = None
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 1_000_000:
+        try:
+            published_at = (
+                datetime.datetime.fromtimestamp(float(raw_ts), tz=datetime.UTC)
+                .isoformat(timespec="seconds")
+                .replace("+00:00", "Z")
+            )
+        except (OverflowError, OSError, ValueError):
+            published_at = None
+    if not published_at and len(upload_date) == 8 and upload_date.isdigit():
+        published_at = f"{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:8]}"
     return _normalize_candidate(
         "youtube",
         {
@@ -1016,6 +1033,12 @@ def _candidate_from_video_info(info, fallback_url="", kind=""):
             "post_id": post_id,
             "kind": kind,
             "title": info.get("title", ""),
+            "caption": str(info.get("description") or info.get("title") or "")[:2000],
+            "duration_sec": info.get("duration"),
+            "published_at": published_at,
+            "views": info.get("view_count"),
+            "likes": info.get("like_count"),
+            "comments": info.get("comment_count"),
             "metadata": dict(info),
         },
     )
@@ -1037,6 +1060,8 @@ def _metadata_command(backend, command, url, limit=None):
         args.extend(["--js-runtimes", "node"])
     if limit is not None:
         args.extend(["--flat-playlist", "--playlist-end", str(int(limit))])
+        if backend == "yt-dlp":
+            args.extend(["--extractor-args", "youtubetab:approximate_date"])
     else:
         args.append("--no-playlist")
     args.extend(["--", url])
@@ -1247,17 +1272,45 @@ def crawl_yt_video_url(profile_url, candidate, output_dir=None, args=None):
 def crawl_yt_targets(channel_url=None, history_ids=None, limit=5, args=None, no_telegram=True):
     channel_url = channel_url or CHANNEL_URL
     tab = _arg(args, "youtube_tab", os.environ.get("YOUTUBE_TAB", "videos"))
+    is_single_video = _is_youtube_video_url(channel_url)
+    use_baseline = baseline_filter_enabled() and not is_single_video
+    scan_limit = max(limit, baseline_max_videos()) if use_baseline else limit
     candidates = fetch_yt_metadata(
         channel_url,
-        limit=limit,
+        limit=scan_limit,
         tab=tab,
         debug=bool(_arg(args, "debug", False)),
         debug_port=_arg(args, "debug_port", None),
         profile_dir=_arg(args, "profile_dir", ""),
     )
-    fresh, skipped = _filter_new_candidates("youtube", candidates, history_ids, limit=limit)
-    _print_ingestion_plan("youtube", candidates, fresh, skipped)
+    if is_single_video and candidates:
+        candidates = [{**c, "is_single_post": True} for c in candidates]
+    arg_min_age = _arg(args, "min_post_age_hours", None)
+    effective_min_age = (
+        0
+        if is_single_video
+        else (int(arg_min_age) if arg_min_age is not None else post_min_age_hours())
+    )
     output_base = str(runner_data_dir(_arg(args, "output_dir", DATA_DIR) or DATA_DIR))
+    fresh, skipped, baseline_report = select_channel_quality_candidates(
+        "youtube",
+        candidates,
+        history_ids,
+        download_limit=limit,
+        min_post_age_hours=effective_min_age,
+        apply_baseline=use_baseline,
+        profile_url=channel_url,
+        data_dir=output_base,
+    )
+    if use_baseline and baseline_report.get("baseline_available"):
+        save_channel_baseline(channel_url, baseline_report, data_dir=output_base)
+    _print_ingestion_plan(
+        "youtube",
+        candidates,
+        fresh,
+        skipped,
+        baseline_report=baseline_report if use_baseline else None,
+    )
     return [
         _crawl_yt_video_in_session(
             None, channel_url, candidate, output_base, args=args, skip_history=False

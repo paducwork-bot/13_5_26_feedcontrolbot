@@ -453,7 +453,7 @@ class AccountDeepEvidenceTests(unittest.TestCase):
         self.assertEqual(dl_opts["format"], "bestvideo+bestaudio/best")
         self.assertEqual(dl_opts["merge_output_format"], "mp4")
         self.assertEqual(
-            dl_opts["format_sort"], ["res", "fps", "hdr:12", "vbr", "abr", "ext:mp4:m4a"]
+            dl_opts["format_sort"], ["lang", "res", "fps", "hdr:12", "vbr", "abr", "ext:mp4:m4a"]
         )
         self.assertNotIn("720", dl_opts["format"])
         entry = result["sample_media_posts"][0]
@@ -503,3 +503,51 @@ class AccountDeepEvidenceTests(unittest.TestCase):
             self.assertEqual(mode, "album_bot_api")
             fake_bot.send_video.assert_not_awaited()
             fake_bot.send_media_group.assert_awaited_once()
+
+    def test_stage_sample_media_keeps_subtitles_json_and_reads_original_track(self):
+        import json as _json
+
+        from feedcrawler.account_deep_evidence import _read_best_subtitle_text, _stage_sample_media
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            src_dir = base / "dl"
+            src_dir.mkdir()
+            vid = src_dir / "video.mp4"
+            vid.write_bytes(b"video-bytes")
+            (src_dir / "subtitle_01_vi.vtt").write_text(
+                "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n"
+                "Bản dịch tiếng Việt dài hơn nhiều so với gốc.\n",
+                encoding="utf-8",
+            )
+            (src_dir / "subtitle_02_en.vtt").write_text(
+                "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nOriginal English.\n",
+                encoding="utf-8",
+            )
+            (src_dir / "subtitles.json").write_text(
+                _json.dumps(
+                    {
+                        "status": "downloaded",
+                        "tracks": [
+                            {
+                                "language": "vi",
+                                "source": "translated",
+                                "files": ["subtitle_01_vi.vtt"],
+                            },
+                            {
+                                "language": "en",
+                                "source": "automatic",
+                                "files": ["subtitle_02_en.vtt"],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            staged_dir = base / "staged"
+            _stage_sample_media([vid], staged_dir, "7715501834642722081", subtitle_dir=src_dir)
+            post_dir = staged_dir / "7715501834642722081"
+            self.assertTrue((post_dir / "subtitles.json").is_file())
+            self.assertTrue((post_dir / "subtitle_02_en.vtt").is_file())
+            self.assertEqual(_read_best_subtitle_text(src_dir), "Original English.")

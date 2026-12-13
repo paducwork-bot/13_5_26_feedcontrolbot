@@ -15,8 +15,9 @@ sys.path.insert(0, str(ROOT / "app/feedcrawler-runner"))
 
 from feedcrawler.cdp import CDPClient  # noqa: E402
 from feedcrawler.chrome import DEFAULT_CHROME_BIN  # noqa: E402
+from feedcrawler.config import runner_chrome_profile_dir  # noqa: E402
 
-PROFILE = ROOT / "app/feedcrawler-runner/.chrome-feedcontrol-profile"
+PROFILE = runner_chrome_profile_dir()
 
 
 def read_session(url, cookie_urls, port=9359):

@@ -1,6 +1,6 @@
 # Product Context
 
-Updated: 2026-12-07. This file owns product intent, not API or command reference.
+Updated: 2026-12-11. This file owns product intent, not API or command reference.
 
 ## Purpose
 
@@ -12,16 +12,16 @@ traceable metadata and retained media on this server and Telegram.
 Operator clarification (2026-11-28): the warehouse is where videos are
 downloaded, retained, evaluated, graded and classified. Per-video evaluation
 and grading (`auto_v3`, 4 rubrics, local `mlx-whisper` ASR, Apple Vision OCR,
-and 85/15 content/engagement scoring) are now implemented in the local Video
-Warehouse (`warehouse.sqlite3`). Account labeling/list membership remains
-separate from per-video grading.
+and 65/15/20 content/engagement/recency scoring (`ranking.v2` / `engagement.v2`))
+are now implemented in the local Video Warehouse (`warehouse.sqlite3`). Account
+labeling/list membership remains separate from per-video grading.
 
 Operator clarification (2026-12-01): autonomous account discovery is paused
 (kept dormant behind `ENABLE_ACCOUNT_DISCOVERY=1`, default OFF) because
 keyword-discovered accounts did not yet match the operator's mindset and style.
 Account intake is currently manual: the operator sends video or profile links,
 the runner performs a Level 2 deep check (full profile facts, full captions,
-bounded 2–3 video sampling with subtitles/ASR + keyframes/OCR, and multimodal
+bounded 4-video sampling with subtitles/ASR + keyframes/OCR, and multimodal
 LLM evaluation of creator persona, target audience, commercial intent, and
 mindset/style), and the operator approves or rejects admission. Discovery can
 be re-enabled later once evaluation quality and taste profiling mature.
@@ -33,8 +33,8 @@ be re-enabled later once evaluation quality and taste profiling mature.
 | Account monitoring | Profile links mapped to Telegram topics | Stable account identities, snapshots, activity and approved labels |
 | Content collection | TikTok/YouTube/Douyin/Bilibili; local media and sidecars | Identified source posts with versioned observations and assets |
 | Account information and lists | Level 2 deep account profiles + multimodal LLM/rule proposals, human review, Small Topic list membership, and `/find_new` + `/discovery` recommendations | Stable account labels and curated lists kept separate from video records |
-| Video evaluation | Local `mlx-whisper` ASR, OCR, `auto_v3` multimodal classification & quality grading (98.85% of warehouse classified), plus music vocal/instrumental lyrics sync | Evidence-backed per-video classification, audio transcript review, evaluation and grading |
-| Catalog | D1 account reviews/recommendations + local `warehouse.sqlite3` catalog and `app/rub-web` self-hosted viewer feed (`rub-reco-v1`) | Queryable account/post/asset/evidence relationships |
+| Video evaluation | Local `mlx-whisper` ASR, OCR, `auto_v3` multimodal classification & quality grading (100% of warehouse classified), plus music vocal/instrumental lyrics sync | Evidence-backed per-video classification, audio transcript review, evaluation and grading |
+| Catalog | D1 account reviews/recommendations + local `warehouse.sqlite3` catalog and `app/rub-web` self-hosted viewer feed (`rub-reco-v2`) | Queryable account/post/asset/evidence relationships |
 | Storage | Checksum-verified local Video Warehouse bundles (`warehouse.sqlite3`) + WAL-safe online SQLite backups + manifest-reconciled `telegram_replicas` | Verified local retention plus fully reconciled Telegram delivery references |
 | Synchronization | Runner delivery status synced to D1 + local manifest replica reconciliation (`warehouse reconcile-replicas`) | Full reconciliation of catalog, local bundles, and remote Telegram copies |
 

@@ -24,9 +24,10 @@ from feedcrawler.chrome import (  # noqa: E402
     clean_stale_chrome_locks,
     terminate_browser_process,
 )
+from feedcrawler.config import runner_chrome_profile_dir  # noqa: E402
 
 REPO_ROOT = RUNNER_ROOT.parents[1]
-DEFAULT_PROFILE_DIR = str((RUNNER_ROOT / ".chrome-feedcontrol-profile").resolve())
+DEFAULT_PROFILE_DIR = str(runner_chrome_profile_dir())
 DEFAULT_RUNTIME_ROOT = DEFAULT_RUNTIME_TEMP_DIR
 DEFAULT_URL = "https://www.instagram.com/"
 
@@ -134,13 +135,13 @@ def launch_chrome(args, chrome_args: list[str], log_path: Path):
         return subprocess.Popen(["open", "-na", "Google Chrome", "--args", *chrome_args])
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_file = log_path.open("ab")
-    return subprocess.Popen(
-        [str(chrome_bin), *chrome_args],
-        stdout=log_file,
-        stderr=log_file,
-        start_new_session=True,
-    )
+    with log_path.open("ab") as log_file:
+        return subprocess.Popen(
+            [str(chrome_bin), *chrome_args],
+            stdout=log_file,
+            stderr=log_file,
+            start_new_session=True,
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:

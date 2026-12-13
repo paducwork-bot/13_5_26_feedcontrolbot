@@ -7,6 +7,7 @@ import html
 import logging
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from feedcrawler.delivery import (
     Bot,
     InputMediaPhoto,
     InputMediaVideo,
+    convert_image_for_telegram,
     create_pyrogram_client,
     media_type_for_path,
     normalize_pyrogram_chat_id,
@@ -317,23 +319,29 @@ async def _send_single_sample_post(
         return "text_fallback_large_video"
 
     if len(images) >= 2:
-        batch = images[:MAX_SAMPLE_ALBUM_FILES]
-        await _send_media_group_private(bot, chat_id, batch, caption)
+        with tempfile.TemporaryDirectory(prefix="feedcrawler-sample-photo-") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            batch = [
+                convert_image_for_telegram(img, tmp_root, index=idx)
+                for idx, img in enumerate(images[:MAX_SAMPLE_ALBUM_FILES])
+            ]
+            await _send_media_group_private(bot, chat_id, batch, caption)
         return "album_bot_api"
 
     if len(images) == 1:
-        photo_path = images[0]
-        await telegram_call_with_retry(
-            lambda: bot.send_photo(
-                chat_id=chat_id,
-                photo=photo_path,
-                caption=caption,
-                parse_mode="HTML",
-                read_timeout=180,
-                write_timeout=180,
-                connect_timeout=60,
+        with tempfile.TemporaryDirectory(prefix="feedcrawler-sample-photo-") as tmp_dir:
+            photo_path = convert_image_for_telegram(images[0], Path(tmp_dir), index=0)
+            await telegram_call_with_retry(
+                lambda: bot.send_photo(
+                    chat_id=chat_id,
+                    photo=photo_path,
+                    caption=caption,
+                    parse_mode="HTML",
+                    read_timeout=180,
+                    write_timeout=180,
+                    connect_timeout=60,
+                )
             )
-        )
         return "photo_bot_api"
 
     await _send_text_fallback_private(bot, chat_id, caption)

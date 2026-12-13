@@ -1,11 +1,26 @@
 {
   "version": 1,
   "id": "runner.account-pools",
+  "title": "Account Intake, Deep Evaluation & Control Center",
+  "description": "Runner workflow that claims shared creator intake and discovery jobs, runs Level 2 multimodal inspection across up to 4 sampled videos, sends sample media and review cards to Telegram, promotes approved samples into the local warehouse, and serves the 3-tab local Control Center.",
+  "capabilities": [
+    "Collect full creator profiles and Level 2 deep evidence on up to 4 sampled videos (captions, mlx-whisper ASR, Apple Vision OCR)",
+    "Propose English taxonomy topics, creator persona, and target audience via multimodal LLM while keeping account labels separate from video grades",
+    "Send sampled posts to admin Telegram chat ahead of each review card and auto-promote approved samples into warehouse.sqlite3",
+    "Execute /find_new discovery jobs with Method A exclusions and serve the loopback-only 3-tab Control Center dashboard"
+  ],
+  "entryPoints": [
+    "python3 run_account_pools.py (launchd)",
+    "Telegram /intake · /review_accounts",
+    "http://127.0.0.1:8787 (Local Control Center)"
+  ],
   "owner": "feedcrawler-runner",
   "status": "covered",
   "context": "project-os/specs/active/account-pools-v1.md",
+  "test": "app/feedcrawler-runner/tests/test_account_pools.py",
   "repairPaths": [
     "app/feedcrawler-runner/run_account_pools.py",
+    "app/feedcrawler-runner/feedcrawler/account_deep_evidence.py",
     "app/feedcrawler-runner/feedcrawler/account_pools.py",
     "app/feedcrawler-runner/feedcrawler/recommendations.py",
     "app/feedcrawler-runner/tools/dashboard_server.py",
@@ -14,6 +29,10 @@
   "coverage": [
     {
       "path": "app/feedcrawler-runner/tests/test_account_pools.py",
+      "kind": "unit"
+    },
+    {
+      "path": "app/feedcrawler-runner/tests/test_account_deep_evidence.py",
       "kind": "unit"
     },
     {
@@ -28,36 +47,53 @@
   "flow": [
     {
       "id": "pool-runner",
+      "label": "Job Claim & Lock",
       "path": "app/feedcrawler-runner/run_account_pools.py",
+      "next": ["deep-evidence", "discovery-runner"],
+      "check": "Claim instant and scheduled account intake, lifecycle, and discovery jobs under shared lock"
+    },
+    {
+      "id": "deep-evidence",
+      "label": "Level 2 Deep Evidence",
+      "path": "app/feedcrawler-runner/feedcrawler/account_deep_evidence.py",
       "next": ["pool-logic"],
-      "check": "Execute instant and morning account pool and recommendation jobs under shared lock"
+      "check": "Sample up to 4 videos with captions, local mlx-whisper ASR, and Apple Vision OCR"
     },
     {
       "id": "pool-logic",
+      "label": "Account Assessment & Pools",
       "path": "app/feedcrawler-runner/feedcrawler/account_pools.py",
       "next": ["operator-dashboard"],
-      "check": "Evaluate deep account evidence and keep account labels separate from video grades"
+      "check": "Evaluate creator persona/topics, send review samples, and promote approved bundles to warehouse"
+    },
+    {
+      "id": "discovery-runner",
+      "label": "Discovery Candidate Runner",
+      "path": "app/feedcrawler-runner/feedcrawler/recommendations.py",
+      "next": ["operator-dashboard"],
+      "check": "Search new external creators (Method A exclusions), verify evidence, and submit ranked candidates"
     },
     {
       "id": "operator-dashboard",
+      "label": "3-Tab Control Center",
       "path": "app/feedcrawler-runner/tools/dashboard_server.py",
       "next": [],
-      "check": "Serve loopback-only 3-tab Control Center for Viewer Profiles, Warehouse, and Runner Ops"
+      "check": "Serve loopback-only 3-tab Control Center for Viewer Profiles, Warehouse & Discovery, and Runner Ops"
     }
   ],
   "scenarios": [
     {
       "id": "pool-evaluation-retry",
       "lane": "contract",
-      "nodes": ["pool-runner", "pool-logic"],
-      "expect": "Account pool evaluation and recommendations handle retries and Method A exclusions cleanly",
+      "nodes": ["pool-runner", "deep-evidence", "pool-logic", "discovery-runner"],
+      "expect": "Level 2 account evaluation, sample staging/promotion, and Method A discovery handle retries and exclusions cleanly",
       "test": "app/feedcrawler-runner/tests/test_account_pools.py"
     },
     {
       "id": "operator-dashboard-status",
       "lane": "contract",
       "nodes": ["operator-dashboard"],
-      "expect": "Local Control Center enforces loopback host/origin/CSRF and renders Viewer + Warehouse tabs",
+      "expect": "Local Control Center enforces loopback host/origin/CSRF and renders Viewer, Warehouse, and Runner tabs",
       "test": "app/feedcrawler-runner/tests/test_dashboard_server.py"
     }
   ],

@@ -4,37 +4,37 @@
     {
       "id": "cloud.control-plane",
       "spec": "features/cloud.control-plane.json",
-      "summary": "Cloudflare Worker + D1 target routing, sync API, webhook auth, and account pool review endpoints",
+      "summary": "Cloudflare Worker + D1 control plane managing Telegram admin commands, topic/link routing, runner sync APIs, and account-pool reviews",
       "status": "covered"
     },
     {
       "id": "cloud.recommendations",
       "spec": "features/cloud.recommendations.json",
-      "summary": "Telegram /find_new, /discovery, /profile, deterministic constraint parser, and taste profile APIs",
+      "summary": "Telegram /find_new, /discovery, and /profile flows with deterministic constraint parsing, durable taste profiles, and runner leasing",
       "status": "covered"
     },
     {
       "id": "runner.crawl-pipeline",
       "spec": "features/runner.crawl-pipeline.json",
-      "summary": "Local Python crawler collecting social media via Chrome/CDP/direct API and uploading to Telegram",
+      "summary": "Scheduled Mac runner that crawls TikTok, YouTube, Douyin, and Bilibili, deduplicates posts, uploads media to Telegram, and syncs status",
       "status": "covered"
     },
     {
       "id": "runner.account-pools",
       "spec": "features/runner.account-pools.json",
-      "summary": "Account pool evaluation, labeling workflow, recommendations runner, and local Control Center dashboard",
+      "summary": "Level 2 creator inspection, AI account-pool review cards, discovery job execution, and the 3-tab local Control Center dashboard",
       "status": "covered"
     },
     {
       "id": "runner.warehouse",
       "spec": "features/runner.warehouse.json",
-      "summary": "Local Video Warehouse SQLite index, enrichment/auto_v3, lyrics sync, backups, and replica reconciliation",
+      "summary": "SQLite-indexed local media warehouse with ASR/audio extraction, auto_v3 multimodal grading, engagement v2 ranking, lyrics sync, and WAL backups",
       "status": "covered"
     },
     {
       "id": "rub-web.feed-reco",
       "spec": "features/rub-web.feed-reco.json",
-      "summary": "Self-hosted vertical warehouse feed, HTTP 206 media streaming, access-token auth, CSRF guard, and rub-reco-v1",
+      "summary": "Self-hosted TikTok-style video feed reading warehouse.sqlite3 read-only with HTTP 206 streaming, signed session auth, and real-time rub-reco-v1",
       "status": "covered"
     }
   ]

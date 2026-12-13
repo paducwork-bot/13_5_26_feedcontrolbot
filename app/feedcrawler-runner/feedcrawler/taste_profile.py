@@ -224,8 +224,9 @@ def load_warehouse_videos_for_sources(
         "classification_status",
     ]
 
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
     try:
         existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(videos)").fetchall()}
         if not existing_cols or "video_key" not in existing_cols:

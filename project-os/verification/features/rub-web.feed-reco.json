@@ -1,9 +1,23 @@
 {
   "version": 1,
   "id": "rub-web.feed-reco",
+  "title": "Rub-Web Vertical Feed & Behavioral Reco Engine",
+  "description": "Self-hosted React + Fastify vertical video web app (rub-web) that streams retained warehouse videos over HTTP 206 byte ranges, protects external access with signed HttpOnly sessions and CSRF guards, and adapts each viewer's feed in real time using two-speed behavioral affinities in rub_reco.sqlite3.",
+  "capabilities": [
+    "Stream local MP4 videos, poster frames, and auto-converted WebVTT subtitles with HTTP 206 byte ranges and async realpath containment",
+    "Protect Cloudflare Tunnel access via HMAC-signed HttpOnly session cookies, rate-limited login, and Same-Origin CSRF checks",
+    "Record watch ratio, quick skips, completions, replays, Likes, and Saves per user_id in isolated rub_reco.sqlite3",
+    "Re-rank upcoming slides (active + 2 onward) using 4-stage scoring (70% exploit / 20% explore / 10% fresh) with creator and topic diversity"
+  ],
+  "entryPoints": [
+    "http://127.0.0.1:3220 (Local loopback)",
+    "https://rub.mexxai.com (Cloudflare Tunnel)",
+    "/api/v1/feed · /api/v1/events · /api/internal/reco/*"
+  ],
   "owner": "rub-web",
   "status": "covered",
   "context": "project-os/specs/active/rub-web-recommendation-v1.md",
+  "test": "app/rub-web/tests/server.test.ts",
   "repairPaths": [
     "app/rub-web/server/server.ts",
     "app/rub-web/server/auth.ts",
@@ -28,31 +42,55 @@
   ],
   "flow": [
     {
-      "id": "auth-and-server",
+      "id": "auth-guard",
+      "label": "Session Auth & CSRF",
+      "path": "app/rub-web/server/auth.ts",
+      "next": ["api-server"],
+      "check": "Verify signed HttpOnly session cookie, loopback bypass, and Same-Origin CSRF protection"
+    },
+    {
+      "id": "api-server",
+      "label": "Fastify Feed & Event API",
       "path": "app/rub-web/server/server.ts",
-      "next": ["media-stream", "reco-engine"],
-      "check": "Enforce access-token session cookie, Same-Origin CSRF guard, and loopback-only internal APIs"
+      "next": ["warehouse-reader", "media-stream", "reco-engine"],
+      "check": "Serve /api/v1/* feed, like/save, watch telemetry, and loopback-only /api/internal/reco/*"
+    },
+    {
+      "id": "warehouse-reader",
+      "label": "Read-Only Warehouse DB",
+      "path": "app/rub-web/server/warehouse.ts",
+      "next": ["reco-engine"],
+      "check": "Query warehouse.sqlite3 strictly read-only via node:sqlite with automatic WAL refresh"
     },
     {
       "id": "media-stream",
+      "label": "HTTP 206 Media Streamer",
       "path": "app/rub-web/server/media.ts",
       "next": [],
-      "check": "Stream HTTP 206 local MP4/audio/posters/VTT with async realpath containment"
+      "check": "Stream HTTP 206 local MP4/audio/posters/WebVTT with async realpath containment"
     },
     {
       "id": "reco-engine",
+      "label": "4-Stage Behavioral Ranker",
       "path": "app/rub-web/server/reco.ts",
       "next": [],
-      "check": "Rank vertical feed with rub-reco-v1 separated Viewer Profile in rub_reco.sqlite3"
+      "check": "Rank vertical feed using two-speed Viewer Profile in rub_reco.sqlite3 with diversity guards"
     }
   ],
   "scenarios": [
     {
       "id": "auth-csrf-and-streaming",
       "lane": "contract",
-      "nodes": ["auth-and-server", "media-stream"],
+      "nodes": ["auth-guard", "api-server", "media-stream"],
       "expect": "External tunnel requests require signed session cookie, cross-origin mutations return 403, and HTTP 206 streams cleanly",
       "test": "app/rub-web/tests/server.test.ts"
+    },
+    {
+      "id": "behavioral-feed-ranking",
+      "lane": "contract",
+      "nodes": ["api-server", "warehouse-reader", "reco-engine"],
+      "expect": "Watch/like/save telemetry updates rub_reco.sqlite3 without touching warehouse.sqlite3 and enforces creator/topic diversity",
+      "test": "app/rub-web/tests/reco.test.ts"
     }
   ],
   "maxAttempts": 3

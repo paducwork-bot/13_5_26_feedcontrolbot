@@ -1,11 +1,26 @@
 {
   "version": 1,
   "id": "runner.warehouse",
+  "title": "Local Video Warehouse & AI Grading Engine",
+  "description": "Self-contained local Video Warehouse (warehouse.sqlite3) that retains checksum-verified post bundles, runs automatic audio extraction and mlx-whisper transcription, classifies and scores videos independently of account labels, filters music/lyrics, and reconciles Telegram replicas with WAL-safe backups.",
+  "capabilities": [
+    "Retain per-post media bundles with relative-only paths, SHA-256 checksum verification, and read-only query mode",
+    "Enforce spoken-audio transcript gating (mlx-whisper ASR + keyframes/OCR) before final auto_v3 multimodal grading",
+    "Compute rubric-calibrated selection scores combining content quality and platform-aware engagement v2 (including Douyin viewless mode)",
+    "Filter vocal/instrumental music with verified lyrics alignment, run WAL-safe SQLite backups, and reconcile Telegram replicas"
+  ],
+  "entryPoints": [
+    "warehouse enrich · warehouse reconcile-replicas (CLI)",
+    "Auto-hooked after run_daily.py & approved sample promotion",
+    "DATA_DIR/warehouse/warehouse.sqlite3"
+  ],
   "owner": "feedcrawler-runner",
   "status": "covered",
   "context": "project-os/specs/active/content-warehouse-v1.md",
+  "test": "app/feedcrawler-runner/tests/test_warehouse.py",
   "repairPaths": [
     "app/feedcrawler-runner/feedcrawler/warehouse.py",
+    "app/feedcrawler-runner/feedcrawler/video_classifier.py",
     "app/feedcrawler-runner/feedcrawler/warehouse_reconcile.py",
     "app/feedcrawler-runner/feedcrawler/music_lyrics.py",
     "app/feedcrawler-runner/feedcrawler/intelligence/"
@@ -20,6 +35,10 @@
       "kind": "unit"
     },
     {
+      "path": "app/feedcrawler-runner/tests/test_intelligence_phase2.py",
+      "kind": "unit"
+    },
+    {
       "path": "app/feedcrawler-runner/tests/test_music_lyrics.py",
       "kind": "unit"
     },
@@ -31,18 +50,48 @@
   "flow": [
     {
       "id": "warehouse-index",
+      "label": "Warehouse Index & Bundles",
       "path": "app/feedcrawler-runner/feedcrawler/warehouse.py",
+      "next": ["video-classifier", "music-lyrics", "reconcile-backup"],
+      "check": "Manage checksum-verified bundles, cached schema init, read-only queries, and enrichment hooks"
+    },
+    {
+      "id": "video-classifier",
+      "label": "Multimodal AI Grading",
+      "path": "app/feedcrawler-runner/feedcrawler/video_classifier.py",
+      "next": ["ranking-engine"],
+      "check": "Run transcript-gated auto_v3 LLM topic classification and quality grading per video"
+    },
+    {
+      "id": "ranking-engine",
+      "label": "Engagement v2 & Ranking",
+      "path": "app/feedcrawler-runner/feedcrawler/intelligence/ranking.py",
       "next": ["reconcile-backup"],
-      "check": "Manage checksum-verified bundles, cached schema init, read-only queries, and enrichment"
+      "check": "Combine rubric-calibrated content quality with engagement v2 into selection_score"
+    },
+    {
+      "id": "music-lyrics",
+      "label": "Vocal & Lyrics Verifier",
+      "path": "app/feedcrawler-runner/feedcrawler/music_lyrics.py",
+      "next": [],
+      "check": "Separate vocals/instrumentals (demucs + VAD) and verify synced lyrics alignment"
     },
     {
       "id": "reconcile-backup",
+      "label": "Replica Reconcile & Backup",
       "path": "app/feedcrawler-runner/feedcrawler/warehouse_reconcile.py",
       "next": [],
       "check": "Reconcile telegram_replicas against delivery manifests and create WAL-safe SQLite backups"
     }
   ],
   "scenarios": [
+    {
+      "id": "warehouse-enrichment-and-grading",
+      "lane": "contract",
+      "nodes": ["warehouse-index", "video-classifier", "ranking-engine", "music-lyrics"],
+      "expect": "Enrichment extracts audio/ASR, grades videos independently via auto_v3 + ranking.v2, and verifies music/lyrics cleanly",
+      "test": "app/feedcrawler-runner/tests/test_warehouse_enrich.py"
+    },
     {
       "id": "warehouse-concurrency-and-backups",
       "lane": "contract",

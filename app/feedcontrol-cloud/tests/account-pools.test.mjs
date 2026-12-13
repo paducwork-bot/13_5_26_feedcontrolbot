@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test, after } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -25,15 +25,9 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 function setup() {
   const sql = new DatabaseSync(":memory:");
   sql.exec("PRAGMA foreign_keys=ON;");
-  for (const file of [
-    "0001_schema.sql",
-    "0002_admin_interactions.sql",
-    "0003_delivery_status.sql",
-    "0004_account_pool_reviews.sql",
-    "0005_account_review_messages.sql",
-    "0006_pool_capacity_guard.sql",
-    "0007_account_deep_profile.sql",
-  ])
+  for (const file of readdirSync("migrations")
+    .filter((name) => name.endsWith(".sql"))
+    .sort())
     sql.exec(readFileSync("migrations/" + file, "utf8"));
   sql.prepare("INSERT INTO Topics VALUES(?,?)").run("Education and languages", 711);
   const execute = (query, args, kind) => {
@@ -776,19 +770,20 @@ test("shared intake detects queued, running, pending review, monitored, rejected
   assert.match(runningDup[0], /Already running: https:\/\/www\.tiktok\.com\/@median\.lab/);
   assert.equal(sql.prepare("SELECT COUNT(*) n FROM Intake_Jobs").get().n, 1);
 
-  // 2. After assessment import (pending_review), resending reports Pending review.
+  // 2. When SHARED_INTAKE_AUTO_APPROVE is off, a finished job stays pending_review.
+  const manualEnv = { ...env, SHARED_INTAKE_AUTO_APPROVE: "0" };
   const p = {
     ...proposal("median"),
     profile_url: "https://www.tiktok.com/@median.lab",
     handle: "median.lab",
   };
-  const reviewId = await importAssessment(env, p);
-  await request(env, `/jobs/${claim.data.job_id}/finish`, {
+  const reviewId = await importAssessment(manualEnv, p);
+  await request(manualEnv, `/jobs/${claim.data.job_id}/finish`, {
     status: "completed",
     claim_token: claim.data.claim_token,
     review_id: reviewId,
   });
-  const pendingDup = await sendPrivateText(env, "https://www.tiktok.com/@median.lab", 104);
+  const pendingDup = await sendPrivateText(manualEnv, "https://www.tiktok.com/@median.lab", 104);
   assert.match(pendingDup[0], /Pending review: https:\/\/www\.tiktok\.com\/@median\.lab/);
   assert.match(pendingDup[0], new RegExp(reviewId));
   assert.equal(sql.prepare("SELECT COUNT(*) n FROM Intake_Jobs").get().n, 1);
@@ -1316,7 +1311,7 @@ test("/api/catalog/jobs/claim supports optional policy_id filter without claimin
   assert.equal(morningClaim.data.policy_id, null);
 });
 
-test("/api/catalog/jobs/claim supports exclude_platforms and /checks/due uses 7d accessible vs 1d not_found cadence", async () => {
+test("/api/catalog/jobs/claim supports exclude_platforms and /checks/due uses 14d accessible vs 1d not_found cadence", async () => {
   const { env, sql } = setup();
   await request(env, "/intake", { url: "https://www.tiktok.com/@skip_tt" });
   await request(env, "/intake", { url: "https://www.youtube.com/@keep_yt" });
@@ -1331,26 +1326,26 @@ test("/api/catalog/jobs/claim supports exclude_platforms and /checks/due uses 7d
   assert.equal(ttRow.status, "queued");
   assert.equal(ttRow.attempts, 0);
 
-  // Seed Links + Account_Checks to verify 7-day accessible vs 1-day not_found window.
+  // Seed Links + Account_Checks to verify 14-day accessible vs 1-day not_found window.
   const nowMs = Date.now();
   const daysAgo = (d) => new Date(nowMs - d * 86400000).toISOString();
   const addLink = (url) =>
     sql
       .prepare("INSERT INTO Links(profile_url,topic_name) VALUES(?,?)")
       .run(url, "Education and languages");
-  addLink("https://www.tiktok.com/@healthy_3d");
   addLink("https://www.tiktok.com/@healthy_8d");
+  addLink("https://www.tiktok.com/@healthy_15d");
   addLink("https://www.tiktok.com/@missing_2d");
   sql
     .prepare(
       "INSERT INTO Account_Checks(check_id,profile_url,observed_at,access_status,complete,evidence) VALUES(?,?,?,?,0,'ok')",
     )
-    .run("c1", "https://www.tiktok.com/@healthy_3d", daysAgo(3), "accessible");
+    .run("c1", "https://www.tiktok.com/@healthy_8d", daysAgo(8), "accessible");
   sql
     .prepare(
       "INSERT INTO Account_Checks(check_id,profile_url,observed_at,access_status,complete,evidence) VALUES(?,?,?,?,0,'ok')",
     )
-    .run("c2", "https://www.tiktok.com/@healthy_8d", daysAgo(8), "accessible");
+    .run("c2", "https://www.tiktok.com/@healthy_15d", daysAgo(15), "accessible");
   sql
     .prepare(
       "INSERT INTO Account_Checks(check_id,profile_url,observed_at,access_status,complete,evidence) VALUES(?,?,?,?,0,'ok')",
@@ -1365,7 +1360,91 @@ test("/api/catalog/jobs/claim supports exclude_platforms and /checks/due uses 7d
   const due = await request(env, "/checks/due");
   assert.equal(due.status, 200);
   const dueUrls = due.data.map((r) => r.profile_url);
-  assert.ok(!dueUrls.includes("https://www.tiktok.com/@healthy_3d"));
-  assert.ok(dueUrls.includes("https://www.tiktok.com/@healthy_8d"));
+  assert.ok(!dueUrls.includes("https://www.tiktok.com/@healthy_8d"));
+  assert.ok(dueUrls.includes("https://www.tiktok.com/@healthy_15d"));
   assert.ok(dueUrls.includes("https://www.tiktok.com/@missing_2d"));
+});
+
+test("manual shared intake auto-approves silently by default and only alerts Telegram when blocked", async () => {
+  const { env, sql } = setup();
+  const sentMessages = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    sentMessages.push({ url: String(url), body });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: sentMessages.length } }), {
+      headers: { "content-type": "application/json" },
+    });
+  };
+  try {
+    // 1. Happy path: raw manual link completes -> auto-approved silently (zero Telegram messages).
+    const queuedReply = await sendPrivateText(env, "https://www.tiktok.com/@silent.ok", 601);
+    assert.match(queuedReply[0], /auto-approve enabled/i);
+    sentMessages.length = 0;
+
+    const claim = await request(env, "/jobs/claim", {});
+    assert.equal(claim.data.source, "shared");
+    assert.equal(claim.data.policy_id, null);
+
+    const payload = {
+      ...proposal("silentok"),
+      profile_url: "https://www.tiktok.com/@silent.ok",
+      handle: "silent.ok",
+    };
+    const assess = await request(env, "/assessments", payload);
+    assert.equal(assess.status, 200);
+    assert.equal(assess.data.shared_auto_approve, true);
+
+    const finished = await request(env, `/jobs/${claim.data.job_id}/finish`, {
+      status: "completed",
+      claim_token: claim.data.claim_token,
+      review_id: assess.data.review_id,
+    });
+    assert.equal(finished.status, 200);
+    assert.equal(finished.data.auto_approved, true);
+    assert.equal(finished.data.status, "approved");
+    assert.equal(finished.data.silent, true);
+    assert.equal(sentMessages.length, 0);
+
+    // Notify should also find 0 pending reviews and send nothing.
+    const notify = await request(env, "/notify", {});
+    assert.equal(notify.data.processed, 0);
+    assert.equal(sentMessages.length, 0);
+
+    // Account is active, linked, and placed in its pool.
+    assert.equal(
+      sql
+        .prepare("SELECT monitoring_status FROM Accounts WHERE profile_url=?")
+        .get("https://www.tiktok.com/@silent.ok").monitoring_status,
+      "active",
+    );
+    assert.ok(
+      sql
+        .prepare("SELECT topic_name FROM Links WHERE profile_url=?")
+        .get("https://www.tiktok.com/@silent.ok"),
+    );
+
+    // 2. Blocked path (missing labels): alerts Telegram and sends fallback review card.
+    await request(env, "/intake", { url: "https://www.tiktok.com/@blocked.nolabel" });
+    const claim2 = await request(env, "/jobs/claim", {});
+    const unlabeled = {
+      ...proposal("nolabel"),
+      profile_url: "https://www.tiktok.com/@blocked.nolabel",
+      handle: "blocked.nolabel",
+      topics: [],
+    };
+    const assess2 = await request(env, "/assessments", unlabeled);
+    const finished2 = await request(env, `/jobs/${claim2.data.job_id}/finish`, {
+      status: "completed",
+      claim_token: claim2.data.claim_token,
+      review_id: assess2.data.review_id,
+    });
+    assert.equal(finished2.status, 200);
+    assert.equal(finished2.data.auto_approved, false);
+    assert.equal(sentMessages.length, 2);
+    assert.match(sentMessages[0].body.text, /chưa thể tự approve/i);
+    assert.match(sentMessages[1].body.text, /Account review:/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

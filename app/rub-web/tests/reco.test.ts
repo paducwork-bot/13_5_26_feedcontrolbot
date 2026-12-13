@@ -6,12 +6,20 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   computeWatchReward,
   extractVideoFeatures,
+  profileVideoPsychology,
   RecommendationEngine,
 } from "../server/reco.js";
+import {
+  buildDemographicContext,
+  computeBirthFunCard,
+  computeDemographicPriorWeight,
+  resolveTimeBucket,
+} from "../server/reco-psychology.js";
 import { RecoStore } from "../server/reco-store.js";
 import { createServer } from "../server/server.js";
 import { TaxonomyLookup } from "../server/taxonomy.js";
 import { WarehouseStore } from "../server/warehouse.js";
+import { personalProfileResponseSchema } from "../shared/contracts.js";
 
 function createRichTestWarehouse(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rub-reco-test-"));
@@ -241,6 +249,103 @@ function createRichTestWarehouse(): string {
       saves: null,
       ingested: "2026-12-05T08:00:00Z",
     },
+    // Light entertainment / dance / music / education fixtures for rub-reco-v2 pacing tests
+    {
+      platform: "tiktok",
+      postId: "edu1",
+      handle: "eng_coach",
+      title: "English grammar tenses mastery lesson 1 #english",
+      dur: 70,
+      audio: "speech",
+      topic: "education-english-learning",
+      lang: "en",
+      grade: "A",
+      score: 84,
+      views: 110000,
+      likes: 9000,
+      saves: 2100,
+      ingested: "2026-12-06T07:00:00Z",
+    },
+    {
+      platform: "tiktok",
+      postId: "edu2",
+      handle: "cn_teacher",
+      title: "HSK 4 Chinese pronunciation & grammar drill #chinese",
+      dur: 80,
+      audio: "speech",
+      topic: "education-chinese-learning",
+      lang: "zh",
+      grade: "A",
+      score: 83,
+      views: 95000,
+      likes: 7800,
+      saves: 1900,
+      ingested: "2026-12-06T07:10:00Z",
+    },
+    {
+      platform: "youtube",
+      postId: "edu3",
+      handle: "sci_lab",
+      title: "How quantum memory works explained clearly #science",
+      dur: 110,
+      audio: "speech",
+      topic: "education-science-education",
+      lang: "en",
+      grade: "A",
+      score: 82,
+      views: 120000,
+      likes: 8500,
+      saves: 1700,
+      ingested: "2026-12-06T07:20:00Z",
+    },
+    {
+      platform: "douyin",
+      postId: "dance1",
+      handle: "dancer_lin",
+      title: "Trend nhảy siêu cuốn cuối tuần #dance #nhay",
+      dur: 18,
+      audio: "music_only",
+      topic: "entertainment-dance",
+      lang: "zh",
+      grade: "A",
+      score: 86,
+      views: null,
+      likes: 42000,
+      saves: 6200,
+      ingested: "2026-12-06T08:15:00Z",
+    },
+    {
+      platform: "tiktok",
+      postId: "music1",
+      handle: "vibe_beats",
+      title: "Chill acoustic cover buổi tối #music",
+      dur: 24,
+      audio: "music_only",
+      topic: "entertainment-music-performance",
+      lang: "vi",
+      grade: "A",
+      score: 84,
+      views: 140000,
+      likes: 16000,
+      saves: 2800,
+      ingested: "2026-12-06T08:20:00Z",
+    },
+    {
+      platform: "tiktok",
+      postId: "comedy1",
+      handle: "fun_skits",
+      title: "Tình huống hài công sở 15 giây #comedy",
+      dur: 16,
+      audio: "speech_with_music",
+      topic: "entertainment-comedy",
+      lang: "vi",
+      grade: "B",
+      score: 79,
+      views: 130000,
+      likes: 13000,
+      saves: 1500,
+      ingested: "2026-12-06T08:25:00Z",
+    },
   ];
 
   for (const f of fixtures) {
@@ -445,9 +550,10 @@ describe("TikTok-style Recommendation Engine & API", () => {
     });
     expect(inspectRes.statusCode).toBe(200);
     const body = inspectRes.json();
-    expect(body.inspect.formulaVersion).toBe("rub-reco-v1");
+    expect(body.inspect.formulaVersion).toBe("rub-reco-v2.1");
     expect(body.inspect.topNext).toHaveLength(5);
     expect(body.inspect.recentEvents.length).toBeGreaterThan(0);
+    expect(body.inspect.psychology.phase).toBeDefined();
 
     // Switch back to owner and reset test-cooking
     await app.inject({
@@ -463,5 +569,631 @@ describe("TikTok-style Recommendation Engine & API", () => {
       payload: { userId: "test-cooking" },
     });
     expect(delRes.statusCode).toBe(200);
+  });
+
+  it("profiles cognitive load cleanly and triggers automatic relief pacing after consecutive education videos", () => {
+    const edu1 = store.getIndexedByKey("tiktok:edu1")!;
+    const edu2 = store.getIndexedByKey("tiktok:edu2")!;
+    const edu3 = store.getIndexedByKey("youtube:edu3")!;
+    const dance1 = store.getIndexedByKey("douyin:dance1")!;
+
+    expect(profileVideoPsychology(edu1).cognitiveTier).toBe("high");
+    expect(profileVideoPsychology(dance1).cognitiveTier).toBe("low");
+
+    const uid = "fatigue-tester";
+    recoStore.createProfile(uid, "Fatigue Tester");
+    const baseMs = Date.parse("2026-12-10T02:00:00Z"); // 09:00 Asia/Ho_Chi_Minh (morning)
+
+    // Watch 3 heavy education videos back-to-back (even with high positive engagement!)
+    for (const [idx, entry] of [edu1, edu2, edu3].entries()) {
+      const ts = new Date(baseMs + idx * 75_000).toISOString();
+      recoStore.recordWatchEvent({
+        userId: uid,
+        videoKey: entry.video.key,
+        watchSec: 65,
+        durationSec: entry.video.durationSec,
+        watchRatio: 0.9,
+        replays: 0,
+        reward: 0.75,
+        features: extractVideoFeatures(entry),
+        cognitiveTier: profileVideoPsychology(entry).cognitiveTier,
+        nowIso: ts,
+      });
+    }
+
+    const engine = new RecommendationEngine(recoStore);
+    const afterEduMs = baseMs + 240_000;
+    const inspectTired = engine.inspectUser({
+      userId: uid,
+      catalog: store.getAllIndexedVideos(),
+      topLimit: 6,
+      nowMs: afterEduMs,
+    });
+
+    expect(inspectTired.psychology.cognitiveFatigue).toBeGreaterThanOrEqual(0.62);
+    expect(inspectTired.psychology.phase).toBe("relief_needed");
+    expect(inspectTired.topNext[0]?.breakdown.slot).toBe("relief");
+    expect(inspectTired.topNext[0]?.breakdown.cognitiveTier).toBe("low");
+
+    // Watching a dance/relief video recovers fatigue smoothly
+    recoStore.recordWatchEvent({
+      userId: uid,
+      videoKey: dance1.video.key,
+      watchSec: 18,
+      durationSec: dance1.video.durationSec,
+      watchRatio: 1.0,
+      replays: 0,
+      reward: 0.75,
+      features: extractVideoFeatures(dance1),
+      cognitiveTier: "low",
+      nowIso: new Date(afterEduMs + 25_000).toISOString(),
+    });
+    const inspectRecovered = engine.inspectUser({
+      userId: uid,
+      catalog: store.getAllIndexedVideos(),
+      topLimit: 4,
+      nowMs: afterEduMs + 40_000,
+    });
+    expect(inspectRecovered.psychology.cognitiveFatigue).toBeLessThan(
+      inspectTired.psychology.cognitiveFatigue,
+    );
+    expect(inspectRecovered.psychology.phase).toBe("balanced");
+    recoStore.deleteProfile(uid);
+  });
+
+  it("activates FlowLock when a user in a deep-learning streak quick-skips a light relief video", () => {
+    const uid = "flow-tester";
+    recoStore.createProfile(uid, "Flow Tester");
+    const edu1 = store.getIndexedByKey("tiktok:edu1")!;
+    const edu2 = store.getIndexedByKey("tiktok:edu2")!;
+    const dance1 = store.getIndexedByKey("douyin:dance1")!;
+    const baseMs = Date.parse("2026-12-10T02:00:00Z");
+
+    for (const [idx, entry] of [edu1, edu2].entries()) {
+      recoStore.recordWatchEvent({
+        userId: uid,
+        videoKey: entry.video.key,
+        watchSec: 68,
+        durationSec: entry.video.durationSec,
+        watchRatio: 0.95,
+        replays: 0,
+        reward: 0.75,
+        features: extractVideoFeatures(entry),
+        cognitiveTier: "high",
+        nowIso: new Date(baseMs + idx * 80_000).toISOString(),
+      });
+    }
+    // User fast-skips the light dance clip -> signals "don't interrupt my learning flow!"
+    recoStore.recordWatchEvent({
+      userId: uid,
+      videoKey: dance1.video.key,
+      watchSec: 0.7,
+      durationSec: dance1.video.durationSec,
+      watchRatio: 0.04,
+      replays: 0,
+      reward: -0.65,
+      features: extractVideoFeatures(dance1),
+      cognitiveTier: "low",
+      nowIso: new Date(baseMs + 165_000).toISOString(),
+    });
+
+    const engine = new RecommendationEngine(recoStore);
+    const inspect = engine.inspectUser({
+      userId: uid,
+      catalog: store.getAllIndexedVideos(),
+      topLimit: 5,
+      nowMs: baseMs + 170_000,
+    });
+    expect(inspect.psychology.flowLock).toBe(true);
+    expect(inspect.psychology.phase).toBe("focus_flow");
+    expect(inspect.slotMix.relief).toBe(0);
+    expect(inspect.topNext[0]?.breakdown.cognitiveTier).toBe("high");
+    recoStore.deleteProfile(uid);
+  });
+
+  it("automatically detects Mood Pivot when quick-skipping videos that match established long-term taste", () => {
+    const uid = "mood-pivot-tester";
+    recoStore.createProfile(uid, "Mood Pivot Tester");
+    const ai1 = store.getIndexedByKey("tiktok:ai1")!;
+    const ai2 = store.getIndexedByKey("tiktok:ai2")!;
+    const ai3 = store.getIndexedByKey("youtube:ai3")!;
+    const ai4 = store.getIndexedByKey("tiktok:ai4")!;
+    const dance1 = store.getIndexedByKey("douyin:dance1")!;
+
+    // Yesterday: user strongly loved AI/tech videos (established baseline taste)
+    const yesterdayMs = Date.parse("2026-12-09T03:00:00Z");
+    for (const [idx, entry] of [ai1, ai2].entries()) {
+      recoStore.recordWatchEvent({
+        userId: uid,
+        videoKey: entry.video.key,
+        watchSec: 55,
+        durationSec: entry.video.durationSec,
+        watchRatio: 1.1,
+        replays: 1,
+        reward: 1.05,
+        features: extractVideoFeatures(entry),
+        cognitiveTier: "high",
+        nowIso: new Date(yesterdayMs + idx * 60_000).toISOString(),
+      });
+    }
+
+    // Today evening: user fast-skips 2 AI videos that match their established long-term taste
+    const todayMs = Date.parse("2026-12-10T13:00:00Z"); // 20:00 Vietnam
+    for (const [idx, entry] of [ai3, ai4].entries()) {
+      recoStore.recordWatchEvent({
+        userId: uid,
+        videoKey: entry.video.key,
+        watchSec: 0.8,
+        durationSec: entry.video.durationSec,
+        watchRatio: 0.02,
+        replays: 0,
+        reward: -0.65,
+        features: extractVideoFeatures(entry),
+        cognitiveTier: "high",
+        nowIso: new Date(todayMs + idx * 10_000).toISOString(),
+      });
+    }
+
+    const engine = new RecommendationEngine(recoStore);
+    const pivoted = engine.inspectUser({
+      userId: uid,
+      catalog: store.getAllIndexedVideos(),
+      topLimit: 5,
+      nowMs: todayMs + 25_000,
+    });
+    expect(pivoted.psychology.inTasteSkipCount).toBeGreaterThanOrEqual(2);
+    expect(pivoted.psychology.phase).toBe("mood_pivot");
+    expect(pivoted.psychology.cooledCognitiveTiers).toContain("high");
+    expect(pivoted.psychology.targetCognitiveLoad).toBeLessThanOrEqual(0.25);
+    expect(pivoted.topNext[0]?.breakdown.cognitiveTier).toBe("low");
+
+    // Once user latches onto a light dance video, skip streak clears and new mood locks in
+    recoStore.recordWatchEvent({
+      userId: uid,
+      videoKey: dance1.video.key,
+      watchSec: 18,
+      durationSec: dance1.video.durationSec,
+      watchRatio: 1.0,
+      replays: 0,
+      reward: 0.75,
+      features: extractVideoFeatures(dance1),
+      cognitiveTier: "low",
+      nowIso: new Date(todayMs + 50_000).toISOString(),
+    });
+    const latched = engine.inspectUser({
+      userId: uid,
+      catalog: store.getAllIndexedVideos(),
+      topLimit: 4,
+      nowMs: todayMs + 60_000,
+    });
+    expect(latched.psychology.inTasteSkipCount).toBe(0);
+    expect(latched.psychology.phase).toBe("balanced");
+    recoStore.deleteProfile(uid);
+  });
+
+  it("adapts circadian buckets by timezone and enforces Method A decaying demographic priors (0% zodiac weight)", async () => {
+    // Morning vs Late Night in Asia/Ho_Chi_Minh
+    expect(resolveTimeBucket(Date.parse("2026-12-10T01:30:00Z"), "Asia/Ho_Chi_Minh")).toBe(
+      "morning",
+    ); // 08:30
+    expect(resolveTimeBucket(Date.parse("2026-12-10T16:30:00Z"), "Asia/Ho_Chi_Minh")).toBe(
+      "late_night",
+    ); // 23:30
+
+    // Demographic prior decays exponentially toward 0% as behavior accumulates
+    expect(computeDemographicPriorWeight(0)).toBeCloseTo(0.22, 3);
+    expect(computeDemographicPriorWeight(15)).toBeLessThan(0.1);
+    expect(computeDemographicPriorWeight(65)).toBe(0);
+
+    // Method A guarantee: two users with same age cohort (1996) but different zodiac signs get identical demoPrior scores
+    const demoAries = buildDemographicContext({
+      birthDate: "1996-04-01",
+      gender: "male",
+      tastePrefs: { learnVsFun: 0, exploreAppetite: 0, energyLevel: 0, showBirthFunCard: true },
+      eventCount: 0,
+      nowMs: Date.parse("2026-12-10T02:00:00Z"),
+    });
+    const demoScorpio = buildDemographicContext({
+      birthDate: "1996-11-01",
+      gender: "male",
+      tastePrefs: { learnVsFun: 0, exploreAppetite: 0, energyLevel: 0, showBirthFunCard: true },
+      eventCount: 0,
+      nowMs: Date.parse("2026-12-10T02:00:00Z"),
+    });
+    for (const entry of store.getAllIndexedVideos()) {
+      const psych = profileVideoPsychology(entry);
+      expect(demoAries.scoreCandidate(entry, psych)).toBe(
+        demoScorpio.scoreCandidate(entry, psych),
+      );
+    }
+
+    // Fun birth card is purely UX storytelling with explicit 0% ranking note
+    const funCard = computeBirthFunCard({
+      birthDate: "1996-04-01",
+      showBirthFunCard: true,
+      topTopics: [{ value: "education-english-learning", label: "Tiếng Anh", score: 0.8 }],
+      watchedVideos: 25,
+      nowMs: Date.parse("2026-12-10T02:00:00Z"),
+    });
+    expect(funCard?.zodiacName).toBe("Bạch Dương");
+    expect(funCard?.rankingImpactNote).toContain("0%");
+
+    // Profile PUT endpoint validates invalid dates & timezones and persists valid demographics
+    const badDateRes = await app.inject({
+      method: "PUT",
+      url: "/api/v1/profile/me",
+      payload: { birthDate: "2020-02-30" },
+    });
+    expect(badDateRes.statusCode).toBe(400);
+
+    const badTzRes = await app.inject({
+      method: "PUT",
+      url: "/api/v1/profile/me",
+      payload: { timezone: "Mars/Olympus_Mons" },
+    });
+    expect(badTzRes.statusCode).toBe(400);
+
+    const updateRes = await app.inject({
+      method: "PUT",
+      url: "/api/v1/profile/me",
+      payload: {
+        birthDate: "1996-08-15",
+        gender: "male",
+        timezone: "Asia/Ho_Chi_Minh",
+        tastePrefs: { learnVsFun: 0.2, exploreAppetite: 0.3, energyLevel: -0.1, showBirthFunCard: true },
+      },
+    });
+    expect(updateRes.statusCode).toBe(200);
+    const parsedProfile = personalProfileResponseSchema.parse(updateRes.json());
+    expect(parsedProfile.profile.birthDate).toBe("1996-08-15");
+    expect(parsedProfile.profile.gender).toBe("male");
+    expect(parsedProfile.demographics.generation).toBe("Millennial");
+    expect(parsedProfile.demographics.birthFunCard?.zodiacName).toBe("Sư Tử");
+    expect(parsedProfile.circadianProfile).toHaveLength(4);
+    expect(parsedProfile.behavioralTraits.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("incorporates all micro-signals (pause, rewatch, rewind, dwell swipe-away, volume up/down, return-to-previous, creator-visit, external-open) into rewards and rankings", async () => {
+    // 1. Intentional pause boosts reward & protects against false quick-skip
+    const quickSkip = computeWatchReward({
+      watchSec: 1.5,
+      durationSec: 30,
+      maxProgress: 0.05,
+      signals: { dwellSec: 1.5, exitDirection: "next" },
+    });
+    const pausedRead = computeWatchReward({
+      watchSec: 1.5,
+      durationSec: 30,
+      maxProgress: 0.05,
+      signals: { dwellSec: 7.5, pauseCount: 1, pauseSec: 6.0, exitDirection: "next" },
+    });
+    expect(quickSkip.reward).toBeLessThanOrEqual(-0.55);
+    expect(pausedRead.reward).toBeGreaterThan(0);
+
+    // 2. Rewatch/replay & seek-back boost reward; forward-scrubbing cannot fake completion
+    const normalWatch = computeWatchReward({ watchSec: 30, durationSec: 30, maxProgress: 1.0 });
+    const rewatched = computeWatchReward({
+      watchSec: 60,
+      durationSec: 30,
+      maxProgress: 1.0,
+      replays: 2,
+    });
+    const rewound = computeWatchReward({
+      watchSec: 20,
+      durationSec: 30,
+      maxProgress: 0.65,
+      signals: { seekBackCount: 2 },
+    });
+    const plainMid = computeWatchReward({ watchSec: 20, durationSec: 30, maxProgress: 0.65 });
+    const fakeScrubForward = computeWatchReward({
+      watchSec: 3,
+      durationSec: 60,
+      maxProgress: 0.95,
+      signals: { dwellSec: 3.5, seekForwardCount: 3, exitDirection: "next" },
+    });
+    expect(rewatched.reward).toBeGreaterThan(normalWatch.reward + 0.4);
+    expect(rewound.reward).toBeGreaterThan(plainMid.reward + 0.2);
+    expect(fakeScrubForward.reward).toBeLessThan(0.15);
+
+    // 3. Fast swipe-away vs accidental overshoot when scrolling UP back to previous video
+    const instantSwipe = computeWatchReward({
+      watchSec: 0.7,
+      durationSec: 40,
+      maxProgress: 0.02,
+      signals: { dwellSec: 0.7, exitDirection: "next" },
+    });
+    const overshootBack = computeWatchReward({
+      watchSec: 0.7,
+      durationSec: 40,
+      maxProgress: 0.02,
+      signals: { dwellSec: 0.7, exitDirection: "prev" },
+    });
+    expect(instantSwipe.reward).toBeLessThanOrEqual(-0.65);
+    expect(overshootBack.reward).toBeCloseTo(-0.04, 2);
+
+    // 4. Going back to previous video (returnedFromNext) gives strong positive revisit bonus + axis multipliers
+    const normalShort = computeWatchReward({
+      watchSec: 12,
+      durationSec: 40,
+      maxProgress: 0.3,
+    });
+    const returnedRevisit = computeWatchReward({
+      watchSec: 12,
+      durationSec: 40,
+      maxProgress: 0.3,
+      signals: { dwellSec: 12, returnedFromNext: true, exitDirection: "next" },
+    });
+    expect(returnedRevisit.reward).toBeGreaterThan(normalShort.reward + 0.3);
+    expect(returnedRevisit.axisMultipliers?.creator).toBeGreaterThan(1);
+
+    // 5. Volume up / unmute boosts reward & audio_type learning; volume down / mute only penalizes on early exit
+    const volUp = computeWatchReward({
+      watchSec: 15,
+      durationSec: 30,
+      maxProgress: 0.5,
+      signals: { unmuteCount: 1, volumeUpCount: 1, volumeDelta: 0.35 },
+    });
+    const volNeutral = computeWatchReward({ watchSec: 15, durationSec: 30, maxProgress: 0.5 });
+    const muteEarlyExit = computeWatchReward({
+      watchSec: 8,
+      durationSec: 30,
+      maxProgress: 0.27,
+      signals: { muteCount: 1, volumeDelta: -0.5, exitDirection: "next" },
+    });
+    const neutralEarlyExit = computeWatchReward({
+      watchSec: 8,
+      durationSec: 30,
+      maxProgress: 0.27,
+      signals: { exitDirection: "next" },
+    });
+    const muteFullWatch = computeWatchReward({
+      watchSec: 30,
+      durationSec: 30,
+      maxProgress: 1.0,
+      signals: { muteCount: 1, volumeDelta: -0.5 },
+    });
+    expect(volUp.reward).toBeGreaterThan(volNeutral.reward + 0.2);
+    expect(volUp.axisMultipliers?.audio_type).toBeGreaterThan(1.5);
+    expect(muteEarlyExit.reward).toBeLessThan(neutralEarlyExit.reward - 0.1);
+    expect(muteFullWatch.reward).toBe(normalWatch.reward);
+
+    // 6. End-to-end API: watch signals persisted & visible in profile, creator-visit & external-open deduped, volume saved
+    const uid = "micro_signals_test";
+    recoStore.createProfile(uid, "Micro Signals Test");
+    const prevDefault = recoStore.getActiveDefaultUserId();
+    recoStore.setActiveDefaultUserId(uid);
+
+    try {
+      const watchRes = await app.inject({
+        method: "POST",
+        url: "/api/v1/events/watch",
+        payload: {
+          videoKey: "douyin:cook1",
+          watchSec: 18,
+          durationSec: 30,
+          maxProgress: 0.6,
+          replays: 1,
+          signals: {
+            dwellSec: 23.5,
+            pauseCount: 2,
+            pauseSec: 5.5,
+            seekBackCount: 1,
+            unmuteCount: 1,
+            volumeUpCount: 1,
+            volumeDelta: 0.3,
+            returnedFromNext: true,
+            exitDirection: "next",
+            fullscreenEntered: true,
+            slowdownUsed: true,
+            subtitleInteractions: 2,
+          },
+        },
+      });
+      expect(watchRes.statusCode).toBe(200);
+      expect(watchRes.json().reward).toBeGreaterThan(1.4);
+
+      const creatorRes1 = await app.inject({
+        method: "POST",
+        url: "/api/v1/events/creator-visit",
+        payload: { videoKey: "douyin:cook1" },
+      });
+      expect(creatorRes1.statusCode).toBe(200);
+      expect(creatorRes1.json().reward).toBeCloseTo(0.5, 2);
+
+      // Immediate duplicate within 30 minutes is deduped cleanly
+      const creatorRes2 = await app.inject({
+        method: "POST",
+        url: "/api/v1/events/creator-visit",
+        payload: { videoKey: "douyin:cook1" },
+      });
+      expect(creatorRes2.statusCode).toBe(200);
+      expect(creatorRes2.json().reward).toBe(0);
+
+      const extRes = await app.inject({
+        method: "POST",
+        url: "/api/v1/events/external-open",
+        payload: { videoKey: "douyin:cook1" },
+      });
+      expect(extRes.statusCode).toBe(200);
+      expect(extRes.json().reward).toBeCloseTo(0.38, 2);
+
+      const profileRes = await app.inject({ method: "GET", url: "/api/v1/profile/me" });
+      expect(profileRes.statusCode).toBe(200);
+      const profileData = personalProfileResponseSchema.parse(profileRes.json());
+      const watchEv = profileData.recentEvents.find((e) => e.eventType === "watch");
+      expect(watchEv?.signals?.pauseCount).toBe(2);
+      expect(watchEv?.signals?.returnedFromNext).toBe(true);
+      expect(watchEv?.signals?.volumeUpCount).toBe(1);
+      expect(profileData.recentEvents.some((e) => e.eventType === "creator_visit")).toBe(true);
+      expect(profileData.recentEvents.some((e) => e.eventType === "external_open")).toBe(true);
+
+      // Playback preferences persist volume cleanly
+      const volPrefRes = await app.inject({
+        method: "PUT",
+        url: "/api/v1/settings/playback",
+        payload: { muted: false, volume: 0.65 },
+      });
+      expect(volPrefRes.statusCode).toBe(200);
+      expect(volPrefRes.json().volume).toBe(0.65);
+      expect(volPrefRes.json().muted).toBe(false);
+    } finally {
+      recoStore.setActiveDefaultUserId(prevDefault);
+      recoStore.deleteProfile(uid);
+    }
+  });
+
+  it("delivers sharp single-swipe sensitivity, duration-fair long-video rewards, video-grouped session decay, and zero platform/language bleed", () => {
+    // 1. Duration-fair rewards: watching 45s of a 180s video is strongly positive (not negative!)
+    const longPartial = computeWatchReward({
+      watchSec: 45,
+      durationSec: 180,
+      maxProgress: 0.25,
+    });
+    const shortFull = computeWatchReward({
+      watchSec: 7,
+      durationSec: 7,
+      maxProgress: 1.0,
+    });
+    const longFull = computeWatchReward({
+      watchSec: 60,
+      durationSec: 60,
+      maxProgress: 1.0,
+    });
+    expect(longPartial.reward).toBeGreaterThanOrEqual(0.55);
+    expect(longFull.reward).toBeGreaterThan(shortFull.reward + 0.1);
+
+    // 2. Single-swipe positive lift & single quick-skip suppression across slots
+    const uid = "sensitivity_bench";
+    recoStore.createProfile(uid, "Sensitivity Bench");
+    const engine = new RecommendationEngine(recoStore);
+    const baseMs = Date.parse("2026-12-10T06:00:00Z"); // 13:00 afternoon (neutral circadian)
+
+    const cook1 = store.getIndexedByKey("douyin:cook1")!;
+    const cook2 = store.getIndexedByKey("douyin:cook2")!;
+    const ai1 = store.getIndexedByKey("tiktok:ai1")!;
+    const ai2 = store.getIndexedByKey("tiktok:ai2")!;
+    const fin1 = store.getIndexedByKey("youtube:fin1")!;
+
+    try {
+      // Quick-skip cook1 (<1s), then full-watch + like + save + creator_visit ai1 (4 events on 1 video!)
+      recoStore.recordWatchEvent({
+        userId: uid,
+        videoKey: cook1.video.key,
+        watchSec: 0.6,
+        durationSec: cook1.video.durationSec,
+        watchRatio: 0.02,
+        replays: 0,
+        signals: { dwellSec: 0.6, exitDirection: "next" },
+        reward: -0.72,
+        features: extractVideoFeatures(cook1),
+        cognitiveTier: profileVideoPsychology(cook1).cognitiveTier,
+        nowIso: new Date(baseMs).toISOString(),
+      });
+      // Watch fin1 positively right BEFORE ai1 to verify multi-event on ai1 doesn't drown out fin1!
+      recoStore.recordWatchEvent({
+        userId: uid,
+        videoKey: fin1.video.key,
+        watchSec: 85,
+        durationSec: fin1.video.durationSec,
+        watchRatio: 0.89,
+        replays: 0,
+        reward: 0.82,
+        features: extractVideoFeatures(fin1),
+        cognitiveTier: profileVideoPsychology(fin1).cognitiveTier,
+        nowIso: new Date(baseMs + 30_000).toISOString(),
+      });
+      recoStore.recordWatchEvent({
+        userId: uid,
+        videoKey: ai1.video.key,
+        watchSec: 45,
+        durationSec: ai1.video.durationSec,
+        watchRatio: 1.0,
+        replays: 0,
+        reward: 0.82,
+        features: extractVideoFeatures(ai1),
+        cognitiveTier: profileVideoPsychology(ai1).cognitiveTier,
+        nowIso: new Date(baseMs + 90_000).toISOString(),
+      });
+      recoStore.recordToggleInteraction({
+        userId: uid,
+        videoKey: ai1.video.key,
+        kind: "like",
+        value: true,
+        features: extractVideoFeatures(ai1),
+        cognitiveTier: profileVideoPsychology(ai1).cognitiveTier,
+        nowIso: new Date(baseMs + 91_000).toISOString(),
+      });
+      recoStore.recordToggleInteraction({
+        userId: uid,
+        videoKey: ai1.video.key,
+        kind: "save",
+        value: true,
+        features: extractVideoFeatures(ai1),
+        cognitiveTier: profileVideoPsychology(ai1).cognitiveTier,
+        nowIso: new Date(baseMs + 92_000).toISOString(),
+      });
+      recoStore.recordMicroAction({
+        userId: uid,
+        videoKey: ai1.video.key,
+        action: "creator_visit",
+        features: extractVideoFeatures(ai1),
+        cognitiveTier: profileVideoPsychology(ai1).cognitiveTier,
+        nowIso: new Date(baseMs + 93_000).toISOString(),
+      });
+
+      const ranked = engine.rankCandidates({
+        userId: uid,
+        candidates: store.getAllIndexedVideos(),
+        limit: 8,
+        excludeKeys: new Set([cook1.video.key, ai1.video.key, fin1.video.key]),
+        recentShownEntries: [cook1, fin1, ai1],
+        nowMs: baseMs + 100_000,
+        deterministic: true,
+      });
+
+      // Unseen AI video from a DIFFERENT creator (dev_beta / dev_gamma) jumps straight to #1!
+      expect(ranked[0]?.entry.video.primaryTopic).toBe("technology-ai-tools");
+      expect(ranked[0]?.entry.video.accountHandle).not.toBe("dev_alpha");
+
+      // Cooled cooking topic (cook2) is strongly suppressed out of top 5 (even across explore/fresh slots!)
+      const cook2Rank = ranked.findIndex((r) => r.entry.video.key === cook2.video.key);
+      expect(cook2Rank === -1 || cook2Rank >= 5).toBe(true);
+
+      // Unrelated TikTok/English video (edu1) has near-zero context bleed compared to genuine topic match (ai2)
+      const ai2Scored = ranked.find((r) => r.entry.video.key === ai2.video.key);
+      const edu1Scored = ranked.find((r) => r.entry.video.key === "tiktok:edu1");
+      expect(ai2Scored).toBeDefined();
+      if (ai2Scored && edu1Scored) {
+        expect(ai2Scored.breakdown.session).toBeGreaterThan(0.5);
+        expect(edu1Scored.breakdown.session).toBeLessThan(0.16);
+      }
+
+      // Video-grouped session mood preserves fin1's topic even after 4 sub-events on ai1!
+      const inspect = engine.inspectUser({
+        userId: uid,
+        catalog: store.getAllIndexedVideos(),
+        topLimit: 5,
+        nowMs: baseMs + 100_000,
+      });
+      const finSession = inspect.sessionMood.topTopics.find((t) => t.value === "finance-personal");
+      expect(finSession).toBeDefined();
+      expect(finSession!.score).toBeGreaterThan(0.45);
+
+      // Balanced formula weights sum to ~1.00 with behavioral signals dominating (>= 0.62)
+      const w = inspect.weights;
+      const sum =
+        w.session +
+        w.longTerm +
+        w.circadian +
+        w.pacing +
+        w.demoPrior +
+        w.prior +
+        w.freshness +
+        w.explore;
+      expect(sum).toBeCloseTo(1.0, 2);
+      expect(w.session + w.longTerm).toBeGreaterThanOrEqual(0.62);
+    } finally {
+      recoStore.deleteProfile(uid);
+    }
   });
 });

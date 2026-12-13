@@ -10,6 +10,7 @@ Read only the spec relevant to the task.
 | Active implementation | [Account pools](active/account-pools-v1.md) | Manual intake, review, pool projection and lifecycle checks |
 | Active implementation (partial) | [Content warehouse](active/content-warehouse-v1.md) | Local Video Warehouse + assessment implemented; remote replica/cloud projection remain Proposed |
 | Active implementation | [Rub-Web recommendation & dashboard](active/rub-web-recommendation-v1.md) | TikTok-style behavioral feed engine for `rub-web`, two-profile local dashboard, and warehouse auto-enrichment |
+| Active implementation | [Subtitle learning & OnlyDict parity](active/subtitle-learning-v1.md) | Multi-language `sub_pack.json` (Vietnamese + non-Latin readings), OnlyDict desktop/mobile subtitle UI & settings, and cross-project merge blueprint |
 | Backlog | [Runner cleanup](backlog/runner-cleanup.md) | Shared helpers, path consistency and manifest retention |
 | Partially implemented / backlog | [TikTok metrics](backlog/tiktok-message-metrics.md) | Formatting exists; broader verification deferred |
 | Done | [Pipeline replan](done/feedcrawler-pipeline-replan.md) | Stage manifests and orchestration |
@@ -54,5 +55,6 @@ Updated: YYYY-MM-DD.
 - Resolve ownership/storage/identity/API decisions in an ADR before implementation.
 - Do not silently promote experimental labels or thresholds into product policy.
 - Keep reports, raw outputs and secrets out of specs; link to relevant evidence.
+- Include an inline `mermaid` diagram only for complex multi-stage pipelines, scoring models, or state machines; skip diagrams for simple flows and never place diagrams in bootstrap files (`AGENTS.md`, `current-state.md`).
 - When complete, update [current state](../current-state.md), record validation,
   and move to done/ while repairing inbound links.

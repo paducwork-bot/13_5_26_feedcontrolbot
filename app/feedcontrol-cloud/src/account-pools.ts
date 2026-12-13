@@ -11,6 +11,7 @@ export type PoolEnv = {
   GENERAL_THREAD_ID?: string;
   INTERNAL_API_SECRET: string;
   ENABLE_ACCOUNT_DISCOVERY?: string;
+  SHARED_INTAKE_AUTO_APPROVE?: string;
 };
 type TaxonomyEntry = { big_topic: string; label?: string };
 type TopicOption = {
@@ -109,6 +110,13 @@ export function discoveryEnabled(env: PoolEnv): boolean {
       .trim()
       .toLowerCase(),
   );
+}
+export function sharedAutoApproveEnabled(env: PoolEnv): boolean {
+  const raw = String(env.SHARED_INTAKE_AUTO_APPROVE ?? "")
+    .trim()
+    .toLowerCase();
+  if (!raw) return true;
+  return !["0", "false", "no", "off"].includes(raw);
 }
 export function level(score: number | null) {
   return score === null ? "unknown" : score < 50 ? "low" : score < 80 ? "medium" : "high";
@@ -308,14 +316,24 @@ async function createPoolCallbackToken(
   return `${prefix}tok:${token}`;
 }
 async function consumePoolCallbackToken(env: PoolEnv, token: string) {
-  const row = await env.DB.prepare("SELECT action, payload FROM Callback_Tokens WHERE token = ?")
+  const row = await env.DB.prepare(
+    "DELETE FROM Callback_Tokens WHERE token = ? AND created_at >= datetime('now', '-7 days') RETURNING action, payload",
+  )
     .bind(token)
     .first<{ action: string; payload: string }>();
   if (!row) throw new Error("This button has expired. Please run the command again.");
-  await env.DB.prepare("DELETE FROM Callback_Tokens WHERE token = ?").bind(token).run();
+  let payload: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(row.payload || "{}");
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      payload = parsed as Record<string, unknown>;
+    }
+  } catch {
+    payload = {};
+  }
   return {
     action: row.action,
-    payload: JSON.parse(row.payload || "{}") as Record<string, unknown>,
+    payload,
   };
 }
 type ProfileIdentity = {
@@ -550,6 +568,13 @@ async function findExistingAccountOrLink(
       return null;
     }
   }
+  if (!link && account?.monitoring_status === "archived") {
+    return {
+      status: "archived",
+      profile_url: displayUrl,
+      monitoring_status: account.monitoring_status,
+    };
+  }
   if (link || account?.monitoring_status === "active" || latestReview?.status === "approved") {
     return {
       status: "already_monitored",
@@ -565,13 +590,6 @@ async function findExistingAccountOrLink(
       profile_url: displayUrl,
       review_id: latestReview.review_id,
       monitoring_status: account?.monitoring_status,
-    };
-  }
-  if (account?.monitoring_status === "archived") {
-    return {
-      status: "archived",
-      profile_url: displayUrl,
-      monitoring_status: account.monitoring_status,
     };
   }
   return {
@@ -1625,11 +1643,15 @@ function formatIntakeResultLines(
     recheckableUrls: string[];
   },
   forceRecheck: boolean,
+  autoApprove = true,
 ): string[] {
   const lines: string[] = [];
   if (result.queued) {
+    const modeNote = autoApprove
+      ? "Scheduled for the 06:00 morning batch (auto-approve enabled; no review card will be sent unless action is needed)."
+      : "Scheduled for the 06:00 morning batch (reviews will be sent after evaluation).";
     lines.push(
-      `Queued ${result.queued} link(s)${forceRecheck ? " for re-evaluation" : ""}${result.unsupported ? ` (skipped ${result.unsupported} unsupported)` : ""}. Scheduled for the 06:00 morning batch (reviews will be sent after evaluation).`,
+      `Queued ${result.queued} link(s)${forceRecheck ? " for re-evaluation" : ""}${result.unsupported ? ` (skipped ${result.unsupported} unsupported)` : ""}. ${modeNote}`,
     );
   } else {
     lines.push(
@@ -1815,7 +1837,7 @@ async function handleIntakeCallback(env: PoolEnv, q: any, userId: string) {
     });
     await clearPoolAdminState(env, userId);
     await answerPoolCallback(env, q.id, result.queued ? `Queued ${result.queued}.` : "Done.");
-    const lines = formatIntakeResultLines(result, force);
+    const lines = formatIntakeResultLines(result, force, sharedAutoApproveEnabled(env));
     return editMessage(env, chatId, messageId, lines.join("\n"));
   }
 
@@ -1825,7 +1847,7 @@ async function handleIntakeCallback(env: PoolEnv, q: any, userId: string) {
       jobIdPrefix: `telegram:${chatId}:${messageId}:${uid().slice(0, 8)}`,
     });
     await answerPoolCallback(env, q.id, result.queued ? `Queued ${result.queued}.` : "Done.");
-    const lines = formatIntakeResultLines(result, true);
+    const lines = formatIntakeResultLines(result, true, sharedAutoApproveEnabled(env));
     return editMessage(env, chatId, messageId, lines.join("\n"));
   }
 
@@ -2305,7 +2327,7 @@ export async function handlePoolMessage(env: PoolEnv, m: any) {
   if (!result.queued && !result.skippedLines.length) {
     return say(env, m.chat.id, "No supported social URLs found to queue.");
   }
-  const lines = formatIntakeResultLines(result, forceRecheck);
+  const lines = formatIntakeResultLines(result, forceRecheck, sharedAutoApproveEnabled(env));
   let keyboard: object | undefined;
   if (result.recheckableUrls.length && !forceRecheck) {
     const token = await createPoolCallbackToken(env, "intake:", "intake_quick_recheck", {
@@ -2677,7 +2699,7 @@ async function handlePoolStatusCallback(env: PoolEnv, q: any) {
     );
     const view = await renderPoolStatusView(env);
     await editMessage(env, chatId, messageId, view.text, view.reply_markup).catch(() => undefined);
-    const summaryLines = formatIntakeResultLines(result, false);
+    const summaryLines = formatIntakeResultLines(result, false, sharedAutoApproveEnabled(env));
     return say(env, chatId, summaryLines.join("\n"));
   }
 
@@ -2685,9 +2707,11 @@ async function handlePoolStatusCallback(env: PoolEnv, q: any) {
 }
 export const poolApi = new Hono<{ Bindings: PoolEnv }>();
 poolApi.use("*", internalApiAuthMiddleware);
-poolApi.onError((err, c) =>
-  c.json({ error: err.message.startsWith("D1_") ? "catalog_database_error" : err.message }, 400),
-);
+poolApi.onError((err, c) => {
+  const isDb = err.message.startsWith("D1_");
+  console.error(JSON.stringify({ event: "pool_api_error", error: err.message }));
+  return c.json({ error: isDb ? "catalog_database_error" : err.message }, isDb ? 503 : 400);
+});
 poolApi.get("/taxonomy", (c) => c.json(taxonomy));
 poolApi.get("/pools", async (c) => c.json(await poolCounts(c.env)));
 poolApi.get("/accounts", async (c) =>
@@ -2705,7 +2729,11 @@ poolApi.get("/reviews", async (c) =>
 poolApi.post("/assessments", async (c) => {
   const body = await c.req.json();
   const id = await importAssessment(c.env, body);
-  return c.json({ review_id: id, review_chat_id: c.env.ADMIN_USER_ID || null });
+  return c.json({
+    review_id: id,
+    review_chat_id: c.env.ADMIN_USER_ID || null,
+    shared_auto_approve: sharedAutoApproveEnabled(c.env),
+  });
 });
 poolApi.post("/reviews/statuses", async (c) => {
   const body = await c.req.json().catch(() => ({}));
@@ -2721,30 +2749,51 @@ poolApi.post("/reviews/statuses", async (c) => {
     string,
     { status: string; effective_status: string; account_key: string | null }
   > = {};
-  for (const reviewId of reviewIds) {
-    const row = await c.env.DB.prepare(
-      "SELECT r.status, s.account_key FROM Account_Reviews r JOIN Account_Assessments s ON s.assessment_id=r.review_id WHERE r.review_id=?",
-    )
-      .bind(reviewId)
-      .first<{ status: string; account_key: string }>();
-    if (!row) {
-      statuses[reviewId] = { status: "missing", effective_status: "missing", account_key: null };
-      continue;
-    }
-    let effective = row.status;
-    if (row.status === "superseded") {
-      const latest = await c.env.DB.prepare(
-        "SELECT r.status FROM Account_Assessments s JOIN Account_Reviews r ON r.review_id=s.assessment_id WHERE s.account_key=? ORDER BY s.version DESC LIMIT 1",
+  if (reviewIds.length) {
+    const placeholders = reviewIds.map(() => "?").join(",");
+    const baseRows = (
+      await c.env.DB.prepare(
+        `SELECT r.review_id, r.status, s.account_key FROM Account_Reviews r JOIN Account_Assessments s ON s.assessment_id = r.review_id WHERE r.review_id IN (${placeholders})`,
       )
-        .bind(row.account_key)
-        .first<{ status: string }>();
-      if (latest?.status) effective = latest.status;
+        .bind(...reviewIds)
+        .all<{ review_id: string; status: string; account_key: string }>()
+    ).results;
+    const byId = new Map(baseRows.map((r) => [r.review_id, r]));
+    const supersededKeys = Array.from(
+      new Set(baseRows.filter((r) => r.status === "superseded").map((r) => r.account_key)),
+    );
+    const latestByAccount = new Map<string, string>();
+    if (supersededKeys.length) {
+      const kPlaceholders = supersededKeys.map(() => "?").join(",");
+      const latestRows = (
+        await c.env.DB.prepare(
+          `SELECT s.account_key, r.status, s.version FROM Account_Assessments s JOIN Account_Reviews r ON r.review_id = s.assessment_id WHERE s.account_key IN (${kPlaceholders}) ORDER BY s.account_key, s.version DESC`,
+        )
+          .bind(...supersededKeys)
+          .all<{ account_key: string; status: string; version: number }>()
+      ).results;
+      for (const lr of latestRows) {
+        if (!latestByAccount.has(lr.account_key)) {
+          latestByAccount.set(lr.account_key, lr.status);
+        }
+      }
     }
-    statuses[reviewId] = {
-      status: row.status,
-      effective_status: effective,
-      account_key: row.account_key,
-    };
+    for (const reviewId of reviewIds) {
+      const row = byId.get(reviewId);
+      if (!row) {
+        statuses[reviewId] = { status: "missing", effective_status: "missing", account_key: null };
+        continue;
+      }
+      const effective =
+        row.status === "superseded"
+          ? latestByAccount.get(row.account_key) || row.status
+          : row.status;
+      statuses[reviewId] = {
+        status: row.status,
+        effective_status: effective,
+        account_key: row.account_key,
+      };
+    }
   }
   return c.json({ statuses });
 });
@@ -2806,7 +2855,7 @@ poolApi.post("/jobs/claim", async (c) => {
             .map((p: unknown) => (typeof p === "string" ? p.trim().toLowerCase() : ""))
             .filter((p: string) => /^[a-z0-9_-]{1,32}$/.test(p)),
         ),
-      )
+      ).slice(0, 20)
     : [];
   const sourceFilter = discoveryEnabled(c.env) ? "" : "source='shared' AND ";
   const policyFilter = policyId ? "policy_id=? AND " : "";
@@ -2847,12 +2896,20 @@ poolApi.post("/jobs/:id/finish", async (c) => {
       iso(),
     )
     .first<{ source: string; source_url: string; policy_id: string | null }>();
-  if (row && p.status === "completed" && row.policy_id === "rec_auto_approve" && p.review_id) {
+  const isRecAutoApprove = row?.policy_id === "rec_auto_approve";
+  const isSharedAutoApprove =
+    !isRecAutoApprove && row?.source === "shared" && sharedAutoApproveEnabled(c.env);
+  if (row && p.status === "completed" && (isRecAutoApprove || isSharedAutoApprove) && p.review_id) {
     const reviewId = String(p.review_id);
     const reviewer = String(c.env.ADMIN_USER_ID || "admin");
     try {
       const finalStatus = await decide(c.env, reviewId, "approved", reviewer);
-      if (finalStatus === "approved" && c.env.BOT_TOKEN && c.env.ADMIN_USER_ID) {
+      if (
+        isRecAutoApprove &&
+        finalStatus === "approved" &&
+        c.env.BOT_TOKEN &&
+        c.env.ADMIN_USER_ID
+      ) {
         const rev = await getReview(c.env, reviewId);
         const topicList = rev?.topic_ids ? (JSON.parse(rev.topic_ids) as string[]) : [];
         const langList = rev?.language_codes ? (JSON.parse(rev.language_codes) as string[]) : [];
@@ -2868,7 +2925,12 @@ poolApi.post("/jobs/:id/finish", async (c) => {
           ].join("\n"),
         ).catch(() => undefined);
       }
-      return c.json({ ok: true, auto_approved: finalStatus === "approved", status: finalStatus });
+      return c.json({
+        ok: true,
+        auto_approved: finalStatus === "approved",
+        status: finalStatus,
+        silent: isSharedAutoApprove,
+      });
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       if (c.env.BOT_TOKEN && c.env.ADMIN_USER_ID) {
@@ -2952,7 +3014,7 @@ poolApi.post("/discovery/:id", async (c) => {
 });
 
 // Checks retain evidence after a monitored URL is removed; history is untouched.
-// Healthy accessible accounts are re-checked every 7 days (matching 5-day crawl
+// Healthy accessible accounts are re-checked every 14 days (matching 2-week crawl
 // rotation), while not_found / access_error accounts stay due after 1 day.
 poolApi.get("/checks/due", async (c) =>
   c.json(
@@ -2966,7 +3028,7 @@ poolApi.get("/checks/due", async (c) =>
                SELECT MAX(k2.observed_at) FROM Account_Checks k2 WHERE k2.profile_url = l.profile_url
              )
              AND julianday(k.observed_at) > CASE
-               WHEN k.access_status = 'accessible' THEN julianday('now', '-7 day')
+               WHEN k.access_status = 'accessible' THEN julianday('now', '-14 day')
                ELSE julianday('now', '-1 day')
              END
          )

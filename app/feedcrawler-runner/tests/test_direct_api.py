@@ -871,6 +871,85 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    def test_resolve_short_url_follows_redirect_and_strips_tracking_params(self):
+        fake_resp = mock.Mock(
+            status_code=301,
+            headers={
+                "location": (
+                    "https://www.tiktok.com/@ianboggs/video/7700090633104461069"
+                    "?_r=1&_t=ZS-9C3cDTBj08m"
+                )
+            },
+        )
+        fake_client = mock.MagicMock()
+        fake_client.__enter__.return_value = fake_client
+        fake_client.get.return_value = fake_resp
+        with mock.patch.object(api.httpx, "Client", return_value=fake_client):
+            resolved = api._resolve_short_url("https://vt.tiktok.com/ZSsEcoEGS", "tiktok")
+        self.assertEqual(resolved, "https://www.tiktok.com/@ianboggs/video/7700090633104461069")
+
+    def test_resolve_short_url_falls_back_on_error(self):
+        fake_client = mock.MagicMock()
+        fake_client.__enter__.return_value = fake_client
+        fake_client.get.side_effect = OSError("network_reset")
+        with mock.patch.object(api.httpx, "Client", return_value=fake_client):
+            resolved = api._resolve_short_url("https://vt.tiktok.com/ZSsEcoEGS", "tiktok")
+        self.assertEqual(resolved, "https://vt.tiktok.com/ZSsEcoEGS")
+
+    def test_browser_wait_for_identity_retries_navigate_on_chrome_error(self):
+        session = api.BrowserSession("tiktok", "https://www.tiktok.com/@demo/video/1", None)
+        session.cdp = mock.Mock()
+        ready = api.Identity(
+            "tiktok",
+            api.Fingerprint(browser_family=api.BrowserFamily.CHROME, device_id="987654"),
+            {"tt_chain_token": "tok"},
+        )
+        clock = [0.0]
+
+        def fake_sleep(dt):
+            clock[0] += dt
+
+        def fake_read():
+            if session.cdp.call.call_count == 0:
+                session.resolved_url = "chrome-error://chromewebdata/"
+                raise api.CrawlError("platform_page_redirected_away")
+            session.resolved_url = "https://www.tiktok.com/@demo"
+            return ready
+
+        session.read_identity = fake_read
+        with (
+            mock.patch.object(api.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(api.time, "sleep", side_effect=fake_sleep),
+        ):
+            result = session._wait_for_identity(min_wait=0.0, max_wait=15.0)
+        self.assertEqual(result.fingerprint.device_id, "987654")
+        session.cdp.call.assert_called_once_with(
+            "Page.navigate", {"url": "https://www.tiktok.com/@demo"}
+        )
+
+    def test_browser_wait_for_identity_retries_transient_browser_evaluation_failed(self):
+        session = api.BrowserSession("tiktok", "https://www.tiktok.com/@demo", None)
+        ready = api.Identity(
+            "tiktok",
+            api.Fingerprint(browser_family=api.BrowserFamily.CHROME, device_id="111222"),
+            {"tt_chain_token": "tok"},
+        )
+        calls = 0
+
+        def fake_read():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise api.CrawlError("browser_evaluation_failed")
+            session.resolved_url = "https://www.tiktok.com/@demo"
+            return ready
+
+        session.read_identity = fake_read
+        with mock.patch.object(api.time, "sleep"):
+            result = session._wait_for_identity(min_wait=0.0, max_wait=5.0)
+        self.assertEqual(calls, 2)
+        self.assertEqual(result.fingerprint.device_id, "111222")
+
 
 if __name__ == "__main__":
     unittest.main()

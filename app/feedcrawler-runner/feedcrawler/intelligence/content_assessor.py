@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import contextvars
+import email.utils
 import inspect
 import json
+import logging
 import math
 import os
+import random
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +30,9 @@ from feedcrawler.intelligence.evidence import (
     collect_adaptive_evidence,
 )
 from feedcrawler.intelligence.ranking import (
-    DEFAULT_CONTENT_WEIGHT,
-    DEFAULT_ENGAGEMENT_WEIGHT,
+    WAREHOUSE_CONTENT_WEIGHT,
+    WAREHOUSE_ENGAGEMENT_WEIGHT,
+    WAREHOUSE_VALUE_WEIGHT,
     compute_selection_score,
 )
 from feedcrawler.intelligence.schemas import (
@@ -31,7 +42,9 @@ from feedcrawler.intelligence.schemas import (
     VALID_CONFIDENCE,
     VALID_CONTENT_FORMATS,
     derive_legacy_music_subtype,
+    extract_value_dimension_score,
     format_all_rubrics_for_prompt,
+    resolve_rubric_for_dimensions,
     score_dimensions_with_na,
     select_rubric,
 )
@@ -47,6 +60,511 @@ from feedcrawler.warehouse import (
     resolve_relpath,
     utc_now_iso,
 )
+
+LOGGER = logging.getLogger(__name__)
+
+RETRYABLE_HTTP_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
+CONGESTION_HTTP_STATUSES = frozenset({429, 502, 503, 504, 520, 521, 522, 523, 524})
+DEFAULT_CLASSIFY_CONCURRENCY = 2
+DEFAULT_LLM_MAX_RETRIES = 6
+DEFAULT_LLM_MIN_INTERVAL_SEC = 0.75
+DEFAULT_LLM_COOLDOWN_BASE_SEC = 10.0
+DEFAULT_LLM_COOLDOWN_MAX_SEC = 180.0
+DEFAULT_BATCH_RECOVERY_PASSES = 2
+DEFAULT_AGY_MODEL = "gemini-4-hydrogen-low"
+DEFAULT_AGY_TIMEOUT_SEC = 120.0
+DEFAULT_AGY_MAX_FRAMES = 6
+
+_THREAD_LOCAL = threading.local()
+_ACTIVE_LLM_GATE: contextvars.ContextVar[_AdaptiveLLMGate | None] = contextvars.ContextVar(
+    "feedcrawler_active_llm_gate", default=None
+)
+
+
+class _TransientLLMError(RuntimeError):
+    """Transient upstream/network error eligible for adaptive backoff and retry."""
+
+
+class _PrimaryCooldownDefer(_TransientLLMError):
+    """Primary HTTP gateway is cooling down; caller may fail over immediately."""
+
+
+def resolve_agy_cli_bin() -> str | None:
+    """Locate the Antigravity CLI (`agy`) binary, including launchd-safe ~/.local/bin."""
+    explicit = os.environ.get("LLM_AGY_BIN", "").strip()
+    if explicit:
+        cand = Path(explicit).expanduser()
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+        found = shutil.which(explicit)
+        if found:
+            return found
+        return None
+    found = shutil.which("agy")
+    if found:
+        return found
+    for candidate in (
+        Path.home() / ".local" / "bin" / "agy",
+        Path("/opt/homebrew/bin/agy"),
+        Path("/usr/local/bin/agy"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def agy_fallback_enabled() -> bool:
+    """Return True when `agy` CLI fallback is enabled and available."""
+    raw = os.environ.get("LLM_AGY_FALLBACK", "").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return resolve_agy_cli_bin() is not None
+    if "unittest" in sys.modules:
+        return False
+    return resolve_agy_cli_bin() is not None
+
+
+def _sanitized_agy_env() -> dict[str, str]:
+    """Build a minimal subprocess environment without leaking runner API keys or bot tokens."""
+    env: dict[str, str] = {}
+    for key in ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TERM", "XDG_CONFIG_HOME"):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    local_bin = str(Path.home() / ".local" / "bin")
+    raw_path = os.environ.get("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+    env["PATH"] = f"{local_bin}:{raw_path}" if local_bin not in raw_path.split(":") else raw_path
+    return env
+
+
+def _run_agy_cli_subprocess(
+    cmd: list[str],
+    *,
+    cwd: str,
+    env: dict[str, str],
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _extract_agy_response_text(stdout: str) -> str:
+    """Parse `agy --output-format json` envelope and return the assistant response text."""
+    text = (stdout or "").strip()
+    if not text:
+        raise _TransientLLMError("agy_empty_stdout")
+    envelope: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            envelope = parsed
+    except json.JSONDecodeError:
+        for line in reversed(text.splitlines()):
+            s = line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    cand = json.loads(s)
+                    if isinstance(cand, dict) and ("status" in cand or "response" in cand):
+                        envelope = cand
+                        break
+                except json.JSONDecodeError:
+                    continue
+    if envelope is None:
+        return text
+    status = str(envelope.get("status") or "").strip().upper()
+    if status and status != "SUCCESS":
+        err_msg = str(envelope.get("error") or envelope.get("response") or status)[:160]
+        raise _TransientLLMError(f"agy_status_{status.lower()}: {err_msg}")
+    resp = envelope.get("response")
+    if not isinstance(resp, str) or not resp.strip():
+        raise _TransientLLMError("agy_empty_response")
+    return resp
+
+
+def call_agy_cli_assess_v3(
+    manifest: dict[str, Any],
+    script_text: str,
+    frame_paths: list[Path],
+    taxonomy_topics: dict[str, dict[str, Any]],
+    ocr_text: str = "",
+    *,
+    use_images: bool = True,
+) -> dict[str, Any]:
+    """Run auto_v3 classification via Antigravity CLI (`agy`) in an isolated sandboxed dir."""
+    from feedcrawler.video_classifier import _extract_json_object
+
+    agy_bin = resolve_agy_cli_bin()
+    if not agy_bin:
+        raise RuntimeError("agy_cli_not_found")
+
+    agy_model = os.environ.get("LLM_AGY_MODEL", "").strip() or DEFAULT_AGY_MODEL
+    agy_timeout = _env_float(
+        "LLM_AGY_TIMEOUT_SECONDS", DEFAULT_AGY_TIMEOUT_SEC, minimum=30.0, maximum=300.0
+    )
+    max_frames = _env_int("LLM_AGY_MAX_FRAMES", DEFAULT_AGY_MAX_FRAMES, minimum=0, maximum=8)
+
+    def _run_once(attach_frames: bool) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="feedcrawler-agy-") as tmp_dir:
+            tdir = Path(tmp_dir)
+            copied_names: list[str] = []
+            if attach_frames and max_frames > 0 and frame_paths:
+                selected_frames = _downsample_frames(list(frame_paths), max_frames)
+                for idx, fp in enumerate(selected_frames, start=1):
+                    if fp.is_file() and 0 < fp.stat().st_size <= 2 * 1024 * 1024:
+                        ext = fp.suffix.lower() if fp.suffix else ".jpg"
+                        dst_name = f"frame_{idx:02d}{ext}"
+                        shutil.copy2(fp, tdir / dst_name)
+                        copied_names.append(dst_name)
+
+            system_prompt, user_text = build_v3_prompts(
+                manifest=manifest,
+                script_text=script_text,
+                taxonomy_topics=taxonomy_topics,
+                has_images=bool(copied_names),
+                ocr_text=ocr_text,
+            )
+            if copied_names:
+                tool_directive = (
+                    "EXECUTION INSTRUCTIONS:\n"
+                    f"1. Call read_file on these exact local image files in the current directory "
+                    f"to inspect the video keyframes: {', '.join(copied_names)}.\n"
+                    "2. Do NOT call any other tools or read any other files.\n"
+                    "3. After inspecting the keyframes, reply with ONLY the single valid JSON "
+                    "object matching the schema above (no markdown fences, no commentary)."
+                )
+            else:
+                tool_directive = (
+                    "EXECUTION INSTRUCTIONS:\n"
+                    "Do NOT call any tools. Reply with ONLY the single valid JSON object "
+                    "matching the schema above (no markdown fences, no commentary)."
+                )
+            combined_prompt = f"{system_prompt}\n\n{tool_directive}\n\n{user_text}"
+            cmd = [
+                agy_bin,
+                "--disable-slash-commands",
+                "--sandbox",
+                "--model",
+                agy_model,
+                "--output-format",
+                "json",
+                "--print-timeout",
+                f"{int(agy_timeout)}s",
+                f"--print={combined_prompt}",
+            ]
+
+            try:
+                proc = _run_agy_cli_subprocess(
+                    cmd,
+                    cwd=str(tdir),
+                    env=_sanitized_agy_env(),
+                    timeout=agy_timeout + 30.0,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise _TransientLLMError(f"agy_cli_timeout:{int(agy_timeout)}s") from exc
+            except OSError as exc:
+                raise _TransientLLMError(f"agy_cli_os_error:{type(exc).__name__}") from exc
+
+            if proc.returncode != 0:
+                detail = re.sub(r"\s+", " ", (proc.stderr or proc.stdout or "").strip())[:160]
+                raise _TransientLLMError(f"agy_cli_exit_{proc.returncode}: {detail}")
+
+            resp_text = _extract_agy_response_text(proc.stdout)
+            parsed = _extract_json_object(resp_text)
+            parsed["_meta"] = {
+                "model": f"agy:{agy_model}",
+                "provider": "agy_cli",
+                "used_vision": bool(copied_names),
+                "vision_frame_count": len(copied_names),
+            }
+            return parsed
+
+    last_exc: Exception | None = None
+    attach = bool(use_images and frame_paths and max_frames > 0)
+    for attempt in range(2):
+        try:
+            return _run_once(attach_frames=attach if attempt == 0 else False)
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                LOGGER.warning(
+                    "agy CLI attempt 1 failed (%s); retrying%s",
+                    str(exc)[:140],
+                    " without vision frames" if attach else "",
+                )
+                time.sleep(2.0)
+                continue
+            if isinstance(exc, _TransientLLMError):
+                raise
+            raise _TransientLLMError(f"agy_cli_failed: {str(exc)[:140]}") from exc
+    raise last_exc or _TransientLLMError("agy_cli_failed")
+
+
+def _env_float(name: str, default: float, *, minimum: float, maximum: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        if not math.isfinite(val):
+            return default
+        return max(minimum, min(maximum, val))
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, min(maximum, int(raw)))
+    except ValueError:
+        return default
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    try:
+        seconds = float(cleaned)
+        if math.isfinite(seconds) and seconds > 0:
+            return max(0.5, min(300.0, seconds))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        delta = (dt - datetime.now(UTC)).total_seconds()
+        if math.isfinite(delta) and delta > 0:
+            return max(0.5, min(300.0, delta))
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def _extract_http_error_detail(exc: httpx.HTTPStatusError) -> str:
+    status = exc.response.status_code
+    reason = ""
+    try:
+        body = exc.response.json()
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict):
+                parts = [
+                    str(err.get("code") or err.get("type") or "").strip(),
+                    str(err.get("message") or "").strip(),
+                ]
+                reason = ": ".join(p for p in parts if p)
+            elif isinstance(err, str):
+                reason = err.strip()
+            elif body.get("message"):
+                reason = str(body["message"]).strip()
+    except Exception:
+        try:
+            text = (exc.response.text or "").strip()
+            if text and not text.lstrip().startswith("<"):
+                reason = text
+        except Exception:
+            reason = ""
+    reason = re.sub(r"\s+", " ", reason)[:140]
+    if reason:
+        return f"HTTP {status} ({reason})"
+    return f"HTTP {status} {exc.response.reason_phrase or 'Error'}".strip()
+
+
+def _downsample_frames(frame_paths: list[Path], max_count: int) -> list[Path]:
+    if len(frame_paths) <= max_count:
+        return list(frame_paths)
+    if max_count <= 1:
+        return [frame_paths[0]]
+    n = len(frame_paths)
+    indices = sorted(
+        {int(round(i * (n - 1) / float(max(1, max_count - 1)))) for i in range(max_count)}
+    )
+    return [frame_paths[i] for i in indices]
+
+
+def _configured_v3_models() -> list[str]:
+    primary = (
+        os.environ.get("LLM_VIDEO_MODEL", "").strip() or os.environ.get("LLM_MODEL", "").strip()
+    )
+    raw_fallbacks = (
+        os.environ.get("LLM_VIDEO_FALLBACK_MODELS", "").strip()
+        or os.environ.get("LLM_FALLBACK_MODEL", "").strip()
+    )
+    models: list[str] = []
+    for candidate in [primary, *raw_fallbacks.split(",")]:
+        clean = candidate.strip()
+        if clean and clean not in models:
+            models.append(clean)
+    return models
+
+
+class _AdaptiveLLMGate:
+    """Thread-safe pacing + shared congestion cooldown with half-open probe."""
+
+    def __init__(
+        self,
+        *,
+        min_interval_sec: float = DEFAULT_LLM_MIN_INTERVAL_SEC,
+        base_cooldown_sec: float = DEFAULT_LLM_COOLDOWN_BASE_SEC,
+        max_cooldown_sec: float = DEFAULT_LLM_COOLDOWN_MAX_SEC,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+        jitter_fn: Callable[[float, float], float] = random.uniform,
+    ) -> None:
+        self.min_interval_sec = max(0.0, float(min_interval_sec))
+        self.base_cooldown_sec = max(0.1, float(base_cooldown_sec))
+        self.max_cooldown_sec = max(self.base_cooldown_sec, float(max_cooldown_sec))
+        self._sleep = sleep_fn
+        self._monotonic = monotonic_fn
+        self._jitter = jitter_fn
+        self._lock = threading.Lock()
+        self._next_dispatch_at = 0.0
+        self._cooldown_until = 0.0
+        self._consecutive_congestion = 0
+        self._in_probe = False
+
+    def try_acquire_or_defer_to_fallback(self) -> tuple[str, bool]:
+        """Fast-path slot acquisition when a fallback provider (e.g. agy CLI) is ready.
+
+        Returns ("fallback", False) immediately if primary is cooling down or being probed,
+        ("primary", True) when it is time for a single half-open probe on primary,
+        or ("primary", False) during normal healthy operation (applying pacing).
+        """
+        while True:
+            wait_sec = 0.0
+            with self._lock:
+                now = self._monotonic()
+                if now < self._cooldown_until:
+                    return "fallback", False
+                if self._consecutive_congestion > 0:
+                    if self._in_probe:
+                        return "fallback", False
+                    if now < self._next_dispatch_at:
+                        wait_sec = self._next_dispatch_at - now
+                    else:
+                        self._in_probe = True
+                        self._next_dispatch_at = now + self.min_interval_sec
+                        return "primary", True
+                else:
+                    if now < self._next_dispatch_at:
+                        wait_sec = self._next_dispatch_at - now
+                    else:
+                        self._next_dispatch_at = now + self.min_interval_sec
+                        return "primary", False
+            if wait_sec > 0:
+                self._sleep(wait_sec)
+
+    def acquire_slot(self) -> bool:
+        """Wait for pacing/cooldown and return True if this call is a half-open probe."""
+        while True:
+            wait_sec = 0.0
+            with self._lock:
+                now = self._monotonic()
+                if now < self._cooldown_until:
+                    wait_sec = self._cooldown_until - now
+                elif self._consecutive_congestion > 0:
+                    if self._in_probe:
+                        wait_sec = min(1.0, max(0.05, self.min_interval_sec or 0.5))
+                    else:
+                        if now < self._next_dispatch_at:
+                            wait_sec = self._next_dispatch_at - now
+                        else:
+                            self._in_probe = True
+                            self._next_dispatch_at = now + self.min_interval_sec
+                            return True
+                else:
+                    if now < self._next_dispatch_at:
+                        wait_sec = self._next_dispatch_at - now
+                    else:
+                        self._next_dispatch_at = now + self.min_interval_sec
+                        return False
+            if wait_sec > 0:
+                self._sleep(wait_sec)
+
+    def record_success(self, is_probe: bool = False) -> None:
+        with self._lock:
+            self._consecutive_congestion = 0
+            self._cooldown_until = 0.0
+            if is_probe or self._in_probe:
+                self._in_probe = False
+
+    def record_congestion(
+        self,
+        *,
+        retry_after: float | None = None,
+        is_probe: bool = False,
+    ) -> float:
+        with self._lock:
+            now = self._monotonic()
+            if is_probe:
+                self._in_probe = False
+            # Do not double-escalate if another worker already opened a cooldown for this wave.
+            if not is_probe and now < self._cooldown_until:
+                if retry_after is not None and now + retry_after > self._cooldown_until:
+                    self._cooldown_until = min(now + self.max_cooldown_sec, now + retry_after)
+                return max(0.0, self._cooldown_until - now)
+
+            self._consecutive_congestion += 1
+            exp_delay = min(
+                self.max_cooldown_sec,
+                self.base_cooldown_sec * (2 ** min(self._consecutive_congestion - 1, 5)),
+            )
+            jittered = exp_delay * self._jitter(0.85, 1.15)
+            delay = min(
+                self.max_cooldown_sec,
+                max(jittered, retry_after or 0.0),
+            )
+            self._cooldown_until = max(self._cooldown_until, now + delay)
+            return delay
+
+    def release_probe(self, is_probe: bool) -> None:
+        if not is_probe:
+            return
+        with self._lock:
+            self._in_probe = False
+
+
+def _get_http_client() -> httpx.Client:
+    client = getattr(_THREAD_LOCAL, "httpx_client", None)
+    if client is None or client.is_closed:
+        client = httpx.Client(
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+            follow_redirects=True,
+        )
+        _THREAD_LOCAL.httpx_client = client
+    return client
+
+
+def _post_chat_completions(
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: httpx.Timeout,
+) -> httpx.Response:
+    return _get_http_client().post(url, headers=headers, json=payload, timeout=timeout)
+
+
+def _is_transient_exception(exc: Exception) -> bool:
+    if isinstance(exc, (_TransientLLMError, httpx.TimeoutException, httpx.TransportError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in RETRYABLE_HTTP_STATUSES
+    return False
 
 
 def _normalize_lang_code(value: object) -> str | None:
@@ -151,12 +669,19 @@ def build_v3_prompts(
         '"instruction_language" to the explaining language, and "target_language" to the foreign '
         "language being taught (or null if not language-learning).\n\n"
         "STEP 3 - RUBRIC SELECTION & ANCHORED GRADING:\n"
-        "Choose the EXACT rubric matching your (content_format, audio_type):\n"
-        "- content_format in {text_overlay, infographic} -> use [text-info.v3]\n"
-        "- content_format in {performance, visual_montage, cinematic} -> use [perf-ent.v3]\n"
-        "- content_format == slideshow OR audio_type in {silent, ambient_only} "
+        "Choose the EXACT rubric matching your (content_format, audio_type, topics) in priority "
+        "order:\n"
+        "- 1) content_format in {text_overlay, infographic} -> use [text-info.v3]\n"
+        "- 2) content_format == slideshow OR audio_type in {silent, ambient_only} "
         "-> use [silent-slide.v3]\n"
-        "- Otherwise (speech / speech_with_music with talking_head / tutorial / other) "
+        "- 3) content_format in {performance, visual_montage, cinematic} -> use [perf-ent.v3]\n"
+        "- 4) content_format == tutorial -> use [speech-edu.v3] (mark audio_quality as "
+        "unassessable if audio_type is music_only without speech)\n"
+        "- 5) audio_type == music_only -> use [perf-ent.v3]\n"
+        "- 6) Any chosen topic is entertainment/comedy/music/dance/pets/personal-vlog/"
+        "personal-daily-life/relationship-love -> use [perf-ent.v3] (grade on hook, energy, "
+        "production, and replay instead of textbook information value)\n"
+        "- 7) Otherwise (speech / speech_with_music with talking_head / other) "
         "-> use [speech-edu.v3]\n\n"
         "Use the anchor bands below to keep scoring strict, calibrated, and consistent:\n\n"
         f"{rubrics_block}\n\n"
@@ -164,6 +689,9 @@ def build_v3_prompts(
         "- Do NOT assign 0 just because evidence is missing or a dimension does not apply.\n"
         '- Instead, list that dimension key in "unassessable_dimensions" and omit it '
         '(or set null) in "dimensions".\n'
+        '- For speech / speech_with_music videos with a transcript, DO score "audio_quality" '
+        "from transcript fidelity, spoken clarity/pacing cues, and audio probe metadata "
+        '(only mark "audio_quality" unassessable when spoken audio or transcript is absent).\n'
         "- For EVERY scored dimension, provide a concise 1-sentence evidence justification in "
         '"dimension_evidence".\n\n'
         "Return ONLY valid JSON with these exact keys:\n"
@@ -187,7 +715,8 @@ def build_v3_prompts(
         '- "unassessable_dimensions": array of rubric dimension keys that could not be evaluated\n'
         '- "confidence": "high" | "medium" | "low"\n'
         '- "cautions": array of 0..3 concise caution strings in English\n'
-        '- "reasoning": concise 1-2 sentence English overall justification'
+        '- "reasoning": concise 1-2 sentence English overall justification\n\n'
+        "Controlled Taxonomy (topic_id | Label):\n" + "\n".join(catalog_lines)
     )
 
     ocr_block = (
@@ -206,8 +735,7 @@ def build_v3_prompts(
         f"audio={probe.get('audio_codec')}\n"
         f"- visual_frames_attached: {has_images}\n\n"
         f"Transcript / Script ({len(script_text)} chars):\n{excerpt}\n"
-        f"{ocr_block}\n"
-        f"Controlled Taxonomy (topic_id | Label):\n" + "\n".join(catalog_lines)
+        f"{ocr_block}"
     )
     return system_prompt, user_text
 
@@ -228,30 +756,67 @@ def default_llm_assess_v3(
     load_runner_env()
     base_url = os.environ.get("LLM_BASE_URL", "").strip().rstrip("/")
     api_key = os.environ.get("LLM_API_KEY", "").strip()
-    model = os.environ.get("LLM_VIDEO_MODEL", "").strip() or os.environ.get("LLM_MODEL", "").strip()
-    if not (base_url and api_key and model):
-        raise RuntimeError("llm_not_configured")
-
-    try:
-        timeout = float(os.environ.get("LLM_TIMEOUT_SECONDS", "90") or 90)
-        if not math.isfinite(timeout) or not 1 <= timeout <= 180:
-            timeout = 90.0
-    except ValueError:
-        timeout = 90.0
-
+    models = _configured_v3_models()
+    agy_enabled = agy_fallback_enabled()
+    force_agy = os.environ.get("LLM_PROVIDER", "").strip().lower() == "agy"
     use_images = bool(frame_paths) and os.environ.get("LLM_VIDEO_DISABLE_VISION", "") != "1"
 
-    def _call(with_images: bool) -> dict[str, Any]:
+    if force_agy:
+        return call_agy_cli_assess_v3(
+            manifest,
+            script_text,
+            frame_paths,
+            taxonomy_topics,
+            ocr_text,
+            use_images=use_images,
+        )
+
+    if not (base_url and api_key and models):
+        if agy_enabled:
+            return call_agy_cli_assess_v3(
+                manifest,
+                script_text,
+                frame_paths,
+                taxonomy_topics,
+                ocr_text,
+                use_images=use_images,
+            )
+        raise RuntimeError("llm_not_configured")
+
+    timeout = _env_float("LLM_TIMEOUT_SECONDS", 90.0, minimum=1.0, maximum=180.0)
+    http_timeout = httpx.Timeout(
+        connect=min(20.0, timeout),
+        read=timeout,
+        write=max(60.0, timeout),
+        pool=30.0,
+    )
+    max_retries = _env_int("LLM_MAX_RETRIES", DEFAULT_LLM_MAX_RETRIES, minimum=1, maximum=12)
+    min_interval = _env_float(
+        "LLM_VIDEO_MIN_INTERVAL_SEC", DEFAULT_LLM_MIN_INTERVAL_SEC, minimum=0.0, maximum=10.0
+    )
+    cooldown_base = _env_float(
+        "LLM_COOLDOWN_BASE_SECONDS", DEFAULT_LLM_COOLDOWN_BASE_SEC, minimum=0.1, maximum=120.0
+    )
+    cooldown_max = _env_float(
+        "LLM_COOLDOWN_MAX_SECONDS", DEFAULT_LLM_COOLDOWN_MAX_SEC, minimum=1.0, maximum=300.0
+    )
+    gate = _ACTIVE_LLM_GATE.get() or _AdaptiveLLMGate(
+        min_interval_sec=min_interval,
+        base_cooldown_sec=cooldown_base,
+        max_cooldown_sec=cooldown_max,
+    )
+
+    def _build_messages(with_images: bool, active_frames: list[Path]) -> list[dict[str, Any]]:
         system_prompt, user_text = build_v3_prompts(
             manifest=manifest,
             script_text=script_text,
             taxonomy_topics=taxonomy_topics,
-            has_images=with_images,
+            has_images=with_images and bool(active_frames),
             ocr_text=ocr_text,
         )
-        if with_images:
+        if with_images and active_frames:
             content_parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
-            for fp in frame_paths[:8]:
+            for fp in active_frames[:8]:
                 if fp.is_file() and fp.stat().st_size <= 2 * 1024 * 1024:
                     content_parts.append(
                         {"type": "image_url", "image_url": {"url": _encode_image_data_url(fp)}}
@@ -259,62 +824,177 @@ def default_llm_assess_v3(
             user_content: Any = content_parts
         else:
             user_content = user_text
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
 
+    def _call_model(target_model: str, with_images: bool, *, fast_failover: bool) -> dict[str, Any]:
+        active_frames = list(frame_paths[:8]) if with_images else []
         last_exc: Exception | None = None
-        for attempt in range(3):
+        json_parse_failures = 0
+        attempts = min(max_retries, 2) if fast_failover else max_retries
+        cached_frame_count: int | None = None
+        messages: list[dict[str, Any]] = []
+
+        for attempt in range(attempts):
+            if cached_frame_count != len(active_frames):
+                messages = _build_messages(with_images, active_frames)
+                cached_frame_count = len(active_frames)
+            if fast_failover:
+                route, is_probe = gate.try_acquire_or_defer_to_fallback()
+                if route == "fallback":
+                    raise _PrimaryCooldownDefer("primary_llm_in_cooldown")
+            else:
+                is_probe = gate.acquire_slot()
+            handled = False
             try:
-                resp = httpx.post(
+                resp = _post_chat_completions(
                     f"{base_url}/chat/completions",
                     headers={
                         "Authorization": f"Bearer {api_key}",
                         "Content-Type": "application/json",
                     },
-                    json={
-                        "model": model,
+                    payload={
+                        "model": target_model,
                         "temperature": 0,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_content},
-                        ],
+                        "messages": messages,
                     },
-                    timeout=timeout,
+                    timeout=http_timeout,
                 )
                 resp.raise_for_status()
                 raw_content = resp.json()["choices"][0]["message"]["content"]
                 parsed = _extract_json_object(raw_content)
-                parsed["_meta"] = {"model": model, "used_vision": with_images}
+                gate.record_success(is_probe=is_probe)
+                handled = True
+                parsed["_meta"] = {
+                    "model": target_model,
+                    "provider": "http_llm",
+                    "used_vision": with_images and bool(active_frames),
+                    "vision_frame_count": len(active_frames) if with_images else 0,
+                }
                 return parsed
             except httpx.HTTPStatusError as exc:
-                last_exc = exc
                 status = exc.response.status_code
+                detail = _extract_http_error_detail(exc)
                 if with_images and status in {400, 415, 422}:
+                    gate.release_probe(is_probe)
+                    handled = True
                     raise ValueError(f"vision_rejected:{status}") from exc
-                if attempt < 2 and status in {408, 429, 500, 502, 503, 504}:
-                    time.sleep(1.5 * (attempt + 1))
+                if with_images and status == 413 and len(active_frames) > 4:
+                    gate.release_probe(is_probe)
+                    handled = True
+                    active_frames = _downsample_frames(active_frames, 4)
+                    last_exc = _TransientLLMError(detail)
                     continue
-                raise
-            except (
-                httpx.TimeoutException,
-                httpx.TransportError,
-                ValueError,
-                KeyError,
-                json.JSONDecodeError,
-            ) as exc:
+                if status in RETRYABLE_HTTP_STATUSES:
+                    retry_after = _parse_retry_after(exc.response.headers.get("Retry-After"))
+                    if status in CONGESTION_HTTP_STATUSES:
+                        delay = gate.record_congestion(retry_after=retry_after, is_probe=is_probe)
+                        handled = True
+                        LOGGER.warning(
+                            "LLM %s on %s (attempt %d/%d); shared cooldown %.1fs%s",
+                            detail,
+                            target_model,
+                            attempt + 1,
+                            attempts,
+                            delay,
+                            " -> failing over to agy CLI" if fast_failover else "",
+                        )
+                        if fast_failover:
+                            raise _TransientLLMError(detail) from exc
+                    else:
+                        gate.release_probe(is_probe)
+                        handled = True
+                        if attempt < attempts - 1:
+                            backoff = min(30.0, 2.0 * (2**attempt)) * random.uniform(0.85, 1.15)
+                            gate._sleep(max(backoff, retry_after or 0.0))
+                    if status == 524 and with_images and len(active_frames) > 4:
+                        active_frames = _downsample_frames(active_frames, 4)
+                    last_exc = _TransientLLMError(detail)
+                    if attempt < attempts - 1:
+                        continue
+                    raise last_exc from exc
+                gate.release_probe(is_probe)
+                handled = True
+                raise RuntimeError(detail) from exc
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                delay = gate.record_congestion(is_probe=is_probe)
+                handled = True
+                if with_images and len(active_frames) > 4:
+                    active_frames = _downsample_frames(active_frames, 4)
+                LOGGER.warning(
+                    "LLM transport/timeout %s on %s (attempt %d/%d); shared cooldown %.1fs%s",
+                    type(exc).__name__,
+                    target_model,
+                    attempt + 1,
+                    attempts,
+                    delay,
+                    " -> failing over to agy CLI" if fast_failover else "",
+                )
+                last_exc = _TransientLLMError(f"{type(exc).__name__}: {str(exc)[:140]}")
+                if fast_failover:
+                    raise last_exc from exc
+                if attempt < attempts - 1:
+                    continue
+                raise last_exc from exc
+            except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                gate.release_probe(is_probe)
+                handled = True
+                json_parse_failures += 1
                 last_exc = exc
-                if attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
+                if json_parse_failures < min(3, attempts) and attempt < attempts - 1:
+                    gate._sleep(1.5 * json_parse_failures)
                     continue
                 raise
-        raise last_exc or RuntimeError("llm_call_failed")
+            finally:
+                if not handled:
+                    gate.release_probe(is_probe)
+        raise last_exc or _TransientLLMError("llm_call_failed")
 
-    if use_images:
+    def _call_with_vision_fallback(target_model: str, *, fast_failover: bool) -> dict[str, Any]:
+        if use_images:
+            try:
+                return _call_model(target_model, True, fast_failover=fast_failover)
+            except ValueError as exc:
+                if str(exc).startswith("vision_rejected:"):
+                    return _call_model(target_model, False, fast_failover=fast_failover)
+                raise
+        return _call_model(target_model, False, fast_failover=fast_failover)
+
+    last_model_exc: Exception | None = None
+    for idx, target_model in enumerate(models):
+        is_last_http_model = idx == len(models) - 1
         try:
-            return _call(True)
-        except ValueError as exc:
-            if str(exc).startswith("vision_rejected:"):
-                return _call(False)
+            return _call_with_vision_fallback(
+                target_model, fast_failover=agy_enabled and is_last_http_model
+            )
+        except _TransientLLMError as exc:
+            last_model_exc = exc
+            if not is_last_http_model:
+                LOGGER.warning(
+                    "Primary LLM model %s exhausted retries (%s); trying fallback model %s",
+                    target_model,
+                    exc,
+                    models[idx + 1],
+                )
+                continue
+            if agy_enabled:
+                LOGGER.info(
+                    "Routing %s to agy CLI fallback (%s)",
+                    manifest.get("video_key") or "video",
+                    exc,
+                )
+                return call_agy_cli_assess_v3(
+                    manifest,
+                    script_text,
+                    frame_paths,
+                    taxonomy_topics,
+                    ocr_text,
+                    use_images=use_images,
+                )
             raise
-    return _call(False)
+    raise last_model_exc or _TransientLLMError("llm_call_failed")
 
 
 def sanitize_v3_assessment(
@@ -404,7 +1084,8 @@ def sanitize_v3_assessment(
             instruction_language = languages[0]
         video_lang = instruction_language or (languages[0] if languages else None)
 
-    rubric = select_rubric(audio_type, content_format)
+    default_rubric = select_rubric(audio_type, content_format, topics=valid_topics)
+    rubric = resolve_rubric_for_dimensions(default_rubric, raw.get("dimensions"))
     raw_unassessable = (
         list(raw.get("unassessable_dimensions") or [])
         if isinstance(raw.get("unassessable_dimensions"), list)
@@ -412,12 +1093,16 @@ def sanitize_v3_assessment(
     )
     if (
         "audio_quality" in rubric.maxima_map
-        and (source_status == "video_only_no_audio" or audio_type == "silent")
+        and (
+            source_status == "video_only_no_audio"
+            or audio_type in {"silent", "music_only", "ambient_only"}
+        )
         and "audio_quality" not in raw_unassessable
     ):
         raw_unassessable.append("audio_quality")
 
     scored = score_dimensions_with_na(rubric, raw.get("dimensions"), raw_unassessable)
+    value_score = extract_value_dimension_score(rubric.version, scored["dimensions"])
 
     raw_evidence = (
         raw.get("dimension_evidence") if isinstance(raw.get("dimension_evidence"), dict) else {}
@@ -464,7 +1149,9 @@ def sanitize_v3_assessment(
         cautions.append(
             "Original media file missing; classified from transcript/script and metadata only."
         )
-    elif audio_gate == "transcript_ready" or (audio_gate == "no_audio" and has_any_visual):
+    elif audio_gate in {"transcript_ready", "no_speech_detected"} or (
+        audio_gate == "no_audio" and has_any_visual
+    ):
         cls_status = "classified_auto"
     else:
         cls_status = "provisional"
@@ -515,6 +1202,7 @@ def sanitize_v3_assessment(
             "rubric_version": rubric.version,
             "content_score": scored["content_score"],
             "score": scored["content_score"],
+            "value_score": value_score,
             "grade": scored["grade"],
             "confidence": confidence,
             "rubric_coverage": scored["rubric_coverage"],
@@ -548,7 +1236,7 @@ def _select_v3_candidates(
             """
             SELECT * FROM videos
             WHERE source_status = 'complete'
-              AND audio_gate_status = 'transcript_ready'
+              AND audio_gate_status IN ('transcript_ready', 'no_speech_detected')
             ORDER BY video_key
             """
         ).fetchall()
@@ -557,7 +1245,7 @@ def _select_v3_candidates(
             """
             SELECT * FROM videos
             WHERE source_status IN ('complete', 'video_only_no_audio')
-              AND audio_gate_status IN ('transcript_ready', 'no_audio')
+              AND audio_gate_status IN ('transcript_ready', 'no_audio', 'no_speech_detected')
             ORDER BY video_key
             """
         ).fetchall()
@@ -565,8 +1253,11 @@ def _select_v3_candidates(
         rows = conn.execute(
             """
             SELECT * FROM videos
-            WHERE source_status NOT IN ('corrupt_media', 'missing_source_media')
-              AND (audio_gate_status IN ('transcript_ready', 'no_audio') OR has_transcript = 1)
+            WHERE source_status NOT IN ('corrupt_media', 'missing_source_media', 'pruned_low_value')
+              AND (
+                audio_gate_status IN ('transcript_ready', 'no_audio', 'no_speech_detected')
+                OR has_transcript = 1
+              )
             ORDER BY video_key
             """
         ).fetchall()
@@ -623,15 +1314,18 @@ def assess_warehouse_videos_v3(
     force: bool = False,
     limit: int | None = None,
     video_keys: list[str] | None = None,
-    concurrency: int = 4,
+    concurrency: int = DEFAULT_CLASSIFY_CONCURRENCY,
     extract_frames: bool = True,
     enable_ocr: bool = True,
     activate: bool = True,
-    content_weight: float = DEFAULT_CONTENT_WEIGHT,
-    engagement_weight: float = DEFAULT_ENGAGEMENT_WEIGHT,
+    content_weight: float = WAREHOUSE_CONTENT_WEIGHT,
+    engagement_weight: float = WAREHOUSE_ENGAGEMENT_WEIGHT,
+    value_weight: float = WAREHOUSE_VALUE_WEIGHT,
     classify_fn: Callable[..., dict[str, Any]] | None = None,
     ocr_fn: Callable[[list[Path]], dict[str, list[str]]] | None = None,
     scene_fn: Callable[[Path, float | None], list[float]] | None = None,
+    recovery_passes: int = DEFAULT_BATCH_RECOVERY_PASSES,
+    llm_gate: _AdaptiveLLMGate | None = None,
 ) -> dict[str, Any]:
     """Run auto_v3 Content Assessment with Adaptive Sampling + OCR while preserving auto_v2."""
     from feedcrawler.video_classifier import load_taxonomy
@@ -658,17 +1352,32 @@ def assess_warehouse_videos_v3(
         "enable_ocr": enable_ocr,
         "selected": len(candidates),
         "classified": 0,
+        "recovered": 0,
         "skipped": 0,
         "failed": [],
     }
     if not candidates:
         return stats
 
+    batch_gate = llm_gate or _AdaptiveLLMGate(
+        min_interval_sec=_env_float(
+            "LLM_VIDEO_MIN_INTERVAL_SEC", DEFAULT_LLM_MIN_INTERVAL_SEC, minimum=0.0, maximum=10.0
+        ),
+        base_cooldown_sec=_env_float(
+            "LLM_COOLDOWN_BASE_SECONDS", DEFAULT_LLM_COOLDOWN_BASE_SEC, minimum=0.1, maximum=120.0
+        ),
+        max_cooldown_sec=_env_float(
+            "LLM_COOLDOWN_MAX_SECONDS", DEFAULT_LLM_COOLDOWN_MAX_SEC, minimum=1.0, maximum=300.0
+        ),
+    )
+
     def _prepare_and_call(
         item: dict[str, Any],
-    ) -> tuple[str, dict[str, Any], dict[str, Any], int, dict[str, Any]]:
+    ) -> tuple[str, dict[str, Any], dict[str, Any], int, dict[str, Any]] | None:
         vk = item["video_key"]
         bundle_dir = resolve_relpath(root, item["bundle_relpath"])
+        if not force and (bundle_dir / "assessments" / f"{ASSESSMENT_VERSION_V3}.json").is_file():
+            return None
         manifest = _load_manifest(bundle_dir)
 
         if manifest.get("audio_gate_status") == "pending_audio_transcript":
@@ -690,14 +1399,18 @@ def assess_warehouse_videos_v3(
             scene_fn=scene_fn,
         )
 
-        raw = _invoke_classifier(
-            runner_fn,
-            manifest,
-            script_text,
-            ev["vision_frame_paths"],
-            taxonomy_topics,
-            ev["ocr_text"],
-        )
+        gate_token = _ACTIVE_LLM_GATE.set(batch_gate)
+        try:
+            raw = _invoke_classifier(
+                runner_fn,
+                manifest,
+                script_text,
+                ev["vision_frame_paths"],
+                taxonomy_topics,
+                ev["ocr_text"],
+            )
+        finally:
+            _ACTIVE_LLM_GATE.reset(gate_token)
         return vk, manifest, ev, len(script_text), raw
 
     def _persist(
@@ -782,6 +1495,7 @@ def assess_warehouse_videos_v3(
             "quality_grade": quality["grade"],
             "quality_score": quality["content_score"],
             "content_score": quality["content_score"],
+            "value_score": quality.get("value_score"),
             "rubric_version": quality["rubric_version"],
             "evidence_version": assessment["evidence_version"],
             "evidence_profile": assessment["evidence_profile"],
@@ -807,13 +1521,18 @@ def assess_warehouse_videos_v3(
 
         if activate:
             manifest["active_assessment_version"] = ASSESSMENT_VERSION_V3
+            val_score = quality.get("value_score")
             rank = compute_selection_score(
                 quality["content_score"],
                 manifest.get("engagement_score"),
                 manifest.get("engagement_confidence"),
                 content_weight=content_weight,
                 engagement_weight=engagement_weight,
+                value_score=val_score,
+                value_weight=value_weight if val_score is not None else 0.0,
             )
+            if quality.get("rubric_version"):
+                rank["rubric_version"] = quality["rubric_version"]
             manifest["selection_score"] = rank["selection_score"]
             manifest["score_basis"] = rank["score_basis"]
             manifest["ranking"] = rank
@@ -823,15 +1542,26 @@ def assess_warehouse_videos_v3(
             _sync_manifest_to_db(conn, root, manifest)
         _write_json_atomic(bundle_dir / "manifest.json", manifest)
 
-    workers = max(1, min(int(concurrency or 1), 8))
+    workers = max(1, min(int(concurrency or DEFAULT_CLASSIFY_CONCURRENCY), 8))
+    transient_retry_items: list[dict[str, Any]] = []
+    transient_last_errors: dict[str, str] = {}
+
     if workers == 1:
         for item in candidates:
             try:
                 res = _prepare_and_call(item)
+                if res is None:
+                    stats["skipped"] += 1
+                    continue
                 _persist(*res)
                 stats["classified"] += 1
             except Exception as exc:
-                stats["failed"].append({"video_key": item["video_key"], "error": str(exc)[:240]})
+                err_msg = str(exc)[:240]
+                if _is_transient_exception(exc) and recovery_passes > 0:
+                    transient_retry_items.append(item)
+                    transient_last_errors[item["video_key"]] = err_msg
+                else:
+                    stats["failed"].append({"video_key": item["video_key"], "error": err_msg})
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {pool.submit(_prepare_and_call, item): item for item in candidates}
@@ -839,12 +1569,57 @@ def assess_warehouse_videos_v3(
                 item = futures[future]
                 try:
                     res = future.result()
+                    if res is None:
+                        stats["skipped"] += 1
+                        continue
                     _persist(*res)
                     stats["classified"] += 1
                 except Exception as exc:
-                    stats["failed"].append(
-                        {"video_key": item["video_key"], "error": str(exc)[:240]}
-                    )
+                    err_msg = str(exc)[:240]
+                    if _is_transient_exception(exc) and recovery_passes > 0:
+                        transient_retry_items.append(item)
+                        transient_last_errors[item["video_key"]] = err_msg
+                    else:
+                        stats["failed"].append({"video_key": item["video_key"], "error": err_msg})
+
+    # Sequential in-run recovery passes for any items that hit prolonged upstream congestion
+    pending_recovery = transient_retry_items
+    for pass_idx in range(max(0, int(recovery_passes))):
+        if not pending_recovery:
+            break
+        LOGGER.warning(
+            "Starting sequential recovery pass %d/%d for %d transiently failed video(s)",
+            pass_idx + 1,
+            recovery_passes,
+            len(pending_recovery),
+        )
+        still_transient: list[dict[str, Any]] = []
+        for item in pending_recovery:
+            try:
+                res = _prepare_and_call(item)
+                if res is None:
+                    stats["skipped"] += 1
+                    transient_last_errors.pop(item["video_key"], None)
+                    continue
+                _persist(*res)
+                stats["classified"] += 1
+                stats["recovered"] += 1
+                transient_last_errors.pop(item["video_key"], None)
+            except Exception as exc:
+                err_msg = str(exc)[:240]
+                if _is_transient_exception(exc) and pass_idx < recovery_passes - 1:
+                    still_transient.append(item)
+                    transient_last_errors[item["video_key"]] = err_msg
+                else:
+                    transient_last_errors.pop(item["video_key"], None)
+                    stats["failed"].append({"video_key": item["video_key"], "error": err_msg})
+        pending_recovery = still_transient
+
+    for item in pending_recovery:
+        vk = item["video_key"]
+        stats["failed"].append(
+            {"video_key": vk, "error": transient_last_errors.get(vk, "transient_llm_error")}
+        )
 
     return stats
 

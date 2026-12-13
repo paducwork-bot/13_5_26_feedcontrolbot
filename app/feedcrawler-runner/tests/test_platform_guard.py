@@ -275,12 +275,15 @@ class PlatformGuardUnitTests(unittest.TestCase):
             self.assertEqual(plan["cadence"]["total_active"], 25)
             self.assertEqual(plan["cadence"]["due_count"] + plan["cadence"]["deferred_count"], 25)
 
+        with mock.patch.dict(os.environ, {"CRAWLER_ACCOUNT_CADENCE_DAYS": "14"}, clear=False):
+            os.environ.pop("CRAWLER_SCAN_LIMIT", None)
+            self.assertEqual(platform_guard.default_scan_limit(), 50)
         with mock.patch.dict(os.environ, {"CRAWLER_ACCOUNT_CADENCE_DAYS": "5"}, clear=False):
             os.environ.pop("CRAWLER_SCAN_LIMIT", None)
-            self.assertEqual(platform_guard.default_scan_limit(), 10)
+            self.assertEqual(platform_guard.default_scan_limit(), 15)
         with mock.patch.dict(os.environ, {"CRAWLER_ACCOUNT_CADENCE_DAYS": "1"}, clear=False):
             os.environ.pop("CRAWLER_SCAN_LIMIT", None)
-            self.assertEqual(platform_guard.default_scan_limit(), 5)
+            self.assertEqual(platform_guard.default_scan_limit(), 10)
         with mock.patch.dict(
             os.environ,
             {"CRAWLER_ACCOUNT_CADENCE_DAYS": "5", "CRAWLER_SCAN_LIMIT": "7"},

@@ -62,6 +62,42 @@ class DiscoveryTests(unittest.TestCase):
         self.assertNotIn("signature", repr(tracks))
         self.assertIn(URL + "alternate", tracks[0].urls)
 
+    def test_tiktok_sorts_original_caption_tracks_before_translated_tracks(self):
+        payload = {
+            "itemInfo": {
+                "itemStruct": {
+                    "video": {
+                        "claInfo": {
+                            "captionInfos": [
+                                {
+                                    "languageCode": "vi",
+                                    "languageID": "10",
+                                    "captionFormat": "webvtt",
+                                    "url": URL + "vi",
+                                    "isOriginalCaption": False,
+                                    "Source": "MT",
+                                },
+                                {
+                                    "languageCode": "en",
+                                    "languageID": "2",
+                                    "captionFormat": "webvtt",
+                                    "url": URL + "en",
+                                    "isAutoGen": True,
+                                    "isOriginalCaption": True,
+                                    "Source": "ASR",
+                                },
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+        tracks = sub.tracks_from_payload("tiktok", payload)
+        self.assertEqual(
+            [(t.language, t.source) for t in tracks],
+            [("en", "automatic"), ("vi", "translated")],
+        )
+
     def test_douyin_caption_is_not_subtitle_and_app_shape_is_recognized(self):
         self.assertEqual(
             sub.tracks_from_payload(

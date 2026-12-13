@@ -24,8 +24,10 @@ from feedcrawler.intelligence.schemas import (
 )
 from feedcrawler.video_classifier import classify_warehouse_videos, load_taxonomy
 from feedcrawler.warehouse import (
+    _build_parser,
     connect_db,
     ingest_post,
+    transcribe_pending,
     verify_warehouse,
     warehouse_status,
 )
@@ -151,7 +153,18 @@ class IntelligenceV3SchemaTests(unittest.TestCase):
         self.assertIn("content_format", sys_prompt)
         self.assertIn("unassessable_dimensions", sys_prompt)
         self.assertIn("dimension_evidence", sys_prompt)
+        self.assertIn("entertainment/comedy/music/dance/pets/personal-vlog", sys_prompt)
+        self.assertIn('DO score "audio_quality"', sys_prompt)
         self.assertIn("Xin chào các bạn.", user_prompt)
+
+    def test_warehouse_cli_defaults_align_with_auto_v3_and_ranking_v2(self):
+        parser = _build_parser()
+        cl_args = parser.parse_args(["classify"])
+        self.assertEqual(cl_args.version, "auto_v3")
+        eng_args = parser.parse_args(["score-engagement"])
+        self.assertAlmostEqual(eng_args.content_weight, 0.65)
+        self.assertAlmostEqual(eng_args.value_weight, 0.15)
+        self.assertAlmostEqual(eng_args.engagement_weight, 0.20)
 
 
 class IntelligenceV3EndToEndTests(unittest.TestCase):
@@ -475,6 +488,102 @@ class IntelligenceV3EndToEndTests(unittest.TestCase):
                 classify_fn=fake_v3,
             )
             self.assertEqual(res_again["selected"], 0)
+
+    def test_empty_asr_transitions_to_no_speech_detected_and_unblocks_v3(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            wh = base / "warehouse"
+            probe_with_audio = {
+                "ok": True,
+                "has_video": True,
+                "has_audio": True,
+                "video_codec": "h264",
+                "audio_codec": "aac",
+                "width": 720,
+                "height": 1280,
+                "duration_sec": 15.0,
+                "subtitle_streams": [],
+            }
+            s1 = base / "tiktok" / "inst" / "201"
+            s1.mkdir(parents=True)
+            mp4 = s1 / "video.mp4"
+            mp4.write_bytes(b"instrumental-video-bytes")
+            with patch("feedcrawler.warehouse.probe_media", return_value=probe_with_audio):
+                ingest_post(
+                    warehouse_dir=wh,
+                    data_dir=base,
+                    history_id="tiktok:201",
+                    media_files=[mp4],
+                    staging_dir=s1,
+                    extract_audio=False,
+                )
+
+            with connect_db(wh) as conn:
+                before = dict(
+                    conn.execute("SELECT * FROM videos WHERE video_key = 'tiktok:201'").fetchone()
+                )
+            self.assertEqual(before["audio_gate_status"], "pending_audio_transcript")
+
+            # Simulate Whisper finding zero speech on pure instrumental/ambient audio
+            tr1 = transcribe_pending(
+                warehouse_dir=wh,
+                transcribe_fn=lambda _p, _m: {"text": "", "segments": [], "language": None},
+            )
+            self.assertEqual(tr1["transcribed"], 1)
+
+            with connect_db(wh) as conn:
+                after_tr = dict(
+                    conn.execute("SELECT * FROM videos WHERE video_key = 'tiktok:201'").fetchone()
+                )
+            self.assertEqual(after_tr["audio_gate_status"], "no_speech_detected")
+            self.assertEqual(after_tr["classification_status"], "ready_for_classification")
+
+            # Second transcribe_pending run must NOT re-queue it (no infinite ASR loop)
+            def _fail_if_called(_p, _m):
+                raise AssertionError("should not run")
+
+            tr2 = transcribe_pending(
+                warehouse_dir=wh,
+                transcribe_fn=_fail_if_called,
+            )
+            self.assertEqual(tr2["transcribed"], 0)
+
+            # auto_v3 classification now selects and classifies it cleanly as classified_auto
+            def fake_inst_v3(_manifest, _script, _frames, _tax, _ocr=""):
+                return {
+                    "audio_type": "music_only",
+                    "content_format": "visual_montage",
+                    "topics": ["creative-photography"],
+                    "languages": [],
+                    "dimensions": {
+                        "visual_appeal": 20,
+                        "hook_engagement_potential": 15,
+                        "energy_expression": 15,
+                        "editing_production": 16,
+                        "replay_value": 12,
+                    },
+                    "dimension_evidence": {"visual_appeal": "Clean framing."},
+                    "unassessable_dimensions": [],
+                    "confidence": "high",
+                    "reasoning": "Instrumental montage.",
+                    "_meta": {"model": "test-v3", "used_vision": True},
+                }
+
+            res_v3 = assess_warehouse_videos_v3(
+                warehouse_dir=wh,
+                scope="ready",
+                concurrency=1,
+                extract_frames=False,
+                classify_fn=fake_inst_v3,
+            )
+            self.assertEqual(res_v3["classified"], 1)
+            with connect_db(wh) as conn:
+                final_row = dict(
+                    conn.execute("SELECT * FROM videos WHERE video_key = 'tiktok:201'").fetchone()
+                )
+            self.assertEqual(final_row["classification_status"], "classified_auto")
+            self.assertEqual(final_row["content_score"], 78.0)
+            self.assertTrue(verify_warehouse(warehouse_dir=wh)["ok"])
 
 
 if __name__ == "__main__":

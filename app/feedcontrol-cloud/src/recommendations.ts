@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { internalApiAuthMiddleware } from "./auth";
 import { callTelegramApi } from "./telegram";
+import { detectSocialPlatform } from "./urls";
 import {
   decide,
   enqueue,
@@ -28,9 +29,7 @@ import {
   PLATFORM_CODES,
   PLATFORM_LABELS,
   UNRESOLVED_FIELD_LABELS,
-  extractLanguageCode,
   foldText,
-  parseFormatValue,
   parseRecommendationQuery,
   recommendPlatforms,
   recommendPlatformsFromTaste,
@@ -262,6 +261,27 @@ function formatFormatLabel(fmt: FormatConstraint): string {
   return "Bất kỳ";
 }
 
+function formatCompactThreshold(value: number): string {
+  if (value >= 1_000_000) {
+    return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  }
+  if (value >= 1_000) {
+    return `${(value / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
+  }
+  return String(Math.round(value));
+}
+
+function formatSpokenLanguagesLabel(constraints: ParsedConstraints): string | null {
+  const multi = Array.isArray(constraints.spoken_languages)
+    ? constraints.spoken_languages.filter((c) => typeof c === "string" && c.trim().length > 0)
+    : [];
+  if (multi.length > 0) {
+    return multi.map((code) => formatLanguageLabel(code)).join(", ");
+  }
+  const single = constraints.spoken_language || constraints.instruction_language;
+  return single ? formatLanguageLabel(single) : null;
+}
+
 export function renderDraftCard(
   req: RecommendationRequestRow,
   tasteProfile: TasteProfileRow | null,
@@ -299,10 +319,9 @@ export function renderDraftCard(
     lines.push("• Không đặt ràng buộc lọc tay — chỉ loại trừ các kênh đã có trong hệ thống.");
   } else {
     lines.push(`• Chủ đề: ${constraints.topic || "Không giới hạn"}`);
-    if (constraints.spoken_language || constraints.instruction_language) {
-      lines.push(
-        `• Ngôn ngữ nói/giảng: ${formatLanguageLabel(constraints.spoken_language || constraints.instruction_language)}`,
-      );
+    const spokenLabel = formatSpokenLanguagesLabel(constraints);
+    if (spokenLabel) {
+      lines.push(`• Ngôn ngữ nói/giảng: ${spokenLabel}`);
     }
     if (constraints.target_language) {
       lines.push(`• Ngôn ngữ dạy: ${formatLanguageLabel(constraints.target_language)}`);
@@ -313,6 +332,20 @@ export function renderDraftCard(
       );
     }
     lines.push(`• Định dạng: ${formatFormatLabel(constraints.format)}`);
+    if (constraints.knowledge_only) {
+      lines.push("• Phạm vi: Chỉ kênh chia sẻ kiến thức chất lượng cao");
+    }
+    if (constraints.min_peak_likes && constraints.min_peak_likes > 0) {
+      lines.push(
+        `• Đỉnh tim tối thiểu: ≥ ${formatCompactThreshold(constraints.min_peak_likes)} tim/video`,
+      );
+    }
+    if (constraints.min_followers && constraints.min_followers > 0) {
+      lines.push(`• Follower tối thiểu: ≥ ${formatCompactThreshold(constraints.min_followers)}`);
+    }
+    if (constraints.min_p2_consistency && constraints.min_p2_consistency > 0) {
+      lines.push(`• Điểm đồng đều (P2): > ${constraints.min_p2_consistency}/100`);
+    }
     if (constraints.exclude_traits.length) {
       const labels = constraints.exclude_traits.map((t) => EXCLUDE_TRAIT_LABELS[t] || t);
       lines.push(`• Loại trừ: ${labels.join(", ")}`);
@@ -626,8 +659,66 @@ const DISCOVERY_INTERVAL_PRESETS: Array<{ hours: number; label: string }> = [
   { hours: 72, label: "3 ngày" },
   { hours: 168, label: "7 ngày" },
 ];
+export const DISCOVERY_DEFAULT_MIN_PEAK_LIKES = 100_000;
+export const DISCOVERY_DEFAULT_MIN_P2_CONSISTENCY = 85;
+export const DISCOVERY_DEFAULT_SPOKEN_LANGUAGES: readonly string[] = [
+  "zh",
+  "en",
+  "de",
+  "ko",
+  "ja",
+  "es",
+  "vi",
+];
+export const DISCOVERY_DEFAULT_LOW_WEIGHT_LANGUAGES: readonly string[] = ["vi"];
+export const DISCOVERY_DEFAULT_MIN_FOLLOWERS_BY_PLATFORM: Record<RecommendationPlatform, number> = {
+  tiktok: 100_000,
+  douyin: 100_000,
+  youtube: 50_000,
+  bilibili: 50_000,
+};
 const DEFAULT_DISCOVERY_PROMPT_FALLBACK =
-  "Tự động tìm tài khoản mới hợp gu, ưu tiên view/like đều đặn và follower cao";
+  "Chỉ tìm kênh giáo dục & chia sẻ kiến thức chất lượng cao (tri thức tổng hợp, đạo đức, tâm lý học, phật giáo, tâm linh, thí nghiệm, giải thích cơ chế, địa lý, hóa học, công nghệ) đa ngôn ngữ (ưu tiên tiếng Trung, Anh, Đức, Hàn, Nhật, Tây Ban Nha; tiếng Việt tỷ trọng thấp); hạn chế tối đa giải trí, nhảy, hát; yêu cầu có video trên 100K tim, follower cao và điểm đồng đều P2 trên 85/100";
+
+export function applyDiscoveryQualityPolicy(constraints: ParsedConstraints): ParsedConstraints {
+  const excludes = Array.from(new Set([...(constraints.exclude_traits || []), "no_entertainment"]));
+  const minPeakLikes =
+    typeof constraints.min_peak_likes === "number" && constraints.min_peak_likes > 0
+      ? Math.round(constraints.min_peak_likes)
+      : DISCOVERY_DEFAULT_MIN_PEAK_LIKES;
+  const minFollowers =
+    typeof constraints.min_followers === "number" && constraints.min_followers > 0
+      ? Math.round(constraints.min_followers)
+      : null;
+  const minP2Consistency =
+    typeof constraints.min_p2_consistency === "number" &&
+    constraints.min_p2_consistency > 0 &&
+    constraints.min_p2_consistency < 100
+      ? Math.round(constraints.min_p2_consistency * 10) / 10
+      : DISCOVERY_DEFAULT_MIN_P2_CONSISTENCY;
+  const hasExplicitSpoken =
+    Boolean(constraints.spoken_language || constraints.instruction_language) ||
+    (Array.isArray(constraints.spoken_languages) && constraints.spoken_languages.length > 0);
+  const spokenLanguages = hasExplicitSpoken
+    ? constraints.spoken_languages
+    : [...DISCOVERY_DEFAULT_SPOKEN_LANGUAGES];
+  const lowWeightLanguages = hasExplicitSpoken
+    ? constraints.low_weight_languages
+    : [...DISCOVERY_DEFAULT_LOW_WEIGHT_LANGUAGES];
+  return {
+    ...constraints,
+    spoken_languages: spokenLanguages,
+    low_weight_languages: lowWeightLanguages,
+    knowledge_only: true,
+    exclude_traits: excludes,
+    min_peak_likes: minPeakLikes,
+    min_followers: minFollowers,
+    min_followers_by_platform: minFollowers
+      ? null
+      : { ...DISCOVERY_DEFAULT_MIN_FOLLOWERS_BY_PLATFORM },
+    min_p2_consistency: minP2Consistency,
+  };
+}
 
 function emptyConstraints(): ParsedConstraints {
   return {
@@ -773,10 +864,9 @@ export function renderDiscoveryCard(
     lines.push(`• Prompt tiêu chí: "${promptText.slice(0, 260)}"`);
     const constraintBits: string[] = [];
     if (parsed.topic) constraintBits.push(`Chủ đề: ${parsed.topic}`);
-    if (parsed.spoken_language || parsed.instruction_language) {
-      constraintBits.push(
-        `Ngôn ngữ: ${formatLanguageLabel(parsed.spoken_language || parsed.instruction_language)}`,
-      );
+    const parsedSpokenLabel = formatSpokenLanguagesLabel(parsed);
+    if (parsedSpokenLabel) {
+      constraintBits.push(`Ngôn ngữ: ${parsedSpokenLabel}`);
     }
     if (parsed.target_language) {
       constraintBits.push(`Dạy: ${formatLanguageLabel(parsed.target_language)}`);
@@ -790,12 +880,23 @@ export function renderDiscoveryCard(
     }
   } else {
     const ver = tasteProfile?.built_revision ? ` v${tasteProfile.built_revision}` : "";
-    lines.push(`• Prompt tiêu chí: ✨ Tự động theo Hồ sơ sở thích${ver}`);
+    lines.push(
+      `• Prompt tiêu chí: ✨ AI tìm kiếm giáo dục & kiến thức đa ngôn ngữ (Trung, Anh, Đức, Hàn, Nhật, Tây Ban Nha; ít Việt) + Hồ sơ sở thích${ver}`,
+    );
   }
+
+  const effectivePolicy = applyDiscoveryQualityPolicy(parsed);
+  const peakLabel = formatCompactThreshold(
+    effectivePolicy.min_peak_likes ?? DISCOVERY_DEFAULT_MIN_PEAK_LIKES,
+  );
+  const followerLabel = effectivePolicy.min_followers
+    ? `≥${formatCompactThreshold(effectivePolicy.min_followers)} follow`
+    : "≥100K follow (TikTok/Douyin) & ≥50K (YouTube/Bilibili)";
+  const p2Label = effectivePolicy.min_p2_consistency ?? DISCOVERY_DEFAULT_MIN_P2_CONSISTENCY;
 
   lines.push(
     `• Nền tảng: ${platforms.map((p) => PLATFORM_LABELS[p] || p).join(", ")}`,
-    "• Ưu tiên chất lượng: View & like đều đặn, follower cao, tự loại kênh đã có & đã bỏ",
+    `• Bộ lọc chất lượng cứng: Chỉ kênh kiến thức (chặn giải trí/nhảy/hát), có video ≥${peakLabel} tim, ${followerLabel}, điểm đồng đều P2 >${p2Label}/100`,
     `• Lần chạy gần nhất: ${schedule.last_run_at ? formatUtcPlus7Timestamp(schedule.last_run_at) : "Chưa chạy"}`,
     `• Lần chạy kế tiếp: ${
       !isEnabled
@@ -886,36 +987,17 @@ export async function enqueueDiscoveryRequest(
 
   const intervalHours = Math.max(6, Math.min(720, Number(schedule.interval_hours) || 24));
   const nextRunIso = new Date(nowMs + intervalHours * 3600 * 1000).toISOString();
+  const morningGraceMs = intervalHours >= 24 ? 4 * 3600 * 1000 : 0;
+  const dueCutoffIso = new Date(nowMs + morningGraceMs).toISOString();
   const requestId = uid();
 
-  const updateRes = options.force
-    ? await env.DB.prepare(
-        `UPDATE Discovery_Schedules
-         SET chat_id = ?, last_run_at = ?, next_run_at = ?, last_request_id = ?,
-             last_error = NULL, updated_at = CURRENT_TIMESTAMP
-         WHERE user_id = ?`,
-      )
-        .bind(chatId, nowIso, nextRunIso, requestId, schedule.user_id)
-        .run()
-    : await env.DB.prepare(
-        `UPDATE Discovery_Schedules
-         SET chat_id = ?, last_run_at = ?, next_run_at = ?, last_request_id = ?,
-             last_error = NULL, updated_at = CURRENT_TIMESTAMP
-         WHERE user_id = ? AND enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)`,
-      )
-        .bind(chatId, nowIso, nextRunIso, requestId, schedule.user_id, nowIso)
-        .run();
-
-  if (!updateRes.meta.changes) {
-    return { enqueued: false, reason: "not_due" };
-  }
-
   const promptText = String(schedule.prompt_text || "").trim();
-  const mode: RecommendationMode = promptText ? "query_with_taste" : "similar_only";
+  const mode: RecommendationMode = "query_with_taste";
   const rawQuery = promptText || DEFAULT_DISCOVERY_PROMPT_FALLBACK;
-  const constraints = promptText
+  const parsedConstraints = promptText
     ? parseRecommendationQuery(promptText).constraints
     : emptyConstraints();
+  const constraints = applyDiscoveryQualityPolicy(parsedConstraints);
   const selectedPlatforms = sanitizePlatformsList(
     parseJsonSafe<RecommendationPlatform[]>(schedule.selected_platforms_json, ALL_PLATFORMS),
   );
@@ -924,24 +1006,47 @@ export async function enqueueDiscoveryRequest(
     Math.min(DISCOVERY_MAX_LIMIT, Number(schedule.daily_limit) || DISCOVERY_MIN_LIMIT),
   );
 
-  await env.DB.prepare(
+  const updateStmt = options.force
+    ? env.DB.prepare(
+        `UPDATE Discovery_Schedules
+         SET chat_id = ?, last_run_at = ?, next_run_at = ?, last_request_id = ?,
+             last_error = NULL, updated_at = CURRENT_TIMESTAMP
+         WHERE user_id = ?`,
+      ).bind(chatId, nowIso, nextRunIso, requestId, schedule.user_id)
+    : env.DB.prepare(
+        `UPDATE Discovery_Schedules
+         SET chat_id = ?, last_run_at = ?, next_run_at = ?, last_request_id = ?,
+             last_error = NULL, updated_at = CURRENT_TIMESTAMP
+         WHERE user_id = ? AND enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)`,
+      ).bind(chatId, nowIso, nextRunIso, requestId, schedule.user_id, dueCutoffIso);
+
+  const insertStmt = env.DB.prepare(
     `INSERT INTO Recommendation_Requests (
        request_id, user_id, chat_id, status, draft_version, mode, raw_query,
        parsed_constraints_json, unresolved_fields_json, selected_platforms_json,
        max_results, request_source
-     ) VALUES (?, ?, ?, 'queued', 1, ?, ?, ?, '[]', ?, ?, 'discovery')`,
-  )
-    .bind(
-      requestId,
-      schedule.user_id,
-      chatId,
-      mode,
-      rawQuery.slice(0, 1500),
-      JSON.stringify(constraints),
-      JSON.stringify(selectedPlatforms),
-      maxResults,
-    )
-    .run();
+     )
+     SELECT ?, ?, ?, 'queued', 1, ?, ?, ?, '[]', ?, ?, 'discovery'
+     WHERE EXISTS (
+       SELECT 1 FROM Discovery_Schedules WHERE user_id = ? AND last_request_id = ?
+     )`,
+  ).bind(
+    requestId,
+    schedule.user_id,
+    chatId,
+    mode,
+    rawQuery.slice(0, 1500),
+    JSON.stringify(constraints),
+    JSON.stringify(selectedPlatforms),
+    maxResults,
+    schedule.user_id,
+    requestId,
+  );
+
+  const [updateRes] = await env.DB.batch([updateStmt, insertStmt]);
+  if (!updateRes?.meta?.changes) {
+    return { enqueued: false, reason: "not_due" };
+  }
 
   return { enqueued: true, requestId };
 }
@@ -955,7 +1060,10 @@ export async function maybeEnqueueDueDiscovery(
     return { enqueued: false, reason: "disabled" };
   }
   const nowIso = new Date(nowMs).toISOString();
-  if (schedule.next_run_at && schedule.next_run_at > nowIso) {
+  const intervalHours = Math.max(6, Math.min(720, Number(schedule.interval_hours) || 24));
+  const morningGraceMs = intervalHours >= 24 ? 4 * 3600 * 1000 : 0;
+  const dueCutoffIso = new Date(nowMs + morningGraceMs).toISOString();
+  if (schedule.next_run_at && schedule.next_run_at > dueCutoffIso) {
     return { enqueued: false, reason: "not_due" };
   }
   const anyActive = await env.DB.prepare(
@@ -1307,12 +1415,7 @@ const CREATOR_TYPE_LABELS: Record<string, string> = {
 };
 
 function inferPlatformFromUrl(rawUrl: string): string | null {
-  const lower = rawUrl.toLowerCase();
-  if (lower.includes("tiktok.com")) return "tiktok";
-  if (lower.includes("youtube.com") || lower.includes("youtu.be")) return "youtube";
-  if (lower.includes("douyin.com") || lower.includes("iesdouyin.com")) return "douyin";
-  if (lower.includes("bilibili.com") || lower.includes("b23.tv")) return "bilibili";
-  return null;
+  return detectSocialPlatform(rawUrl);
 }
 
 function formatPlatformDisplay(platform: string): string {
@@ -2324,11 +2427,21 @@ function buildResultSummaryMessage(
     const scanned = Number(resultSummary.scanned_candidates || 0);
     const excludedExisting = Number(resultSummary.excluded_existing || 0);
     const failedHard = Number(resultSummary.failed_hard_constraints || 0);
+    const failedEnt = Number(resultSummary.failed_entertainment_or_topic || 0);
+    const failedPeak = Number(resultSummary.failed_peak_likes || 0);
+    const failedFol = Number(resultSummary.failed_followers || 0);
+    const failedP2 = Number(resultSummary.failed_p2_consistency || 0);
+    const breakdownBits: string[] = [];
+    if (failedEnt > 0) breakdownBits.push(`${failedEnt} giải trí/lệch kiến thức`);
+    if (failedPeak > 0) breakdownBits.push(`${failedPeak} chưa đủ đỉnh tim`);
+    if (failedFol > 0) breakdownBits.push(`${failedFol} chưa đủ follower`);
+    if (failedP2 > 0) breakdownBits.push(`${failedP2} chưa đạt đồng đều P2 >85/100`);
+    const breakdownText = breakdownBits.length ? ` (${breakdownBits.join(", ")})` : "";
     return {
       text: [
         `${prefix || "🔍 "}Không tìm thấy tài khoản mới nào đạt đủ ràng buộc cứng.`,
         `• Yêu cầu: ${req.raw_query.slice(0, 200)}`,
-        `• Thống kê: quét ${scanned} ứng viên | loại ${excludedExisting} kênh đã có | loại ${failedHard} kênh không đạt ràng buộc.`,
+        `• Thống kê: quét ${scanned} ứng viên | loại ${excludedExisting} kênh đã có | loại ${failedHard} kênh không đạt ràng buộc${breakdownText}.`,
         isDiscovery
           ? "• Gợi ý: Chạy /discovery để điều chỉnh prompt hoặc bật thêm nền tảng."
           : "• Gợi ý: Chạy /find_new để nới nhẹ tiêu chí hoặc bật thêm nền tảng.",
@@ -2492,12 +2605,11 @@ export const recommendationApi = new Hono<{ Bindings: RecommendationEnv }>();
 
 recommendationApi.use("*", internalApiAuthMiddleware);
 
-recommendationApi.onError((err, c) =>
-  c.json(
-    { error: err.message.startsWith("D1_") ? "recommendation_database_error" : err.message },
-    400,
-  ),
-);
+recommendationApi.onError((err, c) => {
+  const isDb = err.message.startsWith("D1_");
+  console.error(JSON.stringify({ event: "recommendation_api_error", error: err.message }));
+  return c.json({ error: isDb ? "recommendation_database_error" : err.message }, isDb ? 503 : 400);
+});
 
 recommendationApi.get("/taste-profile/status", async (c) => {
   const userId = (c.req.query("user_id") || "default").trim() || "default";
@@ -2650,22 +2762,20 @@ recommendationApi.post("/taste-profile/commit", async (c) => {
 
   await ensureTasteProfileRow(c.env, userId);
 
-  // Conditional revision commit: only advance built_revision if source_revision matches captured value.
+  // Conditional revision commit: only overwrite payload and advance built_revision when source_revision matches.
   await c.env.DB.prepare(
     `UPDATE User_Taste_Profiles
      SET
-       built_revision = CASE WHEN source_revision = ? THEN ? ELSE built_revision END,
-       warehouse_fingerprint = CASE WHEN source_revision = ? THEN ? ELSE warehouse_fingerprint END,
+       built_revision = ?,
+       warehouse_fingerprint = ?,
        source_account_count = ?,
        deterministic_stats_json = ?,
        profile_summary_json = ?,
        profile_text = ?,
        updated_at = CURRENT_TIMESTAMP
-     WHERE user_id = ?`,
+     WHERE user_id = ? AND source_revision = ?`,
   )
     .bind(
-      capturedSourceRevision,
-      capturedSourceRevision,
       capturedSourceRevision,
       warehouseFingerprint,
       sourceAccountCount,
@@ -2673,6 +2783,7 @@ recommendationApi.post("/taste-profile/commit", async (c) => {
       profileSummaryJson,
       profileText,
       userId,
+      capturedSourceRevision,
     )
     .run();
 
@@ -2700,14 +2811,15 @@ recommendationApi.post("/claim", async (c) => {
     : 300;
   const nowIso = new Date().toISOString();
   const leaseUntil = new Date(Date.now() + leaseSeconds * 1000).toISOString();
-  const sourceClause = includeScheduled ? "" : "AND request_source = 'manual'";
 
+  // Always allow claiming explicitly queued / lease-expired requests (including manual
+  // "/discovery run" / "Chạy ngay" jobs), while still gating automatic scheduled enqueue
+  // behind includeScheduled (morning batch only).
   const selectNextPending = () =>
     c.env.DB.prepare(
       `SELECT * FROM Recommendation_Requests
        WHERE status IN ('queued', 'running')
          AND (status = 'queued' OR (lease_until IS NOT NULL AND lease_until < ?))
-         ${sourceClause}
        ORDER BY CASE WHEN request_source = 'manual' THEN 0 ELSE 1 END ASC, created_at ASC
        LIMIT 1`,
     )
@@ -2743,8 +2855,9 @@ recommendationApi.post("/claim", async (c) => {
 
   const tasteProfile = await ensureTasteProfileRow(c.env, candidate.user_id);
 
-  // Method A exclusions: exclude every account in Accounts, Links, or previously dismissed recommendations.
-  const [accountRows, linkRows, dismissedRows] = await Promise.all([
+  // Method A exclusions: exclude every account in Accounts, Links, previously dismissed
+  // recommendations, or weak accounts explicitly archived by the admin.
+  const [accountRows, linkRows, dismissedRows, archivedWeakRows] = await Promise.all([
     c.env.DB.prepare("SELECT account_key, platform, handle, profile_url FROM Accounts").all<{
       account_key: string;
       platform: string;
@@ -2765,6 +2878,18 @@ recommendationApi.post("/claim", async (c) => {
         account_key: string | null;
         handle: string | null;
       }>(),
+    c.env.DB.prepare(
+      `SELECT platform, profile_url, account_key, handle
+       FROM Weak_Account_Reviews
+       WHERE status = 'archived'`,
+    )
+      .all<{
+        platform: string;
+        profile_url: string;
+        account_key: string | null;
+        handle: string | null;
+      }>()
+      .catch(() => ({ results: [] })),
   ]);
 
   const excludedProfileUrls = Array.from(
@@ -2772,6 +2897,7 @@ recommendationApi.post("/claim", async (c) => {
       ...accountRows.results.map((r) => r.profile_url),
       ...linkRows.results.map((r) => r.profile_url),
       ...dismissedRows.results.map((r) => r.profile_url),
+      ...archivedWeakRows.results.map((r) => r.profile_url),
     ]),
   );
   const excludedAccountKeys = Array.from(
@@ -2780,10 +2906,13 @@ recommendationApi.post("/claim", async (c) => {
       ...dismissedRows.results
         .map((r) => r.account_key)
         .filter((k): k is string => Boolean(k && k.trim())),
+      ...archivedWeakRows.results
+        .map((r) => r.account_key)
+        .filter((k): k is string => Boolean(k && k.trim())),
     ]),
   );
   const handleMap = new Map<string, { platform: string; handle: string }>();
-  for (const r of [...accountRows.results, ...dismissedRows.results]) {
+  for (const r of [...accountRows.results, ...dismissedRows.results, ...archivedWeakRows.results]) {
     if (r.handle && r.handle.trim()) {
       const normalizedHandle = String(r.handle).trim().replace(/^@/, "").toLowerCase();
       if (normalizedHandle) {

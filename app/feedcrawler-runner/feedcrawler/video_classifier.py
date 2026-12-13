@@ -6,6 +6,7 @@ import base64
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -77,9 +78,29 @@ def load_runner_env(env_path: Path | None = None) -> None:
             os.environ[key] = value
 
 
+_TAXONOMY_CACHE: tuple[Path, int, dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = (
+    None
+)
+
+
 def load_taxonomy() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    data = json.loads(TAXONOMY_PATH.read_text(encoding="utf-8"))
-    return data.get("topics", {}), data.get("big_topics", {})
+    global _TAXONOMY_CACHE
+    path = TAXONOMY_PATH
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = -1
+    if (
+        _TAXONOMY_CACHE is not None
+        and _TAXONOMY_CACHE[0] == path
+        and _TAXONOMY_CACHE[1] == mtime_ns
+    ):
+        return _TAXONOMY_CACHE[2], _TAXONOMY_CACHE[3]
+    data = json.loads(path.read_text(encoding="utf-8"))
+    topics = data.get("topics", {})
+    big_topics = data.get("big_topics", {})
+    _TAXONOMY_CACHE = (path, mtime_ns, topics, big_topics)
+    return topics, big_topics
 
 
 def grade_from_score(score: int) -> str:
@@ -319,12 +340,24 @@ def default_llm_classify(
     if not (base_url and api_key and model):
         raise RuntimeError("llm_not_configured")
 
+    from feedcrawler.intelligence.content_assessor import (
+        RETRYABLE_HTTP_STATUSES,
+        _extract_http_error_detail,
+        _parse_retry_after,
+    )
+
     try:
         timeout = float(os.environ.get("LLM_TIMEOUT_SECONDS", "90") or 90)
         if not math.isfinite(timeout) or not 1 <= timeout <= 180:
             timeout = 90.0
     except ValueError:
         timeout = 90.0
+    http_timeout = httpx.Timeout(
+        connect=min(20.0, timeout),
+        read=timeout,
+        write=max(60.0, timeout),
+        pool=30.0,
+    )
 
     use_images = bool(frame_paths) and os.environ.get("LLM_VIDEO_DISABLE_VISION", "") != "1"
 
@@ -346,8 +379,9 @@ def default_llm_classify(
         else:
             user_content = user_text
 
+        max_retries = 5
         last_exc: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(max_retries):
             try:
                 resp = httpx.post(
                     f"{base_url}/chat/completions",
@@ -363,7 +397,7 @@ def default_llm_classify(
                             {"role": "user", "content": user_content},
                         ],
                     },
-                    timeout=timeout,
+                    timeout=http_timeout,
                 )
                 resp.raise_for_status()
                 raw_content = resp.json()["choices"][0]["message"]["content"]
@@ -375,10 +409,12 @@ def default_llm_classify(
                 status = exc.response.status_code
                 if with_images and status in {400, 415, 422}:
                     raise ValueError(f"vision_rejected:{status}") from exc
-                if attempt < 2 and status in {408, 429, 500, 502, 503, 504}:
-                    time.sleep(1.5 * (attempt + 1))
+                if attempt < max_retries - 1 and status in RETRYABLE_HTTP_STATUSES:
+                    retry_after = _parse_retry_after(exc.response.headers.get("Retry-After"))
+                    backoff = min(60.0, 2.0 * (2**attempt)) * random.uniform(0.85, 1.15)
+                    time.sleep(max(backoff, retry_after or 0.0))
                     continue
-                raise
+                raise RuntimeError(_extract_http_error_detail(exc)) from exc
             except (
                 httpx.TimeoutException,
                 httpx.TransportError,
@@ -387,8 +423,8 @@ def default_llm_classify(
                 json.JSONDecodeError,
             ) as exc:
                 last_exc = exc
-                if attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
+                if attempt < max_retries - 1:
+                    time.sleep(min(30.0, 2.0 * (2**attempt)) * random.uniform(0.85, 1.15))
                     continue
                 raise
         raise last_exc or RuntimeError("llm_call_failed")
@@ -524,7 +560,9 @@ def _sanitize_assessment(
         cautions.append(
             "Original video file missing; classified from transcript/script and metadata only."
         )
-    elif audio_gate == "transcript_ready" or (audio_gate == "no_audio" and has_video_media):
+    elif audio_gate in {"transcript_ready", "no_speech_detected"} or (
+        audio_gate == "no_audio" and has_video_media
+    ):
         cls_status = "classified_auto"
     else:
         cls_status = "provisional"
@@ -593,7 +631,7 @@ def _select_candidates(
             """
             SELECT * FROM videos
             WHERE source_status = 'complete'
-              AND audio_gate_status = 'transcript_ready'
+              AND audio_gate_status IN ('transcript_ready', 'no_speech_detected')
             ORDER BY video_key
             """
         ).fetchall()
@@ -602,7 +640,7 @@ def _select_candidates(
             """
             SELECT * FROM videos
             WHERE source_status IN ('complete', 'video_only_no_audio')
-              AND audio_gate_status IN ('transcript_ready', 'no_audio')
+              AND audio_gate_status IN ('transcript_ready', 'no_audio', 'no_speech_detected')
             ORDER BY video_key
             """
         ).fetchall()
@@ -610,8 +648,11 @@ def _select_candidates(
         rows = conn.execute(
             """
             SELECT * FROM videos
-            WHERE source_status NOT IN ('corrupt_media', 'missing_source_media')
-              AND (audio_gate_status IN ('transcript_ready', 'no_audio') OR has_transcript = 1)
+            WHERE source_status NOT IN ('corrupt_media', 'missing_source_media', 'pruned_low_value')
+              AND (
+                audio_gate_status IN ('transcript_ready', 'no_audio', 'no_speech_detected')
+                OR has_transcript = 1
+              )
             ORDER BY video_key
             """
         ).fetchall()
@@ -644,7 +685,7 @@ def classify_warehouse_videos(
     force: bool = False,
     limit: int | None = None,
     video_keys: list[str] | None = None,
-    concurrency: int = 4,
+    concurrency: int = 2,
     extract_frames: bool = True,
     enable_ocr: bool = True,
     classify_fn: Callable[..., dict[str, Any]] | None = None,

@@ -46,11 +46,20 @@ export function platformName(platform: Platform): string {
   return PLATFORM_LABELS[platform] ?? platform;
 }
 
-const SAVED_STORAGE_KEY = "rub:saved-video-keys:v1";
+const SAVED_STORAGE_KEY_PREFIX = "rub:saved-video-keys:v2:";
 
-export function loadSavedKeys(): string[] {
+function savedStorageKey(userId?: string | null): string {
+  const safeId = userId?.trim() || "owner";
+  return `${SAVED_STORAGE_KEY_PREFIX}${safeId}`;
+}
+
+export function loadSavedKeys(userId?: string | null): string[] {
   try {
-    const raw = window.localStorage.getItem(SAVED_STORAGE_KEY);
+    const raw =
+      window.localStorage.getItem(savedStorageKey(userId)) ??
+      (userId === "owner" || !userId
+        ? window.localStorage.getItem("rub:saved-video-keys:v1")
+        : null);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -60,10 +69,40 @@ export function loadSavedKeys(): string[] {
   }
 }
 
-export function persistSavedKeys(keys: readonly string[]): void {
+export function persistSavedKeys(keys: readonly string[], userId?: string | null): void {
   try {
-    window.localStorage.setItem(SAVED_STORAGE_KEY, JSON.stringify(keys));
+    window.localStorage.setItem(savedStorageKey(userId), JSON.stringify(keys));
   } catch {
     // Ignore private-mode storage quota errors
   }
+}
+
+export function formatRelativeTimeVi(isoString: string | null | undefined): string {
+  if (!isoString) return "Chưa có hoạt động";
+  const ts = Date.parse(isoString);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "vừa xong";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} phút trước`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} giờ trước`;
+  const diffDay = Math.floor(diffHour / 24);
+  if (diffDay < 30) return `${diffDay} ngày trước`;
+  return new Date(ts).toLocaleDateString("vi-VN");
+}
+
+export function formatSignedScore(score: number): string {
+  if (!Number.isFinite(score)) return "0.00";
+  return score > 0 ? `+${score.toFixed(2)}` : score.toFixed(2);
+}
+
+export function getInitials(name: string): string {
+  const cleaned = name.trim().replace(/^@+/, "");
+  if (!cleaned) return "R";
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0]![0] ?? ""}${words[words.length - 1]![0] ?? ""}`.toUpperCase();
+  }
+  return cleaned.slice(0, 2).toUpperCase();
 }

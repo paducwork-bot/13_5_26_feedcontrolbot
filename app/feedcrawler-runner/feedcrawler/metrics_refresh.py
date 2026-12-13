@@ -13,7 +13,7 @@ import asyncio
 import json
 import os
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -133,6 +133,9 @@ def select_due_metrics_refresh_targets(
         {p.lower() for p in platforms} if platforms else {"tiktok", "douyin", "youtube", "bilibili"}
     )
 
+    cutoff_dt = current - timedelta(hours=DEFAULT_MAX_AGE_HOURS + 24.0)
+    cutoff_iso = cutoff_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
     with connect_db(root) as conn:
         rows = conn.execute(
             """
@@ -140,9 +143,28 @@ def select_due_metrics_refresh_targets(
                    bundle_relpath, published_at, metrics_updated_at, ingested_at
             FROM videos
             WHERE source_status != 'corrupt_media'
+              AND (
+                COALESCE(published_at, ingested_at) IS NULL
+                OR COALESCE(published_at, ingested_at) >= ?
+              )
             ORDER BY COALESCE(published_at, ingested_at) DESC
-            """
+            """,
+            (cutoff_iso,),
         ).fetchall()
+        snapshot_sources_by_key: dict[str, set[str]] = {}
+        candidate_keys = [str(r["video_key"]) for r in rows]
+        if candidate_keys:
+            for idx in range(0, len(candidate_keys), 400):
+                chunk = candidate_keys[idx : idx + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                for srow in conn.execute(
+                    f"SELECT video_key, source FROM video_metrics_snapshots "
+                    f"WHERE video_key IN ({placeholders})",
+                    chunk,
+                ).fetchall():
+                    snapshot_sources_by_key.setdefault(str(srow["video_key"]), set()).add(
+                        str(srow["source"] or "")
+                    )
 
     grouped: dict[str, list[dict[str, Any]]] = {}
     for raw in rows:
@@ -150,6 +172,18 @@ def select_due_metrics_refresh_targets(
         plat = str(row.get("platform") or "").strip().lower()
         if plat not in allowed or not row.get("post_id") or not row.get("bundle_relpath"):
             continue
+        vkey = str(row.get("video_key") or "")
+        # Fast-path: check age & DB snapshots before reading manifest.json from disk.
+        anchor = _parse_ts(row.get("published_at")) or _parse_ts(row.get("ingested_at"))
+        if anchor is not None:
+            age_hours = (current - anchor).total_seconds() / 3600.0
+            if age_hours < DEFAULT_24H_MIN_AGE_HOURS or age_hours > DEFAULT_MAX_AGE_HOURS:
+                continue
+            db_sources = snapshot_sources_by_key.get(vkey, set())
+            if age_hours >= DEFAULT_7D_MIN_AGE_HOURS and MILESTONE_7D in db_sources:
+                continue
+            if age_hours < DEFAULT_7D_MIN_AGE_HOURS and MILESTONE_24H in db_sources:
+                continue
         bundle_dir = resolve_relpath(root, row["bundle_relpath"])
         manifest = _load_manifest(bundle_dir)
         if not manifest:

@@ -8,6 +8,8 @@ export type CandidateUserAction = "pending" | "enqueued" | "dismissed";
 export type ParsedConstraints = {
   topic: string | null;
   spoken_language: string | null;
+  spoken_languages?: string[] | null;
+  low_weight_languages?: string[] | null;
   instruction_language: string | null;
   target_language: string | null;
   location: string | null;
@@ -15,6 +17,11 @@ export type ParsedConstraints = {
   format: FormatConstraint;
   exclude_traits: string[];
   style_notes: string | null;
+  knowledge_only?: boolean;
+  min_peak_likes?: number | null;
+  min_followers?: number | null;
+  min_followers_by_platform?: Partial<Record<RecommendationPlatform, number>> | null;
+  min_p2_consistency?: number | null;
   unresolved_details?: Record<string, string>;
 };
 
@@ -142,6 +149,7 @@ export const EXCLUDE_TRAIT_LABELS: Record<string, string> = {
   no_music_only: "Không chỉ ghép nhạc (phải có lời nói)",
   no_shorts: "Không video ngắn (shorts)",
   no_long_video: "Không video quá dài",
+  no_entertainment: "Không giải trí / nhảy / hát / hài nhảm",
 };
 
 export const EXCLUDE_TRAIT_RULES: Array<{ trait: string; patterns: RegExp[] }> = [
@@ -179,6 +187,12 @@ export const EXCLUDE_TRAIT_RULES: Array<{ trait: string; patterns: RegExp[] }> =
     trait: "no_long_video",
     patterns: [/\b(video\s*dai|long\s*video)\b/i],
   },
+  {
+    trait: "no_entertainment",
+    patterns: [
+      /\b(giai\s*tri|nhay|nhay\s*mua|vu\s*dao|dance|dancing|hat|ca\s*hat|ca\s*nhac|cover\s*nhac|singing|karaoke|lip\s*sync|hai\s*nham|tau\s*hai|comedy|skits?|pranks?|drama|reaction|fancam|idol|entertainment|gaming|choi\s*game)\b/i,
+    ],
+  },
 ];
 
 export const UNRESOLVED_FIELD_LABELS: Record<string, string> = {
@@ -209,6 +223,49 @@ function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+export function extractAllLanguageCodes(raw: string): string[] {
+  const folded = foldText(raw);
+  if (!folded) return [];
+  const matches: Array<{ pos: number; len: number; code: string }> = [];
+  for (const entry of LANGUAGE_ALIASES) {
+    for (const pat of entry.patterns) {
+      const foldedPat = foldText(pat);
+      if (!foldedPat) continue;
+      if (/^[a-z0-9 ]+$/.test(foldedPat)) {
+        const re = new RegExp(`(?:^|[^a-z0-9])(${escapeRegex(foldedPat)})(?=$|[^a-z0-9])`, "gi");
+        for (const m of folded.matchAll(re)) {
+          const fullIdx = m.index ?? 0;
+          const groupOffset = m[0].toLowerCase().indexOf(m[1].toLowerCase());
+          matches.push({
+            pos: fullIdx + Math.max(0, groupOffset),
+            len: m[1].length,
+            code: entry.code,
+          });
+        }
+      } else {
+        let searchFrom = 0;
+        while (searchFrom < raw.length) {
+          const idx = raw.indexOf(pat, searchFrom);
+          if (idx === -1) break;
+          matches.push({ pos: idx, len: pat.length, code: entry.code });
+          searchFrom = idx + pat.length;
+        }
+      }
+    }
+  }
+  matches.sort((a, b) => a.pos - b.pos || b.len - a.len);
+  const ordered: string[] = [];
+  let cursor = -1;
+  for (const m of matches) {
+    if (m.pos < cursor) continue;
+    cursor = m.pos + m.len;
+    if (!ordered.includes(m.code)) {
+      ordered.push(m.code);
+    }
+  }
+  return ordered;
 }
 
 export function extractLanguageCode(raw: string): string | null {
@@ -262,6 +319,96 @@ function matchExcludeTrait(segment: string): string[] {
   return matched;
 }
 
+export function parseCompactThreshold(numRaw: string, unitRaw?: string): number | null {
+  const unit = foldText(unitRaw || "");
+  let cleaned = numRaw.trim();
+  if (!cleaned) return null;
+  if (!unit && /^\d{1,3}(?:[.,]\d{3})+$/.test(cleaned)) {
+    cleaned = cleaned.replace(/[.,]/g, "");
+  } else {
+    cleaned = cleaned.replace(",", ".");
+  }
+  const base = Number(cleaned);
+  if (!Number.isFinite(base) || base <= 0) return null;
+  let multiplier = 1;
+  if (unit === "k" || unit === "nghin" || unit === "ngan") {
+    multiplier = 1_000;
+  } else if (unit === "van" || unit === "万") {
+    multiplier = 10_000;
+  } else if (unit === "m" || unit === "trieu" || unit === "tr") {
+    multiplier = 1_000_000;
+  }
+  const val = Math.round(base * multiplier);
+  return Number.isFinite(val) && val > 0 ? val : null;
+}
+
+function extractQualityThresholds(folded: string): {
+  min_peak_likes: number | null;
+  min_followers: number | null;
+  min_p2_consistency: number | null;
+  knowledge_only: boolean;
+} {
+  let minPeakLikes: number | null = null;
+  const likesPatterns = [
+    /(?:video\s+)?(?:tren|tu|>=?|it\s*nhat|toi\s*thieu|vuot|over|above|min(?:imum)?)\s*(\d+(?:[.,]\d+)*)\s*(k|m|trieu|tr|nghin|ngan|van|万)?\+?\s*(?:tim|like|likes|luot\s*thich|tha\s*tim)\b/i,
+    /\b(\d+(?:[.,]\d+)*)\s*(k|m|trieu|tr|nghin|ngan|van|万)\+?\s*(?:tim|like|likes|luot\s*thich|tha\s*tim)\b/i,
+  ];
+  for (const re of likesPatterns) {
+    const m = folded.match(re);
+    if (m) {
+      const parsed = parseCompactThreshold(m[1], m[2]);
+      if (parsed && parsed >= 1_000) {
+        minPeakLikes = parsed;
+        break;
+      }
+    }
+  }
+
+  let minFollowers: number | null = null;
+  const followersPatterns = [
+    /(?:follower|followers|follow|sub|subs|subscriber|subscribers|nguoi\s*theo\s*doi|luot\s*theo\s*doi)\s*(?:tren|tu|>=?|it\s*nhat|toi\s*thieu|cao\s*hon|over|above)?\s*(\d+(?:[.,]\d+)*)\s*(k|m|trieu|tr|nghin|ngan|van|万)?\+?/i,
+    /(?:tren|tu|>=?|it\s*nhat|toi\s*thieu|vuot|over|above|min(?:imum)?)\s*(\d+(?:[.,]\d+)*)\s*(k|m|trieu|tr|nghin|ngan|van|万)?\+?\s*(?:follower|followers|follow|sub|subs|subscriber|subscribers|nguoi\s*theo\s*doi)\b/i,
+  ];
+  for (const re of followersPatterns) {
+    const m = folded.match(re);
+    if (m) {
+      const parsed = parseCompactThreshold(m[1], m[2]);
+      if (parsed && parsed >= 1_000) {
+        minFollowers = parsed;
+        break;
+      }
+    }
+  }
+
+  let minP2Consistency: number | null = null;
+  const p2Patterns = [
+    /(?:dong\s*deu|p2(?:\s*dong\s*deu)?|consistency)\s*(?:tren|tu|>=?|it\s*nhat|toi\s*thieu|cao\s*hon|vuot|over|above|min(?:imum)?)?\s*(\d{2})(?:\s*\/\s*100)?\b/i,
+    /(?:tren|tu|>=?|vuot|over|above)\s*(\d{2})(?:\s*\/\s*100)?\s*(?:diem\s*)?(?:dong\s*deu|p2)\b/i,
+  ];
+  for (const re of p2Patterns) {
+    const m = folded.match(re);
+    if (m) {
+      const parsed = Number(m[1]);
+      if (Number.isFinite(parsed) && parsed >= 1 && parsed < 100) {
+        minP2Consistency = parsed;
+        break;
+      }
+    }
+  }
+
+  const knowledgeOnly =
+    /\b(chi\s+(?:tim\s+)?(?:nhung\s+)?kenh\s+(?:chia\s*se\s+)?kien\s*thuc|chi\s+kien\s*thuc|thuan\s*kien\s*thuc|knowledge\s*only|educational\s*only)\b/i.test(
+      folded,
+    );
+
+  return {
+    min_peak_likes: minPeakLikes,
+    min_followers: minFollowers,
+    min_p2_consistency: minP2Consistency,
+    knowledge_only: knowledgeOnly,
+  };
+}
+
 export function detectLocationScopeFromText(raw: string): LocationScope | null {
   const folded = foldText(raw);
   if (
@@ -308,6 +455,20 @@ export function parseFormatValue(raw: string): FormatConstraint | null {
 export function recommendPlatforms(constraints: ParsedConstraints): RecommendationPlatform[] {
   if (constraints.format === "image_album") {
     return ["tiktok", "douyin"];
+  }
+  const multiLangs = Array.isArray(constraints.spoken_languages)
+    ? constraints.spoken_languages.filter((c) => typeof c === "string" && c.trim().length > 0)
+    : [];
+  if (multiLangs.length > 0) {
+    const hasZh = multiLangs.includes("zh");
+    const hasNonZh = multiLangs.some((code) => code !== "zh");
+    if (hasZh && hasNonZh) {
+      return ["tiktok", "youtube", "douyin", "bilibili"];
+    }
+    if (hasZh) {
+      return ["douyin", "bilibili"];
+    }
+    return ["tiktok", "youtube"];
   }
   const primaryLang =
     constraints.spoken_language ||
@@ -457,10 +618,13 @@ export function parseRecommendationQuery(rawQuery: string): ParseRecommendationR
         constraints.topic = rawVal;
         extractTeachByPattern(rawVal);
       } else if (entry.key === "spoken_language") {
-        const code = extractLanguageCode(rawVal);
-        if (code) {
-          constraints.spoken_language = code;
-          if (constraints.target_language) constraints.instruction_language = code;
+        const codes = extractAllLanguageCodes(rawVal);
+        if (codes.length > 1) {
+          constraints.spoken_languages = codes;
+          constraints.spoken_language = null;
+        } else if (codes.length === 1) {
+          constraints.spoken_language = codes[0];
+          if (constraints.target_language) constraints.instruction_language = codes[0];
         } else {
           unresolvedSet.add("spoken_language");
           unresolvedDetails.spoken_language = rawVal;
@@ -477,9 +641,11 @@ export function parseRecommendationQuery(rawQuery: string): ParseRecommendationR
         }
       } else if (entry.key === "generic_language") {
         if (!extractTeachByPattern(rawVal)) {
-          const code = extractLanguageCode(rawVal);
-          if (code) {
-            constraints.spoken_language = constraints.spoken_language || code;
+          const codes = extractAllLanguageCodes(rawVal);
+          if (codes.length > 1) {
+            constraints.spoken_languages = codes;
+          } else if (codes.length === 1) {
+            constraints.spoken_language = constraints.spoken_language || codes[0];
           } else {
             unresolvedSet.add("spoken_language");
             unresolvedDetails.spoken_language = rawVal;
@@ -505,7 +671,7 @@ export function parseRecommendationQuery(rawQuery: string): ParseRecommendationR
         }
       } else if (entry.key === "exclude") {
         const parts = rawVal
-          .split(/[,;/]|\s+va\s+|\s+&\s+/i)
+          .split(/[,;/]|\s+v[aà]\s+|\s+hay\s+|\s+ho[aặ]c\s+|\s+&\s+/i)
           .map((s) => s.trim())
           .filter(Boolean);
         const unrecognized: string[] = [];
@@ -533,16 +699,19 @@ export function parseRecommendationQuery(rawQuery: string): ParseRecommendationR
     }
   }
 
-  // Parse freeform text for language, exclusions, format, and location clues.
+  // Parse freeform text for language, exclusions, format, quality thresholds, and location clues.
   const freeText = freeLines.join(" ").trim();
   if (freeText) {
     // 1. Extract freeform negations FIRST so they never trigger positive format/language matches.
-    const negationRegex = /(?:^|[,.;\s])(?:khong|tranh|no|without|exclude)\s+([^,.;\n]{2,50})/gi;
+    const negationRegex =
+      /(?:^|[,.;\s])(?:khong|tranh|han\s*che(?:\s*toi\s*da)?|no|without|exclude)\s+([^,.;\n]{2,80})/gi;
     const foldedFree = foldText(freeText);
     let cleanedFreeForPositive = foldedFree;
     for (const match of foldedFree.matchAll(negationRegex)) {
       const phrase = match[1].trim();
-      const subParts = phrase.split(/[/&]|\s+va\s+|\s+or\s+/i).map((s) => s.trim());
+      const subParts = phrase
+        .split(/[/&]|\s+va\s+|\s+hay\s+|\s+hoac\s+|\s+or\s+/i)
+        .map((s) => s.trim());
       let matchedAny = false;
       for (const sub of subParts) {
         const traits = matchExcludeTrait(sub);
@@ -554,6 +723,21 @@ export function parseRecommendationQuery(rawQuery: string): ParseRecommendationR
       if (matchedAny) {
         cleanedFreeForPositive = cleanedFreeForPositive.replace(match[0], " ");
       }
+    }
+
+    // 1b. Extract explicit peak-likes, follower thresholds, and knowledge-only hints.
+    const qualitySignals = extractQualityThresholds(foldedFree);
+    if (qualitySignals.min_peak_likes !== null) {
+      constraints.min_peak_likes = qualitySignals.min_peak_likes;
+    }
+    if (qualitySignals.min_followers !== null) {
+      constraints.min_followers = qualitySignals.min_followers;
+    }
+    if (qualitySignals.min_p2_consistency !== null) {
+      constraints.min_p2_consistency = qualitySignals.min_p2_consistency;
+    }
+    if (qualitySignals.knowledge_only) {
+      constraints.knowledge_only = true;
     }
 
     // 2. Language teaching / spoken patterns.
@@ -568,14 +752,19 @@ export function parseRecommendationQuery(rawQuery: string): ParseRecommendationR
         constraints.target_language = extractLanguageCode(mt[1]);
       }
     }
-    if (!constraints.spoken_language) {
-      const reSpokenOnly = new RegExp(
-        `(?:^|[^a-z])(?:noi|giang\\s*bang|bang|spoken|in)\\s+(${LANG_TOKEN_PATTERN})(?=$|[^a-z])`,
+    if (!constraints.spoken_language && !constraints.spoken_languages?.length) {
+      const reSpokenList = new RegExp(
+        `(?:^|[^a-z])(?:noi(?:\\s+bang)?|giang\\s*bang|bang|ngon\\s*ngu(?:\\s*noi)?|spoken|in)\\s+((?:${LANG_TOKEN_PATTERN})(?:\\s*(?:,|\\/|&|\\bva\\b|\\bhoac\\b|\\bhay\\b|\\bor\\b|\\band\\b)\\s*(?:${LANG_TOKEN_PATTERN}))*)(?=$|[^a-z])`,
         "i",
       );
-      const ms = cleanedFreeForPositive.match(reSpokenOnly);
+      const ms = cleanedFreeForPositive.match(reSpokenList);
       if (ms) {
-        constraints.spoken_language = extractLanguageCode(ms[1]);
+        const codes = extractAllLanguageCodes(ms[1]);
+        if (codes.length > 1) {
+          constraints.spoken_languages = codes;
+        } else if (codes.length === 1) {
+          constraints.spoken_language = codes[0];
+        }
       }
     }
 
@@ -607,6 +796,21 @@ export function parseRecommendationQuery(rawQuery: string): ParseRecommendationR
     if (!constraints.topic) {
       constraints.topic = freeText.slice(0, 200);
     }
+  }
+
+  // Also pick up explicit quality thresholds from labeled lines (e.g. Chủ đề / Phong cách).
+  const fullQualitySignals = extractQualityThresholds(foldText(trimmed));
+  if (constraints.min_peak_likes == null && fullQualitySignals.min_peak_likes !== null) {
+    constraints.min_peak_likes = fullQualitySignals.min_peak_likes;
+  }
+  if (constraints.min_followers == null && fullQualitySignals.min_followers !== null) {
+    constraints.min_followers = fullQualitySignals.min_followers;
+  }
+  if (constraints.min_p2_consistency == null && fullQualitySignals.min_p2_consistency !== null) {
+    constraints.min_p2_consistency = fullQualitySignals.min_p2_consistency;
+  }
+  if (!constraints.knowledge_only && fullQualitySignals.knowledge_only) {
+    constraints.knowledge_only = true;
   }
 
   // Keep instruction_language synchronized when both spoken_language and target_language exist.

@@ -4,7 +4,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   convertSrtToVtt,
+  INITIAL_OPEN_RANGE_CHUNK_BYTES,
+  LARGE_INITIAL_OPEN_RANGE_CHUNK_BYTES,
+  LARGE_OPEN_RANGE_CHUNK_BYTES,
+  matchesIfRange,
   mediaContentType,
+  MediaHeadCache,
   parseByteRange,
   parseImageDimensionsBuffer,
   parseSlideStemKey,
@@ -36,6 +41,27 @@ describe("parseByteRange", () => {
       kind: "partial",
       start: 9500,
       end: 9999,
+    });
+  });
+
+  it("adapts open-ended initial and steady chunk sizes for normal vs large (>30 MiB) MP4 files", () => {
+    const smallFile = 10 * 1024 * 1024;
+    expect(parseByteRange("bytes=0-", smallFile)).toEqual({
+      kind: "partial",
+      start: 0,
+      end: INITIAL_OPEN_RANGE_CHUNK_BYTES - 1,
+    });
+
+    const largeFile = 140 * 1024 * 1024;
+    expect(parseByteRange("bytes=0-", largeFile)).toEqual({
+      kind: "partial",
+      start: 0,
+      end: LARGE_INITIAL_OPEN_RANGE_CHUNK_BYTES - 1,
+    });
+    expect(parseByteRange(`bytes=${LARGE_INITIAL_OPEN_RANGE_CHUNK_BYTES}-`, largeFile)).toEqual({
+      kind: "partial",
+      start: LARGE_INITIAL_OPEN_RANGE_CHUNK_BYTES,
+      end: LARGE_INITIAL_OPEN_RANGE_CHUNK_BYTES + LARGE_OPEN_RANGE_CHUNK_BYTES - 1,
     });
   });
 
@@ -83,6 +109,10 @@ describe("parseSubtitleMeta", () => {
       lang: "zh",
       label: "中文 (Giản thể)",
     });
+    expect(parseSubtitleMeta("videos/youtube/999/transcripts/subtitle_01_zh-Hant.vtt")).toEqual({
+      lang: "zh",
+      label: "中文 (Giản thể)",
+    });
     expect(parseSubtitleMeta("videos/tiktok/123/transcripts/lyrics_verified_vi.srt")).toEqual({
       lang: "vi",
       label: "🎵 Lời bài hát (Tiếng Việt)",
@@ -118,12 +148,16 @@ describe("resolveWarehouseFile", () => {
     const escapingLink = path.join(root, "videos", "escape.mp4");
     fs.symlinkSync(secretFile, escapingLink);
 
+    const escapingDirLink = path.join(root, "videos", "escape-dir");
+    fs.symlinkSync(outside, escapingDirLink);
+
     expect(resolveWarehouseFile(root, "videos/tiktok/1/media/video.mp4")).toBe(
       fs.realpathSync(insideFile),
     );
     expect(resolveWarehouseFile(root, "../outside/secret.txt")).toBeNull();
     expect(resolveWarehouseFile(root, secretFile)).toBeNull();
     expect(resolveWarehouseFile(root, "videos/escape.mp4")).toBeNull();
+    expect(resolveWarehouseFile(root, "videos/escape-dir/secret.txt")).toBeNull();
   });
 });
 
@@ -199,5 +233,56 @@ describe("parseSlideStemKey & mediaContentType", () => {
     expect(mediaContentType("audio/audio.flac")).toBe("audio/flac");
     expect(mediaContentType("media/image_01.webp")).toBe("image/webp");
     expect(mediaContentType("media/image_01.gif")).toBe("image/gif");
+  });
+});
+
+describe("matchesIfRange & MediaHeadCache", () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("evaluates strong ETag If-Range headers strictly per RFC 7233", () => {
+    expect(matchesIfRange(undefined, '"abc123"')).toBe(true);
+    expect(matchesIfRange('"abc123"', '"abc123"')).toBe(true);
+    expect(matchesIfRange('"other"', '"abc123"')).toBe(false);
+    expect(matchesIfRange('W/"abc123"', '"abc123"')).toBe(false);
+  });
+
+  it("caches head slices in bounded LRU memory and evicts oldest entries cleanly", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rub-head-cache-"));
+    tempDirs.push(dir);
+    const f1 = path.join(dir, "a.mp4");
+    const f2 = path.join(dir, "b.mp4");
+    const f3 = path.join(dir, "c.mp4");
+    fs.writeFileSync(f1, Buffer.alloc(1024, 0x41));
+    fs.writeFileSync(f2, Buffer.alloc(1024, 0x42));
+    fs.writeFileSync(f3, Buffer.alloc(1024, 0x43));
+
+    const cache = new MediaHeadCache(1200);
+    const a1 = await cache.getOrLoadHead("k1", f1, 1024, 512);
+    expect(a1?.length).toBe(512);
+    expect(a1?.[0]).toBe(0x41);
+    expect(cache.bytesUsed).toBe(512);
+
+    const b1 = await cache.getOrLoadHead("k2", f2, 1024, 512);
+    expect(b1?.length).toBe(512);
+    expect(cache.bytesUsed).toBe(1024);
+
+    // Touch k1 so k2 becomes LRU victim
+    expect(cache.getSync("k1")?.length).toBe(512);
+
+    const c1 = await cache.getOrLoadHead("k3", f3, 1024, 512);
+    expect(c1?.length).toBe(512);
+    expect(cache.getSync("k1")).not.toBeNull();
+    expect(cache.getSync("k2")).toBeNull();
+    expect(cache.bytesUsed).toBe(1024);
+
+    cache.clear();
+    expect(cache.size).toBe(0);
+    expect(cache.bytesUsed).toBe(0);
   });
 });

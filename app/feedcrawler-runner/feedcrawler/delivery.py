@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from feedcrawler.config import RUNNER_ROOT, runner_data_dir
@@ -37,6 +38,7 @@ except ModuleNotFoundError:
 PROJECT_DIR = RUNNER_ROOT
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+UNSUPPORTED_TELEGRAM_PHOTO_EXTENSIONS = {".webp", ".heic", ".heif", ".avif"}
 AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac"}
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | IMAGE_EXTENSIONS
 SYNC_RECORD_KEYS = {
@@ -183,12 +185,104 @@ def split_caption_and_messages(text: str) -> tuple[str, list[str]]:
 
 
 def media_type_for_path(path: Path) -> str:
+    if path.suffix.lower() in UNSUPPORTED_TELEGRAM_PHOTO_EXTENSIONS:
+        return "image"
     mime_type = mimetypes.guess_type(path.name)[0] or ""
     if mime_type.startswith("image/"):
         return "image"
     if mime_type.startswith("video/"):
         return "video"
     return "document"
+
+
+def _needs_telegram_photo_transcode(path: Path) -> bool:
+    if path.suffix.lower() in UNSUPPORTED_TELEGRAM_PHOTO_EXTENSIONS:
+        return True
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(16)
+    except OSError:
+        return False
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return True
+    if len(header) >= 12 and header[4:8] == b"ftyp":
+        brand = header[8:12].lower()
+        if brand in {b"avif", b"avis", b"heic", b"heix", b"mif1", b"msf1"}:
+            return True
+    return False
+
+
+def convert_image_for_telegram(path: Path, temp_dir: Path, *, index: int = 0) -> Path:
+    """Transcode WebP/HEIC/AVIF images to temporary JPEG for Telegram Photo APIs.
+
+    Telegram MTProto (`send_photo`/`InputMediaPhoto`) rejects `.webp` with
+    `400 PHOTO_EXT_INVALID`. Converting into `temp_dir` leaves original staging
+    files intact for lossless local Video Warehouse retention.
+    """
+    if media_type_for_path(path) != "image" or not path.is_file():
+        return path
+    if not _needs_telegram_photo_transcode(path):
+        return path
+
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    target = temp_dir / f"{index:02d}_{path.stem}.jpg"
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg,
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(path),
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "2",
+                    str(target),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0 and target.is_file() and target.stat().st_size > 0:
+                return target
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    sips = shutil.which("sips")
+    if sips:
+        try:
+            proc = subprocess.run(
+                [
+                    sips,
+                    "-s",
+                    "format",
+                    "jpeg",
+                    "-s",
+                    "formatOptions",
+                    "90",
+                    str(path),
+                    "--out",
+                    str(target),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0 and target.is_file() and target.stat().st_size > 0:
+                return target
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    return path
 
 
 def video_metadata_for_path(path: Path) -> dict[str, int]:
@@ -323,6 +417,8 @@ async def telegram_call_with_retry(operation):
         try:
             return await operation()
         except RetryAfter as error:
+            if attempt == 3:
+                raise
             await asyncio.sleep(int(error.retry_after) + 1)
         except (TimedOut, NetworkError):
             if attempt == 3:
@@ -356,6 +452,11 @@ async def send_media_group_with_retry(
     paths: list[Path],
     caption: str | None,
 ):
+    video_metadata_by_path: dict[Path, dict] = {
+        path: video_metadata_for_path(path)
+        for path in paths
+        if media_type_for_path(path) != "image"
+    }
     for attempt in range(4):
         files = []
         try:
@@ -373,7 +474,7 @@ async def send_media_group_with_retry(
                         )
                     )
                 else:
-                    metadata = video_metadata_for_path(path)
+                    metadata = video_metadata_by_path.get(path) or {}
                     media.append(
                         InputMediaVideo(
                             media=file_obj,
@@ -393,6 +494,8 @@ async def send_media_group_with_retry(
                 connect_timeout=60,
             )
         except RetryAfter as error:
+            if attempt == 3:
+                raise
             await asyncio.sleep(int(error.retry_after) + 1)
         except (TimedOut, NetworkError):
             if attempt == 3:
@@ -419,75 +522,83 @@ async def send_post_with_retry(bot: Bot, item: dict):
     album_paths = [path for path in media_paths if media_type_for_path(path) in {"image", "video"}]
     document_paths = [path for path in media_paths if media_type_for_path(path) == "document"]
 
-    if len(album_paths) >= 2:
-        for batch_index in range(0, len(album_paths), 10):
-            batch_paths = album_paths[batch_index : batch_index + 10]
-            batch_caption = caption if batch_index == 0 else None
-            result = await send_media_group_with_retry(
-                bot, chat_id, item["thread_id"], batch_paths, batch_caption
-            )
-            message_ids.extend(telegram_message_ids_from_result(result))
-    else:
-        first_path = album_paths[0] if album_paths else document_paths[0]
-        media_type = media_type_for_path(first_path)
-        if media_type == "image":
-            result = await telegram_call_with_retry(
-                lambda path=first_path: bot.send_photo(
-                    chat_id=chat_id,
-                    message_thread_id=item["thread_id"],
-                    photo=path,
-                    caption=caption,
-                    parse_mode="HTML" if caption else None,
-                    read_timeout=180,
-                    write_timeout=180,
-                    connect_timeout=60,
+    with tempfile.TemporaryDirectory(prefix="feedcrawler-tg-photo-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        prepared_album_paths = [
+            convert_image_for_telegram(path, tmp_root, index=idx)
+            for idx, path in enumerate(album_paths)
+        ]
+
+        if len(prepared_album_paths) >= 2:
+            for batch_index in range(0, len(prepared_album_paths), 10):
+                batch_paths = prepared_album_paths[batch_index : batch_index + 10]
+                batch_caption = caption if batch_index == 0 else None
+                result = await send_media_group_with_retry(
+                    bot, chat_id, item["thread_id"], batch_paths, batch_caption
                 )
-            )
-        elif media_type == "video":
-            metadata = video_metadata_for_path(first_path)
-            result = await telegram_call_with_retry(
-                lambda path=first_path: bot.send_video(
-                    chat_id=chat_id,
-                    message_thread_id=item["thread_id"],
-                    video=path,
-                    caption=caption,
-                    parse_mode="HTML" if caption else None,
-                    duration=metadata.get("duration"),
-                    width=metadata.get("width"),
-                    height=metadata.get("height"),
-                    read_timeout=180,
-                    write_timeout=180,
-                    connect_timeout=60,
-                )
-            )
+                message_ids.extend(telegram_message_ids_from_result(result))
         else:
+            first_path = prepared_album_paths[0] if prepared_album_paths else document_paths[0]
+            media_type = media_type_for_path(first_path)
+            if media_type == "image":
+                result = await telegram_call_with_retry(
+                    lambda path=first_path: bot.send_photo(
+                        chat_id=chat_id,
+                        message_thread_id=item["thread_id"],
+                        photo=path,
+                        caption=caption,
+                        parse_mode="HTML" if caption else None,
+                        read_timeout=180,
+                        write_timeout=180,
+                        connect_timeout=60,
+                    )
+                )
+            elif media_type == "video":
+                metadata = video_metadata_for_path(first_path)
+                result = await telegram_call_with_retry(
+                    lambda path=first_path: bot.send_video(
+                        chat_id=chat_id,
+                        message_thread_id=item["thread_id"],
+                        video=path,
+                        caption=caption,
+                        parse_mode="HTML" if caption else None,
+                        duration=metadata.get("duration"),
+                        width=metadata.get("width"),
+                        height=metadata.get("height"),
+                        read_timeout=180,
+                        write_timeout=180,
+                        connect_timeout=60,
+                    )
+                )
+            else:
+                result = await telegram_call_with_retry(
+                    lambda path=first_path: bot.send_document(
+                        chat_id=chat_id,
+                        message_thread_id=item["thread_id"],
+                        document=path,
+                        caption=caption,
+                        parse_mode="HTML" if caption else None,
+                        read_timeout=180,
+                        write_timeout=180,
+                        connect_timeout=60,
+                    )
+                )
+            message_ids.extend(telegram_message_ids_from_result(result))
+            if not prepared_album_paths:
+                document_paths = [path for path in document_paths if path != first_path]
+
+        for path in document_paths:
             result = await telegram_call_with_retry(
-                lambda path=first_path: bot.send_document(
+                lambda path=path: bot.send_document(
                     chat_id=chat_id,
                     message_thread_id=item["thread_id"],
                     document=path,
-                    caption=caption,
-                    parse_mode="HTML" if caption else None,
                     read_timeout=180,
                     write_timeout=180,
                     connect_timeout=60,
                 )
             )
-        message_ids.extend(telegram_message_ids_from_result(result))
-        document_paths = [path for path in document_paths if path != first_path]
-
-    for path in document_paths:
-        result = await telegram_call_with_retry(
-            lambda path=path: bot.send_document(
-                chat_id=chat_id,
-                message_thread_id=item["thread_id"],
-                document=path,
-                read_timeout=180,
-                write_timeout=180,
-                connect_timeout=60,
-            )
-        )
-        message_ids.extend(telegram_message_ids_from_result(result))
+            message_ids.extend(telegram_message_ids_from_result(result))
 
     message_ids.extend(await send_text_chunks(bot, chat_id, item["thread_id"], overflow_messages))
     return message_ids
@@ -591,6 +702,8 @@ async def pyrogram_call_with_retry(operation):
         try:
             return await operation()
         except FloodWait as error:
+            if attempt == 3:
+                raise
             await asyncio.sleep(pyrogram_flood_wait_seconds(error) + 1)
         except (ConnectionError, OSError, TimeoutError):
             if attempt == 3:
@@ -727,25 +840,35 @@ async def send_post_with_pyrogram(client, item: dict):
     album_paths = [path for path in media_paths if media_type_for_path(path) in {"image", "video"}]
     document_paths = [path for path in media_paths if media_type_for_path(path) == "document"]
 
-    if len(album_paths) >= 2:
-        for batch_index in range(0, len(album_paths), 10):
-            result = await pyrogram_send_media_group_with_retry(
-                client,
-                chat_id,
-                thread_id,
-                album_paths[batch_index : batch_index + 10],
-                caption if batch_index == 0 else None,
+    with tempfile.TemporaryDirectory(prefix="feedcrawler-tg-photo-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        prepared_album_paths = [
+            convert_image_for_telegram(path, tmp_root, index=idx)
+            for idx, path in enumerate(album_paths)
+        ]
+
+        if len(prepared_album_paths) >= 2:
+            for batch_index in range(0, len(prepared_album_paths), 10):
+                result = await pyrogram_send_media_group_with_retry(
+                    client,
+                    chat_id,
+                    thread_id,
+                    prepared_album_paths[batch_index : batch_index + 10],
+                    caption if batch_index == 0 else None,
+                )
+                message_ids.extend(telegram_message_ids_from_result(result))
+        else:
+            first_path = prepared_album_paths[0] if prepared_album_paths else document_paths[0]
+            result = await pyrogram_send_single_media(
+                client, chat_id, thread_id, first_path, caption
             )
             message_ids.extend(telegram_message_ids_from_result(result))
-    else:
-        first_path = album_paths[0] if album_paths else document_paths[0]
-        result = await pyrogram_send_single_media(client, chat_id, thread_id, first_path, caption)
-        message_ids.extend(telegram_message_ids_from_result(result))
-        document_paths = [path for path in document_paths if path != first_path]
+            if not prepared_album_paths:
+                document_paths = [path for path in document_paths if path != first_path]
 
-    for path in document_paths:
-        result = await pyrogram_send_single_media(client, chat_id, thread_id, path, None)
-        message_ids.extend(telegram_message_ids_from_result(result))
+        for path in document_paths:
+            result = await pyrogram_send_single_media(client, chat_id, thread_id, path, None)
+            message_ids.extend(telegram_message_ids_from_result(result))
 
     message_ids.extend(
         await pyrogram_send_text_chunks(client, chat_id, thread_id, overflow_messages)
@@ -941,10 +1064,19 @@ def cleanup_delivered_media(
             seen_deleted.add(resolved_entry)
             deleted += 1
 
-    for directory in sorted(
-        (path for path in data_path.rglob("*") if path.is_dir()),
-        reverse=True,
-    ):
+    candidate_dirs: set[Path] = set()
+    for staging_dir in staging_dirs:
+        try:
+            current = staging_dir.resolve()
+        except OSError:
+            continue
+        while current != resolved_data_path and resolved_data_path in current.parents:
+            if current == warehouse_prefix or warehouse_prefix in current.parents:
+                break
+            candidate_dirs.add(current)
+            current = current.parent
+
+    for directory in sorted(candidate_dirs, key=lambda p: len(p.parts), reverse=True):
         try:
             directory.rmdir()
         except OSError:

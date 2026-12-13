@@ -1,14 +1,28 @@
 {
   "version": 1,
   "id": "runner.crawl-pipeline",
+  "title": "Daily Social Crawler & Telegram Delivery",
+  "description": "Local Python pipeline orchestrated by run_daily.py that pulls active targets from Cloudflare D1, downloads validated media and optional subtitle sidecars via Chrome/CDP, direct APIs, or yt-dlp, uploads directly to Telegram forum topics, and syncs delivery status back to the cloud.",
+  "capabilities": [
+    "Fetch active targets and sent history from Cloudflare D1 under a single-instance runner lock",
+    "Collect videos, photo albums, metadata, and optional subtitles across TikTok, YouTube, Douyin, and Bilibili with cooldown guards",
+    "Manage local Chrome/CDP sessions safely using mock keychain and graceful shutdown without exposing credentials",
+    "Upload validated media directly to Telegram forum topics (Bot API or Pyrogram/MTProto) and sync results via POST /api/sync"
+  ],
+  "entryPoints": [
+    "python3 run_daily.py (launchd schedule)",
+    "python3 crawl_target.py <url>"
+  ],
   "owner": "feedcrawler-runner",
   "status": "covered",
   "context": "project-os/architecture.md",
+  "test": "app/feedcrawler-runner/tests/test_ingestion.py",
   "repairPaths": [
     "app/feedcrawler-runner/run_daily.py",
     "app/feedcrawler-runner/feedcrawler/runtime.py",
     "app/feedcrawler-runner/feedcrawler/manage_crawl.py",
     "app/feedcrawler-runner/feedcrawler/chrome.py",
+    "app/feedcrawler-runner/feedcrawler/delivery.py",
     "app/feedcrawler-runner/feedcrawler/sync_cloud.py",
     "app/feedcrawler-runner/feedcrawler/platforms/"
   ],
@@ -37,24 +51,35 @@
   "flow": [
     {
       "id": "daily-entry",
+      "label": "Daily Orchestrator",
       "path": "app/feedcrawler-runner/run_daily.py",
       "next": ["crawl-manager"],
       "check": "Run scheduled daily crawl under shared runner lock and redacted error logging"
     },
     {
       "id": "crawl-manager",
+      "label": "Crawl Planner & Dedupe",
       "path": "app/feedcrawler-runner/feedcrawler/manage_crawl.py",
-      "next": ["chrome-cdp", "cloud-sync"],
+      "next": ["chrome-cdp", "telegram-delivery"],
       "check": "Collect media and sidecars across active platforms with deduplication and cooldowns"
     },
     {
       "id": "chrome-cdp",
+      "label": "Chrome/CDP & Direct API",
       "path": "app/feedcrawler-runner/feedcrawler/chrome.py",
-      "next": ["cloud-sync"],
+      "next": ["telegram-delivery"],
       "check": "Manage local Chrome/CDP sessions with mock keychain and graceful shutdown"
     },
     {
+      "id": "telegram-delivery",
+      "label": "Direct Telegram Upload",
+      "path": "app/feedcrawler-runner/feedcrawler/delivery.py",
+      "next": ["cloud-sync"],
+      "check": "Upload validated local media directly to Telegram forum topics and record delivery manifests"
+    },
+    {
       "id": "cloud-sync",
+      "label": "Cloud Status Sync",
       "path": "app/feedcrawler-runner/feedcrawler/sync_cloud.py",
       "next": [],
       "check": "Sync Telegram delivery results back to feedcontrol-cloud D1"
@@ -65,14 +90,14 @@
       "id": "daily-ingestion-dedupe",
       "lane": "contract",
       "nodes": ["daily-entry", "crawl-manager"],
-      "expect": "Daily crawl collects new posts and skips previously delivered history",
+      "expect": "Daily crawl collects new posts across active platforms and skips previously delivered history",
       "test": "app/feedcrawler-runner/tests/test_ingestion.py"
     },
     {
       "id": "chrome-cdp-session",
       "lane": "contract",
-      "nodes": ["chrome-cdp", "cloud-sync"],
-      "expect": "Chrome/CDP sessions capture media safely and sync delivery results to cloud",
+      "nodes": ["chrome-cdp", "telegram-delivery", "cloud-sync"],
+      "expect": "Chrome/CDP sessions capture media safely, deliver directly to Telegram topics, and sync delivery status to cloud",
       "test": "app/feedcrawler-runner/tests/test_chrome.py"
     }
   ],
