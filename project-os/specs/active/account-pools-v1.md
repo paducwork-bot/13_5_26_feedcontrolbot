@@ -1,6 +1,6 @@
 # Account Pools v1
 
-Status: Active implementation. Updated: 2026-12-11.
+Status: Active implementation. Updated: 2026-12-15.
 
 ## Objective
 
@@ -37,9 +37,14 @@ once evaluation quality and taste profiling mature.
   `likes` on viewless Douyin; low-frequency fallback up to 15 mature posts when
   < 5 exist in 30d; Tier 1 multi-signal `Reach + SaveVol + Save/Like +
   Format-Aware Duration` with Tier-adaptive cutoffs, `Save-Depth Rescue`,
-  `Anti-Clickbait`, Signal Disharmony paid-boost gate, and `Organic Viral
+  `Anti-Clickbait`, Signal Disharmony paid-boost gate, platform absolute likes
+  floor (`CHANNEL_BASELINE_MIN_LIKES_{DOUYIN,TIKTOK}=10000`, YouTube long-form
+  `views >= 20000` & `likes >= 500`, YouTube Shorts `<= 90s` `views >= 50000` &
+  `likes >= 2000`, Bilibili `views >= 20000` & `likes >= 1000`), and `Organic Viral
   Breakout >= 3x` protection; Tier 2 single-batch LLM caption triage before
-  downloading media; Tier 3 calibrated weights from `_state/predownload_model.json`),
+  downloading media; Tier 3 calibrated weights from `_state/predownload_model.json`
+  and `predownload_triage prune-flops` safe media cleanup protecting user-liked,
+  Grade-A, and `content_score >= 78` videos),
   computes and persists the 5-pillar Account Quality Score (`account_quality.v2`
   on the full 50-post snapshot into `_catalog/jobs/*.json`, D1 `profile_stats`
   `aqs_*`, `evidence_summary`, and `_state/channel_baselines.json`), downloads
@@ -88,23 +93,35 @@ once evaluation quality and taste profiling mature.
   incomplete.
 - Two separated `not_found` checks remove the legacy Link, catalog route and
   memberships. Access errors never imply inactivity.
-- Weak monitored accounts detected by the 4-axis audit in
-  `feedcrawler/weak_accounts.py` (poor content quality, off-tone topics,
-  erratic/weak editing from `auto_v3` dimensions, and excessive mature-post
-  flops — explicitly ignoring normal viral-vs-flop `1hit_spike`/`high_variance`/P2
-  variance) sync via `POST /api/catalog/weak-accounts/sync`
+- Weak or inactive monitored accounts detected by `feedcrawler/weak_accounts.py`
+  (`weak_audit.v3`) sync via `POST /api/catalog/weak-accounts/sync`
   (`Weak_Account_Reviews`, migrations `0013_weak_account_reviews.sql` and
   `0015_weak_account_video_cleanup.sql`) and send grouped 5-account review cards
-  to admin private chat (`/weak_accounts`, `weak:*` callbacks). Approving
-  Archive atomically removes `Links`, `Catalog_Routes`, and `Pool_Memberships`,
-  marks `Accounts.monitoring_status = 'archived'`, queues local warehouse video
-  cleanup (`warehouse_cleanup_status = 'pending'`), excludes the channel from
-  Discovery, and records `Account_Lifecycle_Events(action='archived_weak')`;
-  the Runner (`reconcile_archived_weak_account_videos` /
-  `purge_channel_videos_from_warehouse`) deletes the archived channel's local
-  video bundles and `warehouse.sqlite3` rows while preserving channel metadata
-  and assessments in D1 and `_catalog/jobs/*.json`. Choosing Keep snoozes the
-  account for 30 days.
+  to admin private chat (`/weak_accounts`, `weak:*` callbacks):
+  - **Weak-quality path**: strict `audit_score < 50/100` across poor content
+    quality, off-tone topics, erratic/weak editing (`auto_v3` dimensions), and
+    excessive mature-post flops, with protections for strong-content niche
+    channels (`mean_cs >= 68` with `ab_rate >= 40%` or `mean_cs >= 72`),
+    high-engagement low-flop channels (`>= 10K` median likes, `<= 20%` flop),
+    and normal viral-vs-flop (`1hit_spike`/`high_variance`/P2) variance, plus
+    hard integrity red flags. Approving Archive atomically removes `Links`,
+    `Catalog_Routes`, and `Pool_Memberships`, marks
+    `Accounts.monitoring_status = 'archived'`, queues local warehouse video
+    cleanup (`warehouse_cleanup_status = 'pending'`), excludes the channel from
+    Discovery, and records `Account_Lifecycle_Events(action='archived_weak')`;
+    the Runner (`reconcile_archived_weak_account_videos` /
+    `purge_channel_videos_from_warehouse`) deletes the archived channel's local
+    video bundles and `warehouse.sqlite3` rows while preserving channel metadata
+    and assessments in D1 and `_catalog/jobs/*.json`.
+  - **Verified inactivity path**: channels verified as `>= 60 days` without a
+    new post from a recent live scan (`_state/channel_baselines.json`
+    `latest_post_at` or `_catalog/jobs/*.json` observed within 45 days; daily
+    crawls persist `latest_post_at` into baselines and `Account_Checks`).
+    Inactive-only channels with healthy content carry
+    `preserve_warehouse_videos = true`: approving Archive stops crawling &
+    checks and records `Account_Lifecycle_Events(action='archived_inactive')`
+    while keeping `warehouse_cleanup_status = 'none'` so their local warehouse
+    videos stay intact. Choosing Keep snoozes the account for 30 days.
 
 ## Invariants
 

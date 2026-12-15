@@ -117,7 +117,7 @@ verify the installed job separately:
 ~/Library/Application Support/FeedControlBot/run_daily_launchd.sh
 ```
 
-The source wrapper is `app/feedcrawler-runner/bin/run_daily_launchd.sh`. It checks volume readiness, acquires `~/Library/Application Support/FeedControlBot/logs/feedcrawler-runner.lock` (with stale-PID and missing-PID recovery shared with `run_account_pools.py` and `run_daily.py` via `feedcrawler/runtime.py`), sets `FEEDCONTROL_LOCK_HELD=1`, and runs the runner-local `.venv/bin/python`. Direct manual execution of `run_daily.py` also acquires this lock automatically via `feedcrawler.runtime.runner_lock()`.
+The source wrapper `app/feedcrawler-runner/bin/run_daily_launchd.sh` checks the volume and starts the local Python runner with `DAILY_LOCK_WAIT_SECONDS` defaulting to 1800. Direct execution defaults to no wait. Python releases the crawl lock before taking the ML lock. Pool cleanup and immediate enrichment defer while ML is busy. The installed wrapper is a separate copy. Older wrappers holding `FEEDCONTROL_LOCK_HELD=1` keep the crawl lock across ML until updated.
 
 Check scheduler status:
 
@@ -155,7 +155,7 @@ Account-pool intake schedule (every 30 seconds, prioritizes queued jobs before h
 - Logs: `~/Library/Application Support/FeedControlBot/logs/account-pools.log` and `account-pools-error.log`
 - Check status: `launchctl print gui/$(id -u)/com.feedcontrolbot.account-pools`
 
-Self-hosted Warehouse Web (`app/rub-web`, `127.0.0.1:3220` -> `https://rub.mexxai.com`):
+Self-hosted Warehouse Web (`app/rub-web`, `127.0.0.1:3220` -> `https://rub.onlydict.com`):
 
 - Source plist: `app/rub-web/launchd/com.feedcontrolbot.rub-web.plist`
 - Installed plist: `~/Library/LaunchAgents/com.feedcontrolbot.rub-web.plist`
@@ -204,7 +204,10 @@ No email setup is currently defined.
   indexed by `warehouse.sqlite3`), the separated `rub-web` viewer profile DB
   (`DATA_DIR/rub-web/rub_reco.sqlite3`), and WAL-safe online SQLite hot backups
   (`DATA_DIR/backups/sqlite/`, rotated via `warehouse backup` and daily runs).
-  Sent staging media is retained in the local warehouse before cloud sync and staging cleanup.
+  With a custom warehouse, the default viewer DB is under its parent in `rub-web/rub_reco.sqlite3`.
+  Set the same absolute `RUB_RECO_DB` in each process if overriding this path.
+  A missing viewer DB is listed in the backup manifest. Partial snapshots rotate separately.
+  Cloud sync can proceed during retention failures. Cleanup requires both retention and sync.
 - Do not store runner media in Cloudflare D1.
 - Do not route runner media through the Worker.
 

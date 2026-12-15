@@ -1,12 +1,12 @@
 # Current State
 
-Updated: 2026-12-12. Scope: local source tree; deployment state is not inferred
+Updated: 2026-12-15. Scope: local source tree; deployment state is not inferred
 from code. Keep this file at or below 80 lines.
 
 ## Current runtime
 
 - Worker + D1 (`src/{index,auth,telegram,urls,account-pools,recommendations,recommendations-parser,weak-accounts}.ts`)
-  manage Telegram topics, monitored links, paginated `/api/history`, chunked
+  manage topics, monitored links, incremental history and summary, chunked
   `/api/sync` (50/batch), account-pool reviews, `/find_new`, `/discovery`
   (AI multilingual planner `zh,en,de,ko,ja,es` + low-weight `vi`, Wave-2 pivot,
   hard `P2 > 85/100` gate), `/weak_accounts` archive review, and `/profile`.
@@ -16,64 +16,65 @@ from code. Keep this file at or below 80 lines.
 - Runner: sync, plan, crawl, direct Telegram upload, checksum-verified bundles
   in `DATA_DIR/warehouse/` + `warehouse.sqlite3` (30s `busy_timeout`, read-only
   queries, WAL-safe backups), manifest replica reconciliation, Silero VAD +
-  `asr_filter.py` Whisper hallucination gating (`warehouse clean-subtitles`),
-  and Stage 6 multi-language subtitle packs (`subtitle_translate.py`).
+  `asr_filter.py` Whisper `word_timestamps` & hallucination gating
+  (`warehouse clean-subtitles`, `warehouse tighten-subtitles`), Stage 6 subtitle
+  packs (`subtitle_translate.py`), and Stage 7 `script_profiler.py` -> read-only
+  `warehouse_linguistics.sqlite3` (`linguistics.v1.1`).
 - Shared runtime (`feedcrawler/runtime.py`): unified `.env` loader, split
   cross-process locks (crawl/Chrome lock separate from morning ML lock) across
   `run_daily.py`, `run_account_pools.py`, and launchd wrappers; rotating logs.
 - Warehouse web feed (`app/rub-web`, React 19 + Fastify 5, no embeds): read-only
   `warehouse.sqlite3` (incremental non-blocking cache, 50ms warm busy timeout) +
-  40 GiB LRU HLS ABR cache (`server/abr.ts`, M4 `h264_videotoolbox` 540p/1080p,
-  `hls.js` + `Bản gốc` toggle, originals untouched) + 64 MiB head-cache + 2–6 MiB
-  HTTP `206` (`If-Range`, `?v=` immutable), Brotli/Gzip APIs, `/api/bootstrap`,
-  sequential 4-slide head-warmup (`rub-media-sw.js` v7 24 MiB RAM LRU), auto-recovery,
-  `rub-reco-v2`, multi-account `.env` passkey auth, Creator Account, Personal AI
-  Insights, 3-layer subtitles; `127.0.0.1:3220` -> `https://rub.mexxai.com`.
+  40 GiB LRU HLS ABR cache (`server/abr.ts`, M4 `h264_videotoolbox` 540p/1080p/1440p,
+  `v1` <=1080p & `v2` >=1280p, native HLS in Auto, `hls.js` + original MP4) + 64 MiB head-cache + 2–6 MiB
+  HTTP `206` (`If-Range`, `?v=` immutable), Brotli/Gzip APIs, early `/api/bootstrap`,
+  progressive 5-slide background buffering (`rub-media-sw.js` v10 2-tier RAM + Disk
+  `Cache API` LRU, adaptive desktop/mobile budgets, tab-hide auto-pause/resume), auto-recovery,
+  `rub-reco-v4.0` (ADR-0014: continuous 0–100 `focusScore`, ±3 hysteresis `27/33` & `67/73`, idempotent watch `eventId`,
+  log-duration curve `15->38s..70+->10m+`, strict Focus single-language lock + micro-breaks, Mid-Video Quick Checkpoints,
+  2-Slide Rapid Recall `cloze` + `pattern_cloze|listening_check|chunk_order`, feature-flag rollback to `v3.2`),
+  multi-account `.env` passkey + Fail-Closed Dual-Auth OnlyDict SSO (`onlydict.com` `:3100`),
+  Apple compliance (`DELETE /api/account`, AASA `4UPAH85MDG.com.onlydict.rub`, `/privacy`, `/terms`, `/support`),
+  Creator Account, Personal AI Insights + 4-Skill Profiles, 3-layer subtitles (`:3220` -> `https://rub.onlydict.com`).
 - Local Control Center (`tools/dashboard_server.py`, `127.0.0.1:8787`, 3 tabs,
-  nonce CSP + Host check + parallel TTL-cached collectors).
+  nonce CSP + Host check, observed feed KPIs, Shadow Inspector & Supply-vs-Demand Matrix).
 
 ## Product direction and current task
 
-- Implemented core: local Video Warehouse (3,105 posts; `auto_v3` 3,105/3,105,
-  0 unclassified, 0 pending ASR; `engagement.v2` + `ranking.v2` 3,105/3,105
-  scored: 3,095 `content_plus_engagement` + 10 `content_only`; `_AdaptiveLLMGate`
-  + automatic `agy` CLI failover; WebP->JPEG Telegram delivery transcode),
-  5-pillar Account Quality Score (`account_quality.v2`), silent manual-link
-  auto-approve, 30d/50 Median channel baseline + paid-boost gate, lyrics sync,
-  pools, and OnlyDict-aligned multi-language subtitle learning system
-  (`subtitle-learning-v1.md`, ADR-0011).
-- Vietnamese subtitle backfill (`onlydict.subtitle_pack.v1`): 2,660+ videos
-  pre-built with Google -> HTTP LLM -> `agy` CLI 3-tier failover (all 9 German
-  Terra X docs + 109/110 missing EN/DE/FR/VI & YouTube packs complete); 1 long
-  EN YouTube (`youtube:RYn8d5hmKgw`) + 157 Douyin ZH videos remain queued.
-- Manifest replica reconciliation (2026-12-07): 971 upgraded + 17 inserted
-  (`still_unverified=0`; 790 older videos have no local delivery manifest yet).
+- Implemented core: local Video Warehouse (3,542 playable posts after flop prune; `auto_v3`,
+  `engagement.v2` + `ranking.v2`; `_AdaptiveLLMGate` + `agy` CLI failover;
+  WebP->JPEG Telegram delivery), 5-pillar Account Quality (`account_quality.v2`),
+  30d/50 Median channel baseline + 4-platform flop floors + paid-boost gate + 1440p download cap (`CRAWLER_MAX_VIDEO_HEIGHT`), lyrics sync, pools, and
+  OnlyDict subtitle learning (`subtitle-learning-v1.md`, ADR-0011).
+- Vietnamese subtitle backfill (`onlydict.subtitle_pack.v1`): 2,869/2,869 active
+  subtitled videos (`100%`, 218 `vi` + 2,651 non-`vi`, 361,237 cues) pre-built;
+  `0` missing `vi` or non-Latin transliteration cues. Manifest reconciliation:
+  971 upgraded + 17 inserted (790 older videos still lack delivery manifests).
+- ADR-0013 covers atomic archive decisions, validated bundle cleanup, daily delivery
+  receipts, versioned HLS and local language removals. OnlyDict retries after
+  uncertain writes default to off until receiver deduplication is confirmed.
 
 ## Important gaps
 
-- 1 long EN YouTube (`youtube:RYn8d5hmKgw`, safety-filtered on `agy`) + 157
-  Douyin ZH videos remain queued for `warehouse translate-subtitles` (meanwhile
-  `rub-web` translates on-demand with Google -> HTTP LLM -> `agy` CLI + cache).
+- 237 short `music_only` (`has_vocals=1`) clips remain `pending_shazam` (optional
+  `warehouse lyrics-sync --scope pending_shazam`); 41 empty speech SRTs are filtered.
 - Remote Telegram replica verification for 790 older warehouse videos remains
   open; Douyin per-video public `views` unavailable (handled by `likes_viewless`).
 - Dev D1 (`9cf0a106-9ccb-405e-8ac5-0787953690f8`) has `0004`–`0015` applied;
-  deployed dev Worker Version `a2cd3f3a-60d6-40ce-96c7-b2a592c884f1` (2026-12-11).
+  deployed dev Worker Version `59e2f96b-f667-41df-a94f-ad5684323b54` (2026-12-15).
 
 ## Validation evidence
 
-- 2026-12-12 (AI multilingual education Discovery + lease/lang fixes): added
-  `feedcrawler/discovery_ai.py` (AI 2-track query + seed-channel planner, 21d
-  anti-repeat history, Wave-2 pivot, `agy` CLI failover, `zh,en,de,ko,ja,es` +
-  low-weight `vi`), `spoken_languages` parser on Worker, `DEFAULT_LEASE_SECONDS=720`,
-  and ES/VI detector fix (cloud 50 tests, runner 373 tests; live run `77d2c58e`
-  delivered 4 verified Tier A/B channels via Telegram; local Worker edit not yet
-  redeployed).
-- 2026-12-12 (`rub-web` 40 GiB HLS ABR + sequential preload + progressive subs):
-  `AbrCacheManager` (`h264_videotoolbox`/`aac_at` 540p+1080p 2s HLS, 40 GiB LRU),
-  lazy `hls.js`, `rub-media-sw-v7`, non-blocking SQLite, chunked `/timeline` +
-  SSE `translate-stream` (85/85 tests pass, live on `127.0.0.1:3220`).
+- 2026-12-14 (`rub-reco-v4.0` Phase 0–3): Rub-Web (`161` tests, typecheck + build), Dashboard (`ruff` + `6` tests),
+  read-only warehouse check (`100%` EN/ZH Focus purity, `3.6–10.1ms` mid-video checks, 2-slide Recall Pairs); Phase 4–5 Proposed.
+- 2026-12-15 (`weak_audit.v3` + flop prune): Cloud Worker (`55/55` tests, deployed `59e2f96b`), Runner (`404/404` tests + `ruff`),
+  live sync pruned `56` stale weak rows (`57 -> 5`), `prune-flops --apply` freed `15.35 GiB` (`911` flops across 4 platforms, `3,542` playable verified).
+- 2026-12-14 (`rub.onlydict.com` & SSO): `:3220` PKCE `/api/auth/onlydict-exchange`, `DELETE /api/account`, AASA,
+  `/privacy|/terms|/support`, `app/rub-mobile` (`com.onlydict.rub`, `3/3` tests + iOS export).
+- 2026-12-15 (subtitle audit & backfill): `rub-web` (`169/169` tests, build, live `:3220` + `rub.onlydict.com`), Runner (`405/405` tests + `ruff`),
+  `135/135` backfill (`fail=0`, backup `20261215T052642.992873Z`), `warehouse verify` (`4,469` manifests / `73,619` assets, `0` errors).
 
 ## Next
 
-1. Re-run `warehouse translate-subtitles --target-lang vi --provider auto` (158 queued).
-2. Reconcile or publish the 790 older local warehouse videos lacking Telegram replicas.
+1. Verify `rub-reco-v4.0` Phase 1–3 live on `:3220` / `:8787` and approve Phase 4–5 (Deep Practice Studio / Exam IELTS) when ready.
+2. Reconcile 790 older local videos lacking Telegram replicas; run optional `lyrics-sync --scope pending_shazam` (237 BGM clips) if desired.

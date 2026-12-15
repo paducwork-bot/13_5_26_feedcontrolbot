@@ -11,6 +11,9 @@ Read only the spec relevant to the task.
 | Active implementation (partial) | [Content warehouse](active/content-warehouse-v1.md) | Local Video Warehouse + assessment implemented; remote replica/cloud projection remain Proposed |
 | Active implementation | [Rub-Web recommendation & dashboard](active/rub-web-recommendation-v1.md) | TikTok-style behavioral feed engine for `rub-web`, two-profile local dashboard, and warehouse auto-enrichment |
 | Active implementation | [Subtitle learning & OnlyDict parity](active/subtitle-learning-v1.md) | Multi-language `sub_pack.json` (Vietnamese + non-Latin readings), OnlyDict desktop/mobile subtitle UI & settings, and cross-project merge blueprint |
+| Active implementation (`S0`–`S4`, partial `S2b`) | [Adaptive language feed (`rub-reco-v3`)](active/adaptive-language-feed-v3.md) | Local profiles, Shadow Inspector, OnlyDict SSO, Cloze and adaptive ranking implemented. Receiver-side deduplication remains Proposed |
+| Active implementation (Phase 1–3; Phase 4–5 Proposed) | [Focus deep learning (`rub-reco-v4.0`)](active/focus-deep-learning-v4.md) | Persistent 0–100 Focus state, ±3 hysteresis, duration curve, strict single-language immersion, Mid-Video Quick Check, and 2-Slide Rapid Recall |
+| Proposed | [Rub recommendation AI safeguards](backlog/rub-reco-ai-safety.md) | Read-only analysis, limited experiments and independent validation. No AI optimizer enabled |
 | Backlog | [Runner cleanup](backlog/runner-cleanup.md) | Shared helpers, path consistency and manifest retention |
 | Partially implemented / backlog | [TikTok metrics](backlog/tiktok-message-metrics.md) | Formatting exists; broader verification deferred |
 | Done | [Pipeline replan](done/feedcrawler-pipeline-replan.md) | Stage manifests and orchestration |

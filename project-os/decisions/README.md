@@ -2,6 +2,44 @@
 
 Architecture-affecting decisions are recorded here in ADR form. Read this file before changing project structure, cloud/runner responsibilities, database ownership, Telegram delivery flow, or Project OS layout.
 
+## ADR-0014 - Continuous 0–100 Focus State, Single-Language Immersion & Surface-Separated Exercises (`rub-reco-v4.0`)
+
+Accepted for local source (Phase 1–3 implementation; Phase 4–5 Proposed), 2026-12-14.
+
+To evolve `app/rub-web` from `rub-reco-v3.1` into sustained, single-language deep learning without breaking playback stability or existing OnlyDict contracts:
+
+- **Persistent decoupled Focus state (`viewer_focus_state`) with pure reads and idempotent writes:** Store per-user `(confirmed_score, resolved_zone, exercise_intensity, focus_language, soft_anchor_score, soft_anchor_started_at, soft_anchor_ttl_sec, soft_anchor_expires_at, mid_video_muted_until, updated_at)` in `rub_reco.sqlite3`. `focusScore` (0–100), `exerciseIntensity` (0–1), `effectiveBandShift`, and `cognitiveFatigue` operate independently so skipping exercises never drops Focus and errors lower difficulty instead of exiting Focus. All GET/bootstrap/feed/dashboard reads evaluate decayed effective focus without mutating `viewer_focus_state`. Every state-mutating write evaluates `(preScore, preZone)` inside one SQLite `BEGIN IMMEDIATE` transaction before applying bounded `delta ∈ [-12, +10]`, deduplicating watch events by `UNIQUE(user_id, event_id)` and exercises by `submission_id`.
+- **Single zone authority with exact ±3 hysteresis:** Remove hard `0.78`/`0.46` floors and disallow phase overrides of `resolvedZone`. Only `resolveFocusZone(score, prevZone)` determines zone transitions (`chill -> balanced` at `>= 33`, `balanced -> chill` at `<= 27`, `balanced -> focus` at `>= 73`, `focus -> balanced` at `<= 67`). `softAnchor` decays linearly `w(t) = max(0, 1 - elapsed / ttl)`.
+- **Log-duration progression curve & strict single-language immersion:** Score video duration continuously along 0–100 (`15 -> 30–45s`, `30 -> ~3m`, `50 -> 5–6m+`, `70+ -> 10m+` with graceful fallback `>=600s -> >=300s -> >=180s`), lifting `recentlyShowedLong` and `consecutiveHighLoad` penalties during Focus. When `resolvedZone === "focus"`, enforce 100% `focusLanguage` filtering across ranking, fallback pools, language-pure micro-breaks (`20–90s`, up to `150s` for `zh`), exercises, and frontend queue/prefetch invalidation; keep soft 80–90% preference in upper Balanced (`50–69`).
+- **Surface-separated exercises & feature-flag rollback:** Separate `mid_video_check`, `post_video_recall`, and `deep_practice` surfaces and cooldowns (`viewer_exercise_surface_state`) while preserving backward-compatible `cloze` fields. Support 2-slide recall groups (`exerciseGroupId`: `cloze_vocab` + `pattern_cloze`/`listening_check`/`chunk_order`) with group-aware pruning and video-only HLS preload budgeting. Guard each vertical slice with independent feature flags (`focusV4Enabled`, `midVideoCheckEnabled`, `recallPairEnabled`, `deepPracticeEnabled`, `examBankEnabled`) so any feature rolls back cleanly without destructive schema drops.
+
+## ADR-0014 - Observed recommendation delivery and playback coverage
+
+Accepted for local development, 2026-12-14.
+
+- Keep pending ranked decisions in process memory (8,192 entries, six-hour lookup limit). Bind opaque random IDs to viewer, session and video. Drop attribution on restart, expiry or mismatch. Continue recording ordinary watches. Continue the queue using the pinned video count if context is unavailable.
+- Create `viewer_impressions` on local `rub_reco.sqlite3` startup. Persist assignment metadata only on active display or a matching watch, at most 5,000 per viewer. Link the first watch regardless of arrival order. Pruning a watch clears the link. Reset and account deletion clear impressions. No warehouse or remote schema changes.
+- Keep the computed signal type, attention, quick-skip and study indicators with the event in `signals_json`. No historical reclassification or model-driven changes to ranking. Raw viewing data remains local to the recommender.
+
+## ADR-0013 - Archive safety, delivery recovery and learner sync
+
+Accepted for local source, 2026-12-14.
+
+- Archive decisions and projection changes commit in a single D1 batch. The runner validates the platform, profile URL, bundle path and manifest before cleanup. It keeps the SQLite rows until file removal succeeds. Unknown owners require review.
+- Daily delivery records each Telegram outcome under the run directory. Retention and cloud acknowledgements have separate checkpoints. Recovery never sends to Telegram. A timeout before the first durable receipt still needs independent verification.
+- Rub-Web adds `viewer_profiles.removed_languages_json` on local startup. Explicit removals survive later OnlyDict pulls. Skills, notes and those removals stay local.
+- OnlyDict Cloze events retain the original viewer and external subject. Automatic retries after an uncertain write stay off until the external receiver supports idempotency. The proposed receiver transaction is documented in the [adaptive feed spec](../specs/active/adaptive-language-feed-v3.md).
+
+## ADR-0012 - Adaptive Language-Learning Feed, Offline Script Profiling & Hardened OnlyDict Convergence (`rub-reco-v3`)
+
+Accepted (`S0`–`S1` implementation; `S2`–`S4` design contracts), 2026-12-13.
+
+To evolve `app/rub-web` toward adaptive language acquisition aligned with sibling repository `projects/learning/language-extension` (**OnlyDict**) while keeping live feed stability and strict security/storage invariants:
+
+- **Spec-first, single-repo shadow validation before cross-repo SSO (`S0 -> S1 -> S2 -> S3 -> S4`):** Runner Stage 7 (`feedcrawler/script_profiler.py`) profiles clean `sub_pack.json` transcripts (`en` + `zh` first) incrementally by `(sub_pack_sha256, profiler_version)` into a separate read-only sidecar SQLite index (`DATA_DIR/warehouse/warehouse_linguistics.sqlite3`), leaving `warehouse.sqlite3` untouched on hot paths and strictly read-only from `app/rub-web`. `app/rub-web/server/reco-learning.ts` validates native per-language level fit (shrunk by `profiler_confidence`), duration-normalized review overlap (`sqrt(activeSpeechSec / 45)`), and 4-skill alignment in **Shadow Mode** on local Control Center (`127.0.0.1:8787`) before touching live `:3220` ranking or editing `language-extension`.
+- **Extensible per-user language proficiency & 4-skill focus profile:** `rub_reco.sqlite3` stores per-user `learning_profiles_json` (`code`, `cert`, `level`, `skills: { listening, speaking, reading, writing }` with `weak | average | strong | skip`, and optional `notes`) directly editable in `rub-web` Profile & Shadow Inspector today, using a contract intentionally shaped for backward-compatible extension and bidirectional sync with OnlyDict `user_settings.learning_language_profiles` in `S2`.
+- **Hardened future convergence contracts (`S2`–`S4`, locked in `adaptive-language-feed-v3.md`):** Preserve `owner` via `external_identity_links` (no hard migration); fail-closed `RUB_SSO_MODE` (`off | dual | sso_required`) disabling subjectless loopback bypass and `accounts.length === 0` open fallback, evaluating all auth credentials simultaneously (`409 AUTH_SUBJECT_CONFLICT`), separating external-identity auth-cache from `learner_sync_cache`, and enforcing dedicated strict CSRF + live dual-session verification on `POST /api/v1/auth/link-onlydict`; enforce atomic single-use server-graded exercises (`submission_id` checked before expiry/version) with two-sided idempotent outbox (`onlydict_sync_outbox` + PostgreSQL `rub_bridge_idempotency`); ship Cloze-only MVP with a client pre-fetch queue cooldown pruner; and modulate learning weight per slot (`m_relief = 0`, no automatic calendar-week escalation) with hard exit bounds on `confidence_boost`.
+
 ## ADR-0011 - OnlyDict-Aligned Multi-Language Subtitle Pack & Mobile Learning Player (`rub-web` <-> `language-extension`)
 
 Accepted, 2026-12-08.

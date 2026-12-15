@@ -45,10 +45,16 @@ Do not use a batch run to test documentation or catalog design.
 4. Read delivery_results.json for sent/failed uploads and Telegram message IDs.
 5. Check cloud delivery status and sent history separately before retrying.
 
-delivery_results.json is written BEFORE cloud sync and cleanup. Its existence
-does not prove either succeeded. The current runner does not persist a separate
-sync/cleanup completion manifest. Do not reconstruct completion from an empty
-media directory.
+The runner writes `delivery_results.json` before sync. Check the run's
+`delivery_pending.jsonl` for each send, local retention and cloud acknowledgement.
+Daily recovery can resume those last two steps without sending again. A completed
+ledger becomes `delivery_receipts.jsonl`. Replay leaves old staging files alone.
+If a receipt is damaged, preserve the ledger and reconcile Telegram and D1 before
+retrying. A timeout or interrupted upload may have no confirmed receipt.
+
+For archive cleanup, a failed job can include already removed directories.
+Check mismatched or missing bundle manifests manually. Restore from verified
+backups if needed. A database rollback cannot restore deleted files.
 
 Use the local dashboard for inspection:
 

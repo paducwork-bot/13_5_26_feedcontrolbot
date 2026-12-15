@@ -21,8 +21,13 @@ node_modules/
 .wrangler-config/
 app/**/node_modules/
 app/**/dist/
+app/**/.expo/
 app/**/.wrangler/
 app/**/.wrangler-config/
+*.ipa
+*.p8
+*.p12
+*.mobileprovision
 
 # Python
 .venv/

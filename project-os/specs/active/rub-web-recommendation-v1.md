@@ -13,7 +13,11 @@ domains (**Viewer Profiles** for `rub-web` consumption vs **Warehouse &
 Discovery Profile** for supply curation), and ensure every newly ingested
 warehouse video is automatically enriched via ASR + `auto_v3` LLM assessment.
 
-## Current behavior
+## Current implementation
+
+See [adaptive language feed](adaptive-language-feed-v3.md) for v3.2 ranking, playback coverage and observed delivery metrics.
+
+## Historical baseline before v1
 
 - `app/rub-web` serves `warehouse.sqlite3` read-only at `127.0.0.1:3220`
   (`https://rub.mexxai.com`). Tab **Đề xuất** (`sort=recommended`) is a static

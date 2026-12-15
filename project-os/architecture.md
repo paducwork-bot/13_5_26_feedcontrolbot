@@ -74,9 +74,11 @@ Runner calls `POST /api/sync` after Telegram delivery to record sent/failed stat
 
 ### Frontend & Warehouse Web (`app/rub-web`)
 
+- `rub-reco-v3.2` adds server-issued `decisionId` to ranked videos. `POST /api/v1/feed/next` accepts `previousDecisionId` and `planOffset`. `POST /api/v1/events/impression` records the active visible card. `POST /api/v1/events/watch` accepts optional decision and coverage data. The loopback-only inspector exposes aggregate `inspect.delivery` to Control Center. See [ADR-0014](decisions/README.md).
+
 - Operator dashboard: the runner serves a local HTML Control Center from `tools/dashboard_server.py` + `tools/dashboard_views.py` (`127.0.0.1:8787`).
-- Warehouse video feed (`app/rub-web`, adapted from Hackvideo): React 19 + Vite + Fastify 5 + Node built-in `node:sqlite`, serving the built SPA and `/api/v1/*` on `127.0.0.1:3220` (exposed via Cloudflare Tunnel `mac-m4` at `https://rub.mexxai.com`).
-- Reads `app/feedcrawler-runner/data/warehouse/warehouse.sqlite3` read-only and streams local `.mp4`, poster frames, WebVTT subtitles (auto-converting `.srt` and enforcing Simplified Chinese for Chinese tracks), and OnlyDict-aligned multi-language subtitle packs (`transcripts/sub_pack.json` via gzipped `/api/v1/media/:platform/:postId/subtitles/:index/timeline` with cached translation/gloss hydration, plus cached on-demand `/api/v1/subtitles/{translate,align,lookup}` with word-to-subtitle contextual alignment, read-only OnlyDict local dictionary SQLite fallback, and per-user synced `/api/v1/settings/subtitles` in `rub_reco.sqlite3`) with cached async path containment checks (`fs.promises.realpath`), non-blocking `WarehouseStore.getVideo()` media lookups, adaptive HTTP `206` byte-range streaming (1.5–4 MiB initial / 4–6 MiB steady chunks with 256 KiB read buffers), multi-account passkey auth (`RUB_ACCESS_TOKEN` + `RUB_ACCOUNT_<USER_ID>` -> `v2` signed `HttpOnly` `rub_session` cookie scoped per `user_id`, loopback bypassed for local dashboard), Creator Account screen (`/api/v1/creator` + horizontal swipe gesture), Personal AI Insights & Demographics (`GET`/`PUT /api/v1/profile/me`, `rub-reco-v2` cognitive fatigue pacing, implicit in-taste quick-skip mood pivot, FlowLock, 4-bucket circadian `viewer_time_affinities`, and decaying age-cohort/gender cold-start priors), and Same-Origin CSRF checks on all mutating routes. No YouTube/TikTok/Douyin embeds; media stays outside the Worker and D1.
+- Warehouse video feed (`app/rub-web`, adapted from Hackvideo): React 19 + Vite + Fastify 5 + Node built-in `node:sqlite`, serving the built SPA and `/api/v1/*` on `127.0.0.1:3220` (target Cloudflare Tunnel hostname `https://rub.onlydict.com`).
+- Reads `app/feedcrawler-runner/data/warehouse/warehouse.sqlite3` and Stage 7 `warehouse_linguistics.sqlite3` read-only and streams local `.mp4`, poster frames, WebVTT subtitles (auto-converting `.srt` and enforcing Simplified Chinese for Chinese tracks), and OnlyDict-aligned multi-language subtitle packs (`transcripts/sub_pack.json` via gzipped `/api/v1/media/:platform/:postId/subtitles/:index/timeline` with cached translation/gloss hydration, plus cached on-demand `/api/v1/subtitles/{translate,align,lookup}` with word-to-subtitle contextual alignment, read-only OnlyDict local dictionary SQLite fallback, and per-user synced `/api/v1/settings/subtitles` in `rub_reco.sqlite3`) with cached async path containment checks (`fs.promises.realpath`), non-blocking `WarehouseStore.getVideo()` media lookups, adaptive HTTP `206` byte-range streaming (1.5–4 MiB initial / 4–6 MiB steady chunks with 256 KiB read buffers), multi-account passkey auth (`RUB_ACCESS_TOKEN` + `RUB_ACCOUNT_<USER_ID>` -> `v2` signed `HttpOnly` `rub_session` cookie scoped per `user_id`, loopback bypassed for local dashboard), Creator Account screen (`/api/v1/creator` + horizontal swipe gesture), Personal AI Insights, Demographics & Language Proficiency / 4-Skill Focus Profiles (`GET`/`PUT /api/v1/profile/me`, `rub-reco-v3.2` live slot-modulated learning utility with `m_relief = 0`, 5-archetype two-way psychology [`hedonic_drift`, `study_aversion`, `confidence_boost`, `focus_flow`, `relief_needed`, `mood_pivot`], `learningMode: chill|balanced|focus`, dedicated `durationTier=long` listening tab, Contextual Video Cloze `slides[]`, 4-bucket circadian `viewer_time_affinities`, and decaying age-cohort/gender cold-start priors), read-only `server/reco-learning.ts` Shadow Scorer (`GET /api/internal/reco/learning-shadow` inspected on Control Center `:8787`), and Same-Origin CSRF checks on all mutating routes. No YouTube/TikTok/Douyin embeds; media stays outside the Worker and D1.
 
 ## Folder Structure
 
@@ -129,9 +131,9 @@ root
 │       └── README.md
 │   └── rub-web
 │       ├── shared/{contracts,subtitle-contracts}.ts
-│       ├── server/{index,server,auth,warehouse,media,subtitles,reco,reco-store,taxonomy}.ts
+│       ├── server/{index,server,auth,onlydict-bridge,warehouse,media,subtitles,reco,reco-store,reco-learning,reco-cloze,taxonomy}.ts
 │       ├── src/{screens,components,lib,providers,styles}
-│       ├── tests/{format,media,preload,reco,server,subtitles}.test.ts
+│       ├── tests/{format,media,onlydict-bridge,preload,reco,reco-cloze,reco-learning,reco-v3,server,subtitles}.test.ts
 │       ├── launchd/com.feedcontrolbot.rub-web.plist
 │       ├── package.json
 │       └── README.md
@@ -328,7 +330,13 @@ The cloud control plane uses Cloudflare D1.
 - `app/feedcontrol-cloud/migrations/0014_performance_indexes.sql`
 - `app/feedcontrol-cloud/migrations/0015_weak_account_video_cleanup.sql`
 
-The runner does not use a managed cloud database. It stores staging crawl output under `DATA_DIR`, manages retained videos centrally in a single local Video Warehouse folder (`DATA_DIR/warehouse/` or `WAREHOUSE_DIR`) indexed by `warehouse.sqlite3` (with cached one-time schema init, 30s `busy_timeout`, read-only query mode, WAL-safe online SQLite backups under `DATA_DIR/backups/sqlite/`, and manifest replica reconciliation via `warehouse reconcile-replicas`).
+The runner does not use a managed cloud database. It stores staging crawl output under `DATA_DIR`, manages retained videos centrally in a single local Video Warehouse folder (`DATA_DIR/warehouse/` or `WAREHOUSE_DIR`) indexed by `warehouse.sqlite3` (with cached one-time schema init, 30s `busy_timeout`, read-only query mode, WAL-safe online SQLite backups under `DATA_DIR/backups/sqlite/`, and manifest replica reconciliation via `warehouse reconcile-replicas`), plus a standalone Stage 7 read-only linguistic index (`warehouse_linguistics.sqlite3` generated by `feedcrawler/script_profiler.py` / `warehouse profile-scripts` without mutating `warehouse.sqlite3` or bundle manifests).
+
+The daily runner records Telegram receipts, local retention and cloud batch acknowledgements separately in each run directory. A later daily run resumes outstanding local and cloud work before fetching history. Local replica evidence survives manifest refresh. It does not establish that a remote message still exists.
+
+Archive review matches unique normalized profile URLs and preserves case-sensitive native IDs. D1 commits archive decisions, link removal and cleanup eligibility together. The runner validates the entire local selection before deletion. A failed deletion leaves SQLite rows available for retry. File removal itself cannot be rolled back.
+
+Rub-Web uses `/hls/<sha12>/master.m3u8` so relative playlists and segments share the media version. Legacy HLS paths remain available. The server rejects stale versioned paths.
 
 ## API Overview
 
@@ -373,9 +381,15 @@ Returns successful sent-history IDs (supports optional `?limit=<1..50000>&offset
 ]
 ```
 
+The inclusive `since` filter accepts ISO timestamps and SQLite UTC timestamps. Rows sort by descending timestamp and ascending video ID.
+
+#### `GET /api/history/summary`
+
+Returns authenticated `{ count, latest }` metadata. The dashboard needs only the count. The runner caches IDs by API origin, merges the inclusive delta and refreshes the full list after six incremental updates or a count mismatch. Older Workers returning 404 use a full fetch.
+
 #### `POST /api/sync`
 
-Upserts runner delivery status after direct Telegram sends (chunking D1 batches into 50 statements per batch). Successful sends are also written to sent history for deduplication.
+Upserts runner delivery status after direct Telegram sends (chunking D1 batches into 50 statements per batch). Successful sends are also written to sent history for deduplication. The runner sends at most 500 records per request and verifies each acknowledged count. A later failure cannot overwrite a successful delivery.
 
 The authenticated `/api/catalog/*` routes handle manual account intake, assessment
 review, pool counts, lifecycle checks, and `/api/catalog/weak-accounts/{sync,summary,cleanup/pending,cleanup/complete}`
@@ -456,7 +470,7 @@ The runner sends Telegram messages using development-only Telegram credentials f
 
 ### Self-Hosted Warehouse Web Auth (`app/rub-web`)
 
-When `RUB_ACCESS_TOKEN` is set in `app/rub-web/.env`, all non-loopback requests to `/api/v1/*` (including media streaming and viewer telemetry) require a valid HMAC-SHA256 signed `HttpOnly; SameSite=Lax; Secure` cookie (`rub_session`, 30-day TTL via rate-limited `POST /api/auth/login`) or `X-Rub-Token` / `Authorization: Bearer` header, and media responses use `Cache-Control: private, max-age=86400`. Direct loopback requests (`127.0.0.1`) bypass login for the local dashboard; `/api/internal/reco/*` remains strictly loopback-only. All mutating `/api/v1/*` and `/api/auth/*` POST routes enforce Same-Origin (`Origin`/`Referer`/`Sec-Fetch-Site`) CSRF checks.
+When `RUB_ACCESS_TOKEN` is set in `app/rub-web/.env`, non-loopback `/api/v1/*` requests require a signed `HttpOnly; SameSite=Lax; Secure` cookie (`rub_session`, 30-day TTL via rate-limited `POST /api/auth/login`) or `X-Rub-Token` / `Authorization: Bearer` header, and media responses use `Cache-Control: private, max-age=86400`. When `RUB_SSO_MODE=dual` (or `sso_required`), `app/rub-web` also verifies cross-subdomain `.onlydict.com` Better Auth cookies against OnlyDict (`ONLYDICT_API_BASE_URL`, default `http://127.0.0.1:3100`, `https://onlydict.com`), disables subjectless loopback bypass on `/api/v1/*`, evaluates all supplied credentials simultaneously (`409 AUTH_SUBJECT_CONFLICT` on mismatch; `503` fail-closed on upstream outage), and links accounts explicitly via `POST /api/v1/auth/link-onlydict` (dedicated strict `Origin` + session-bound CSRF + live dual-session check + atomic `external_identity_links` transaction). In-app account deletion (`DELETE /api/account`, alias `DELETE /api/v1/account`) requires an authenticated subject + Same-Origin CSRF + `{ confirm: "DELETE" }`, atomically deletes user data & external links, and clears `rub_session`. Public Apple compliance endpoints serve `/.well-known/apple-app-site-association`, `/privacy`, `/terms`, and `/support`. `/api/internal/reco/*` remains strictly loopback-only. All other mutating `/api/v1/*` and `/api/auth/*` routes enforce Same-Origin CSRF checks.
 
 ## Integration Map
 

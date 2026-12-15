@@ -11,7 +11,7 @@
   ],
   "entryPoints": [
     "http://127.0.0.1:3220 (Local loopback)",
-    "https://rub.mexxai.com (Cloudflare Tunnel)",
+    "https://rub.onlydict.com (Cloudflare Tunnel)",
     "/api/v1/feed · /api/v1/events · /api/internal/reco/*"
   ],
   "owner": "rub-web",
