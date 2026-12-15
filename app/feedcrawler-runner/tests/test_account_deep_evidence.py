@@ -453,7 +453,8 @@ class AccountDeepEvidenceTests(unittest.TestCase):
         self.assertEqual(dl_opts["format"], "bestvideo+bestaudio/best")
         self.assertEqual(dl_opts["merge_output_format"], "mp4")
         self.assertEqual(
-            dl_opts["format_sort"], ["lang", "res", "fps", "hdr:12", "vbr", "abr", "ext:mp4:m4a"]
+            dl_opts["format_sort"],
+            ["lang", "res:1440", "fps", "hdr:12", "vbr", "abr", "ext:mp4:m4a"],
         )
         self.assertNotIn("720", dl_opts["format"])
         entry = result["sample_media_posts"][0]

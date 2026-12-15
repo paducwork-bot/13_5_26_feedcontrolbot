@@ -39,6 +39,7 @@ from feedcrawler.config import (
 )
 from feedcrawler.media_quality import (
     _resolve_alert_target,
+    max_video_short_side,
     min_video_short_side,
     probe_video_quality,
     rank_direct_api_video_streams,
@@ -118,9 +119,19 @@ def video_rank_tuple(quality: dict[str, Any] | None) -> tuple[int, int, int, int
     )
 
 
+def _resolve_upgrade_cap(max_short_side: int | None) -> int | None:
+    if max_short_side is None:
+        return max_video_short_side()
+    value = int(max_short_side)
+    return value if value > 0 else None
+
+
 def should_replace_video(
     current_q: dict[str, Any] | None,
     candidate_q: dict[str, Any] | None,
+    *,
+    min_short_side: int | None = None,
+    max_short_side: int | None = None,
 ) -> tuple[bool, str]:
     """Decide whether candidate_q is strictly better than current_q without downgrading."""
     if not isinstance(candidate_q, dict) or int(candidate_q.get("short_side") or 0) <= 0:
@@ -135,12 +146,17 @@ def should_replace_video(
     new_short = int(candidate_q.get("short_side") or 0)
     cur_long = int(current_q.get("long_side") or 0)
     new_long = int(candidate_q.get("long_side") or 0)
+    threshold = min_video_short_side() if min_short_side is None else int(min_short_side)
+    cap = _resolve_upgrade_cap(max_short_side)
 
     if cur_audio and not new_audio:
         return False, "candidate_missing_audio"
 
     if not cur_audio and new_audio and new_short >= cur_short:
         return True, "restore_missing_audio"
+
+    if cap is not None and new_short > cap and threshold <= cur_short <= cap:
+        return False, f"candidate_above_cap:{new_short}p>{cap}p"
 
     if new_short > cur_short:
         return True, f"resolution_up:{cur_short}p->{new_short}p"
@@ -184,6 +200,7 @@ def api_stream_can_improve(
     ranked_streams: list[dict[str, Any]],
     *,
     min_short_side: int | None = None,
+    max_short_side: int | None = None,
 ) -> tuple[bool, str]:
     """Decide from Direct API stream metadata whether downloading can beat the local file."""
     if not ranked_streams:
@@ -203,12 +220,16 @@ def api_stream_can_improve(
     cur_size = int(current_q.get("size_bytes") or 0)
     cur_audio_kbps = int(current_q.get("audio_bitrate_kbps") or 0)
     threshold = min_video_short_side() if min_short_side is None else int(min_short_side)
+    cap = _resolve_upgrade_cap(max_short_side)
 
     if best_short == 0:
         # Resolution unknown in API metadata: probe via download only if local <720p or low audio
         if cur_short < threshold or cur_audio_kbps < 96:
             return True, "unknown_api_res_try_upgrade"
         return False, "unknown_api_res_local_ok"
+
+    if cap is not None and best_short > cap and cur_short >= threshold:
+        return False, f"api_above_cap:{best_short}p>{cap}p"
 
     if best_short > cur_short:
         return True, f"api_higher_res:{cur_short}p->{best_short}p"
@@ -542,7 +563,9 @@ def _probe_youtube_remote_best(url: str, *, platform: str = "youtube") -> dict[s
         return None
 
     formats = info.get("formats") or []
+    cap = max_video_short_side()
     max_short = 0
+    capped_max_short = 0
     best_audio_score = 0.0
     best_audio_desc = ""
     for fmt in formats:
@@ -556,6 +579,8 @@ def _probe_youtube_remote_best(url: str, *, platform: str = "youtube") -> dict[s
             ss = min(w, h) if w > 0 and h > 0 else h
             if ss > max_short:
                 max_short = ss
+            if (cap is None or ss <= cap) and ss > capped_max_short:
+                capped_max_short = ss
         if acodec != "none":
             abr = float(fmt.get("abr") or fmt.get("tbr") or 0)
             cand_q = {
@@ -569,6 +594,7 @@ def _probe_youtube_remote_best(url: str, *, platform: str = "youtube") -> dict[s
                 best_audio_desc = f"{acodec} {int(abr)}k"
     return {
         "max_short_side": max_short,
+        "target_max_short_side": capped_max_short or max_short,
         "best_audio_score": best_audio_score,
         "best_audio_desc": best_audio_desc,
     }
@@ -654,7 +680,7 @@ def upgrade_youtube_videos(
 
         need_download = True
         if isinstance(remote, dict) and cur_q and cur_q.get("has_audio") and cur_short > 0:
-            rmax = int(remote.get("max_short_side") or 0)
+            rmax = int(remote.get("target_max_short_side") or remote.get("max_short_side") or 0)
             raudio = float(remote.get("best_audio_score") or 0.0)
             if rmax > 0 and cur_short >= rmax and cur_a_score + 20.0 >= raudio:
                 need_download = False

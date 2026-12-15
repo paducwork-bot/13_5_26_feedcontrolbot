@@ -171,6 +171,8 @@ def candidate_history_keys(platform: str, candidate: dict) -> set[str]:
 def history_has_candidate(
     platform: str, candidate: dict, history_ids: Iterable[str] | None = None
 ) -> bool:
+    if isinstance(history_ids, (set, frozenset)):
+        return not history_ids.isdisjoint(candidate_history_keys(platform, candidate))
     history = set(history_ids) if history_ids is not None else history_ids_from_env()
     return bool(candidate_history_keys(platform, candidate) & history)
 
@@ -278,6 +280,12 @@ def print_ingestion_plan(
     below_baseline_skipped = sum(
         1 for item in skipped if item.get("skip_reason") == "below_baseline"
     )
+    below_likes_floor_skipped = sum(
+        1 for item in skipped if item.get("skip_reason") == "below_likes_floor"
+    )
+    below_views_floor_skipped = sum(
+        1 for item in skipped if item.get("skip_reason") == "below_views_floor"
+    )
     ads_suspect_skipped = sum(
         1 for item in skipped if item.get("skip_reason") == "disharmony_ads_suspect"
     )
@@ -313,6 +321,10 @@ def print_ingestion_plan(
         print(f"Deferred too fresh (awaiting metric stability): {too_fresh_skipped}")
     if below_baseline_skipped > 0:
         print(f"Skipped below channel baseline (flop): {below_baseline_skipped}")
+    if below_likes_floor_skipped > 0:
+        print(f"Skipped below platform likes floor (flop): {below_likes_floor_skipped}")
+    if below_views_floor_skipped > 0:
+        print(f"Skipped below platform views floor (flop): {below_views_floor_skipped}")
     if ads_suspect_skipped > 0:
         print(f"Skipped suspected paid-boost / ads disharmony: {ads_suspect_skipped}")
     if clickbait_skipped > 0:

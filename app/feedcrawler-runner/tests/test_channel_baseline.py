@@ -75,6 +75,7 @@ class ChannelBaselineUnitTests(unittest.TestCase):
             "tiktok",
             posts,
             history_ids=set(),
+            min_likes_floor=0,
             now=now,
         )
         self.assertEqual(report["metric"], "views")
@@ -107,7 +108,7 @@ class ChannelBaselineUnitTests(unittest.TestCase):
         ]
         # Median likes = 1000, threshold (80%) = 800 -> keeps 1000, 1200, 2500
         fresh, skipped, report = channel_baseline.select_channel_quality_candidates(
-            "douyin", posts, history_ids=set(), now=now
+            "douyin", posts, history_ids=set(), min_likes_floor=0, now=now
         )
         self.assertEqual(report["metric"], "likes")
         self.assertEqual(report["baseline_median"], 1_000.0)
@@ -324,19 +325,19 @@ class PaginationAndPlatformBaselineTests(unittest.IsolatedAsyncioTestCase):
                 "id": "yt_flop",
                 "title": "Flop",
                 "timestamp": int((now - timedelta(days=10)).timestamp()),
-                "view_count": 1_000,
+                "view_count": 5_000,
             },
             {
                 "id": "yt_mid",
                 "title": "Mid",
                 "timestamp": int((now - timedelta(days=12)).timestamp()),
-                "view_count": 10_000,
+                "view_count": 25_000,
             },
             {
                 "id": "yt_hit",
                 "title": "Hit",
                 "timestamp": int((now - timedelta(days=15)).timestamp()),
-                "view_count": 25_000,
+                "view_count": 50_000,
             },
         ]
         yt_cands = [crawl_youtube._candidate_from_video_info(e) for e in yt_entries]
@@ -364,7 +365,7 @@ class PaginationAndPlatformBaselineTests(unittest.IsolatedAsyncioTestCase):
             baselines = channel_baseline.load_channel_baselines(temp)
             self.assertEqual(baselines["https://www.youtube.com/@demo"]["metric"], "views")
             self.assertEqual(
-                baselines["https://www.youtube.com/@demo"]["baseline_median"], 10_000.0
+                baselines["https://www.youtube.com/@demo"]["baseline_median"], 25_000.0
             )
 
         # Bilibili channel scan filters flops and fresh videos too
@@ -459,7 +460,7 @@ class SilentAutoApproveAndInitialBackfillTests(unittest.TestCase):
                         "post_url": "https://www.tiktok.com/@quality.creator/video/p_flop",
                         "published_at": _iso(now - timedelta(days=9)),
                         "views": 2_000,
-                        "likes": 80,
+                        "likes": 12_000,
                         "caption": "Deep flop",
                     },
                     {
@@ -467,7 +468,7 @@ class SilentAutoApproveAndInitialBackfillTests(unittest.TestCase):
                         "post_url": "https://www.tiktok.com/@quality.creator/video/p_good_sample",
                         "published_at": _iso(now - timedelta(days=11)),
                         "views": 10_000,
-                        "likes": 800,
+                        "likes": 12_000,
                         "caption": "Qualifying sample",
                     },
                     {
@@ -475,7 +476,7 @@ class SilentAutoApproveAndInitialBackfillTests(unittest.TestCase):
                         "post_url": "https://www.tiktok.com/@quality.creator/video/p_good_dl",
                         "published_at": _iso(now - timedelta(days=14)),
                         "views": 15_000,
-                        "likes": 1_200,
+                        "likes": 15_000,
                         "caption": "Qualifying download",
                     },
                 ],
@@ -740,7 +741,7 @@ class SilentAutoApproveAndInitialBackfillTests(unittest.TestCase):
             },
         ]
         fresh, skipped, report = channel_baseline.select_channel_quality_candidates(
-            "tiktok", posts, history_ids=set(), now=now
+            "tiktok", posts, history_ids=set(), min_likes_floor=0, now=now
         )
         # Paid-boost ads did NOT inflate the organic median (8000, not 10000)
         self.assertEqual(report["baseline_median"], 8_000.0)
@@ -811,11 +812,11 @@ class SilentAutoApproveAndInitialBackfillTests(unittest.TestCase):
                 "published_at": _iso(now - timedelta(days=8)),
                 "caption": "Learn English pronunciation #english",
                 "kind": "video",
-                "views": 3_000,
-                "likes": 240,
-                "comments": 8,
-                "collects": 40,
-                "shares": 12,
+                "views": 30_000,
+                "likes": 10_500,
+                "comments": 80,
+                "collects": 400,
+                "shares": 120,
             },
             # 1 suspected paid-boost ads post -> disharmony_ads_suspect
             {
@@ -824,13 +825,13 @@ class SilentAutoApproveAndInitialBackfillTests(unittest.TestCase):
                 "published_at": _iso(now - timedelta(days=9)),
                 "caption": "Learn English course discount #english",
                 "kind": "video",
-                "views": 80_000,
-                "likes": 90,
+                "views": 800_000,
+                "likes": 900,
                 "comments": 0,
-                "collects": 5,
-                "shares": 2,
+                "collects": 50,
+                "shares": 20,
             },
-            # 6 strong organic mature posts: views 10K..15K (median = 12K, threshold = 9.6K)
+            # 6 strong organic mature posts: views 100K..150K (median = 120K, threshold = 96K)
             *[
                 {
                     "post_id": f"good_{i}",
@@ -838,11 +839,11 @@ class SilentAutoApproveAndInitialBackfillTests(unittest.TestCase):
                     "published_at": _iso(now - timedelta(days=10 + i * 2)),
                     "caption": f"Learn English daily lesson {i} #english",
                     "kind": "video",
-                    "views": 10_000 + i * 1_000,
-                    "likes": 900 + i * 90,
-                    "comments": 25 + i * 4,
-                    "collects": 180 + i * 20,
-                    "shares": 45 + i * 5,
+                    "views": 100_000 + i * 10_000,
+                    "likes": 12_000 + i * 1_000,
+                    "comments": 250 + i * 40,
+                    "collects": 1_800 + i * 200,
+                    "shares": 450 + i * 50,
                 }
                 for i in range(6)
             ],
@@ -1029,6 +1030,203 @@ class SilentAutoApproveAndInitialBackfillTests(unittest.TestCase):
             self.assertEqual(saved_bl["ads_suspect_count"], 1)
             self.assertIsNotNone(saved_bl["account_quality_score"])
             self.assertIsNotNone(saved_bl["account_tier"])
+            self.assertEqual(saved_bl["latest_post_at"], _iso(now - timedelta(days=2)))
+            self.assertEqual(saved_bl["latest_post_observed_at"], _iso(now))
+
+    def test_save_channel_baseline_records_latest_post_and_preserves_prior_median_when_all_fresh(
+        self,
+    ):
+        now = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+        mature_posts = [
+            {
+                "post_id": f"m{i}",
+                "url": f"https://www.tiktok.com/@freshguard/video/m{i}",
+                "published_at": _iso(now - timedelta(days=10 + i)),
+                "views": 10_000 + i * 1_000,
+                "likes": 800,
+                "comments": 20,
+            }
+            for i in range(5)
+        ]
+        only_fresh_posts = [
+            {
+                "post_id": "f1",
+                "url": "https://www.tiktok.com/@freshguard/video/f1",
+                "published_at": _iso(now - timedelta(hours=6)),
+                "views": 500,
+                "likes": 40,
+                "comments": 2,
+            }
+        ]
+        url = "https://www.tiktok.com/@freshguard"
+        with tempfile.TemporaryDirectory() as temp:
+            rep1 = channel_baseline.evaluate_channel_posts("tiktok", mature_posts, now=now)
+            self.assertEqual(rep1["latest_post_at"], _iso(now - timedelta(days=10)))
+            channel_baseline.save_channel_baseline(url, rep1, data_dir=temp)
+
+            rep2 = channel_baseline.evaluate_channel_posts("tiktok", only_fresh_posts, now=now)
+            self.assertFalse(rep2["baseline_available"])
+            self.assertEqual(rep2["latest_post_at"], _iso(now - timedelta(hours=6)))
+            channel_baseline.save_channel_baseline(url, rep2, data_dir=temp)
+
+            saved = channel_baseline.load_channel_baselines(temp)[url]
+            self.assertTrue(saved["baseline_available"])
+            self.assertEqual(saved["baseline_median"], rep1["baseline_median"])
+            self.assertEqual(saved["latest_post_at"], _iso(now - timedelta(hours=6)))
+            self.assertEqual(saved["latest_post_observed_at"], _iso(now))
+
+    def test_douyin_and_tiktok_default_10k_likes_floor_blocks_flops_while_youtube_untouched(self):
+        now = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+        dy_posts = [
+            {
+                "post_id": f"dy_{i}",
+                "url": f"https://www.douyin.com/video/dy_{i}",
+                "published_at": _iso(now - timedelta(days=7 + i)),
+                "likes": likes,
+            }
+            for i, likes in enumerate([3_000, 6_000, 9_500, 11_000, 25_000])
+        ]
+        # Douyin median=9500 (not distorted by floor), but default 10K floor blocks <10K posts
+        fresh_dy, skipped_dy, rep_dy = channel_baseline.select_channel_quality_candidates(
+            "douyin", dy_posts, history_ids=set(), now=now
+        )
+        self.assertEqual(rep_dy["min_likes_floor"], 10_000)
+        self.assertEqual(rep_dy["baseline_median"], 9_500.0)
+        self.assertEqual({p["post_id"] for p in fresh_dy}, {"dy_3", "dy_4"})
+        self.assertEqual(
+            {p["post_id"] for p in skipped_dy if p["skip_reason"] == "below_likes_floor"},
+            {"dy_0", "dy_1", "dy_2"},
+        )
+
+        # TikTok also enforces default 10K likes floor; missing likes is NOT falsely skipped
+        tt_posts = [
+            {
+                "post_id": "tt_low",
+                "url": "https://www.tiktok.com/@ch/video/tt_low",
+                "published_at": _iso(now - timedelta(days=8)),
+                "views": 80_000,
+                "likes": 4_500,
+            },
+            {
+                "post_id": "tt_ok",
+                "url": "https://www.tiktok.com/@ch/video/tt_ok",
+                "published_at": _iso(now - timedelta(days=9)),
+                "views": 90_000,
+                "likes": 12_500,
+            },
+            {
+                "post_id": "tt_null_likes",
+                "url": "https://www.tiktok.com/@ch/video/tt_null_likes",
+                "published_at": _iso(now - timedelta(days=10)),
+                "views": 100_000,
+            },
+        ]
+        fresh_tt, skipped_tt, rep_tt = channel_baseline.select_channel_quality_candidates(
+            "tiktok", tt_posts, history_ids=set(), now=now
+        )
+        self.assertEqual(rep_tt["min_likes_floor"], 10_000)
+        self.assertEqual({p["post_id"] for p in fresh_tt}, {"tt_ok", "tt_null_likes"})
+        self.assertEqual(
+            {p["post_id"] for p in skipped_tt if p["skip_reason"] == "below_likes_floor"},
+            {"tt_low"},
+        )
+
+        # YouTube long (>90s): >=20K views & >=500 likes; Shorts (<=90s): >=50K views & >=2K likes
+        yt_posts = [
+            {
+                "post_id": "yt_long_ok",
+                "url": "https://www.youtube.com/watch?v=yt_long_ok",
+                "published_at": _iso(now - timedelta(days=8)),
+                "views": 25_000,
+                "likes": 650,
+                "duration_sec": 600,
+            },
+            {
+                "post_id": "yt_long_low_views",
+                "url": "https://www.youtube.com/watch?v=yt_long_low_views",
+                "published_at": _iso(now - timedelta(days=9)),
+                "views": 18_000,
+                "likes": 700,
+                "duration_sec": 600,
+            },
+            {
+                "post_id": "yt_long_low_likes",
+                "url": "https://www.youtube.com/watch?v=yt_long_low_likes",
+                "published_at": _iso(now - timedelta(days=10)),
+                "views": 26_000,
+                "likes": 400,
+                "duration_sec": 600,
+            },
+            {
+                "post_id": "yt_short_flop",
+                "url": "https://www.youtube.com/shorts/yt_short_flop",
+                "published_at": _iso(now - timedelta(days=11)),
+                "views": 35_000,
+                "likes": 1_200,
+                "duration_sec": 45,
+            },
+            {
+                "post_id": "yt_short_ok",
+                "url": "https://www.youtube.com/shorts/yt_short_ok",
+                "published_at": _iso(now - timedelta(days=12)),
+                "views": 70_000,
+                "likes": 3_000,
+                "duration_sec": 45,
+            },
+        ]
+        fresh_yt, skipped_yt, rep_yt = channel_baseline.select_channel_quality_candidates(
+            "youtube", yt_posts, history_ids=set(), now=now
+        )
+        self.assertEqual(rep_yt["min_views_floor"], 20_000)
+        self.assertEqual(rep_yt["min_likes_floor"], 500)
+        self.assertEqual({p["post_id"] for p in fresh_yt}, {"yt_long_ok", "yt_short_ok"})
+        self.assertEqual(
+            {p["post_id"] for p in skipped_yt if p["skip_reason"] == "below_views_floor"},
+            {"yt_long_low_views", "yt_short_flop"},
+        )
+        self.assertEqual(
+            {p["post_id"] for p in skipped_yt if p["skip_reason"] == "below_likes_floor"},
+            {"yt_long_low_likes"},
+        )
+
+        # Bilibili: >=20K views & >=1K likes
+        bili_posts = [
+            {
+                "post_id": "BV_ok",
+                "url": "https://www.bilibili.com/video/BV_ok",
+                "published_at": _iso(now - timedelta(days=8)),
+                "views": 28_000,
+                "likes": 1_200,
+            },
+            {
+                "post_id": "BV_low_views",
+                "url": "https://www.bilibili.com/video/BV_low_views",
+                "published_at": _iso(now - timedelta(days=9)),
+                "views": 15_000,
+                "likes": 1_500,
+            },
+            {
+                "post_id": "BV_low_likes",
+                "url": "https://www.bilibili.com/video/BV_low_likes",
+                "published_at": _iso(now - timedelta(days=10)),
+                "views": 25_000,
+                "likes": 800,
+            },
+        ]
+        fresh_bi, skipped_bi, rep_bi = channel_baseline.select_channel_quality_candidates(
+            "bilibili", bili_posts, history_ids=set(), now=now
+        )
+        self.assertEqual(rep_bi["min_views_floor"], 20_000)
+        self.assertEqual(rep_bi["min_likes_floor"], 1_000)
+        self.assertEqual({p["post_id"] for p in fresh_bi}, {"BV_ok"})
+        self.assertEqual(
+            {p["post_id"] for p in skipped_bi if p["skip_reason"] == "below_views_floor"},
+            {"BV_low_views"},
+        )
+        self.assertEqual(
+            {p["post_id"] for p in skipped_bi if p["skip_reason"] == "below_likes_floor"},
+            {"BV_low_likes"},
+        )
 
 
 if __name__ == "__main__":

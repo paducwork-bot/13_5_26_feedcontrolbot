@@ -12,9 +12,11 @@ from pathlib import Path
 from feedcrawler import account_sample_warehouse, channel_baseline, warehouse
 from feedcrawler.intelligence.engagement import build_cohort_priors, evaluate_video_engagement
 from feedcrawler.intelligence.predownload_triage import (
+    apply_flop_video_prune,
     apply_low_value_prune,
     evaluate_channel_viral_breakout,
     fit_predownload_model,
+    plan_flop_video_prune,
     plan_low_value_prune,
     refresh_predownload_model_if_stale,
     triage_predownload_candidates,
@@ -73,6 +75,7 @@ class Tier1MultiSignalAndViralTests(unittest.TestCase):
             "tiktok",
             posts,
             now=now,
+            min_likes_floor=0,
             channel_tier="D",
             channel_topics=["education-english-learning"],
             data_dir=tempfile.gettempdir(),
@@ -155,6 +158,7 @@ class Tier1MultiSignalAndViralTests(unittest.TestCase):
                 "tiktok",
                 posts,
                 now=now,
+                min_likes_floor=0,
                 channel_tier="S",
                 channel_topics=["education-english-learning"],
                 data_dir=temp,
@@ -173,6 +177,7 @@ class Tier1MultiSignalAndViralTests(unittest.TestCase):
                 "tiktok",
                 posts,
                 now=now,
+                min_likes_floor=0,
                 channel_tier="A",
                 channel_topics=["music-pop"],
                 data_dir=temp,
@@ -185,6 +190,7 @@ class Tier1MultiSignalAndViralTests(unittest.TestCase):
                 "tiktok",
                 posts,
                 now=now,
+                min_likes_floor=0,
                 channel_tier="C",
                 channel_topics=["education-english-learning"],
                 data_dir=temp,
@@ -215,6 +221,7 @@ class Tier1MultiSignalAndViralTests(unittest.TestCase):
                 "tiktok",
                 posts,
                 now=now,
+                min_likes_floor=0,
                 channel_tier="S",
                 channel_topics=["education-english-learning"],
                 data_dir=temp,
@@ -339,10 +346,10 @@ class Tier2CaptionTriageTests(unittest.TestCase):
                         "post_url": "https://www.tiktok.com/@triage_demo/video/p_keep",
                         "published_at": _iso(now - timedelta(days=8)),
                         "caption": "Deep Python architecture lesson",
-                        "views": 12_000,
-                        "likes": 1_000,
-                        "saves": 220,
-                        "comments": 30,
+                        "views": 120_000,
+                        "likes": 12_000,
+                        "saves": 2_200,
+                        "comments": 300,
                         "duration_sec": 90,
                     },
                     {
@@ -350,10 +357,10 @@ class Tier2CaptionTriageTests(unittest.TestCase):
                         "post_url": "https://www.tiktok.com/@triage_demo/video/p_spam",
                         "published_at": _iso(now - timedelta(days=9)),
                         "caption": "Flash sale buy my course now",
-                        "views": 12_000,
-                        "likes": 950,
-                        "saves": 200,
-                        "comments": 25,
+                        "views": 120_000,
+                        "likes": 11_500,
+                        "saves": 2_000,
+                        "comments": 250,
                         "duration_sec": 60,
                     },
                 ],
@@ -768,6 +775,157 @@ class Tier3CalibrationAndSafePruneTests(unittest.TestCase):
         )
         self.assertTrue(rk_viral["viral_boost_applied"])
         self.assertGreater(rk_viral["selection_score"], rk_normal["selection_score"] + 4.0)
+
+    def test_flop_video_prune_protects_grade_a_high_nd_user_liked_fresh_and_youtube(self):
+        now = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+        with tempfile.TemporaryDirectory() as temp:
+            data_dir = Path(temp)
+            root = warehouse.init_warehouse(data_dir=data_dir)
+            reco_db = data_dir / "rub_reco.sqlite3"
+            rconn = sqlite3.connect(reco_db)
+            try:
+                rconn.execute(
+                    "CREATE TABLE viewer_interactions ("
+                    "video_key TEXT, liked INTEGER, saved INTEGER, replay_count INTEGER, "
+                    "max_watch_ratio REAL, watch_count INTEGER, last_reward REAL)"
+                )
+                rconn.execute(
+                    "INSERT INTO viewer_interactions VALUES "
+                    "('tiktok:user_liked_low', 1, 0, 0, 0.95, 1, 1.0)"
+                )
+                rconn.commit()
+            finally:
+                rconn.close()
+
+            def seed(
+                plat: str,
+                pid: str,
+                likes: int | None,
+                grade: str,
+                cs: float,
+                age_days: int,
+                *,
+                views: int | None = None,
+                duration_sec: float = 600.0,
+            ):
+                rel = f"videos/{plat}/{pid}"
+                bdir = root / rel
+                mdir = bdir / "media"
+                mdir.mkdir(parents=True, exist_ok=True)
+                vfile = mdir / "video.mp4"
+                vfile.write_bytes(b"mp4-bytes-" + pid.encode("utf-8"))
+                arel = f"{rel}/media/video.mp4"
+                sha = warehouse.checksum(vfile)
+                size = vfile.stat().st_size
+                vkey = f"{plat}:{pid}"
+                pub = _iso(now - timedelta(days=age_days))
+                manifest = {
+                    "video_key": vkey,
+                    "platform": plat,
+                    "post_id": pid,
+                    "source_status": "complete",
+                    "assets": [
+                        {"role": "video", "relpath": arel, "sha256": sha, "size_bytes": size}
+                    ],
+                }
+                (bdir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                with warehouse.connect_db(root) as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO videos (
+                          video_key, platform, post_id, bundle_relpath, account_handle,
+                          profile_url, post_url, title, source_status, has_video,
+                          duration_sec, views, likes, quality_grade, content_score,
+                          published_at, ingested_at, updated_at
+                        ) VALUES (
+                          ?, ?, ?, ?, 'demo', ?, ?, ?, 'complete', 1, ?, ?, ?, ?, ?, ?, ?, ?
+                        )
+                        """,
+                        (
+                            vkey,
+                            plat,
+                            pid,
+                            rel,
+                            f"https://www.{plat}.com/@demo",
+                            f"https://www.{plat}.com/@demo/video/{pid}",
+                            f"Title {pid}",
+                            duration_sec,
+                            views,
+                            likes,
+                            grade,
+                            cs,
+                            pub,
+                            pub,
+                            pub,
+                        ),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO assets (
+                          asset_id, video_key, role, relpath, sha256, size_bytes,
+                          media_type, verified_at
+                        ) VALUES (?, ?, 'video', ?, ?, ?, 'video/mp4', ?)
+                        """,
+                        (f"a:{vkey}", vkey, arel, sha, size, pub),
+                    )
+                return bdir
+
+            b_tt_flop = seed("tiktok", "tt_flop_b", 2_500, "B", 68.0, 10)
+            b_dy_flop = seed("douyin", "dy_flop_c", 4_000, "C", 58.0, 12)
+            b_yt_flop = seed(
+                "youtube", "yt_low", 400, "B", 72.0, 15, views=16_000, duration_sec=800
+            )
+            b_yt_short_flop = seed(
+                "youtube", "yt_short_low", 1_000, "B", 74.0, 15, views=30_000, duration_sec=35
+            )
+            b_bili_flop = seed(
+                "bilibili", "bili_low", 700, "B", 70.0, 12, views=25_000, duration_sec=500
+            )
+            b_yt_ok = seed("youtube", "yt_ok", 700, "B", 72.0, 15, views=25_000, duration_sec=900)
+            b_bili_ok = seed(
+                "bilibili", "bili_ok", 1_200, "B", 72.0, 12, views=25_000, duration_sec=500
+            )
+            b_grade_a = seed("tiktok", "tt_grade_a", 1_500, "A", 75.0, 10)
+            b_high_nd = seed("douyin", "dy_high_nd", 3_000, "B", 79.5, 10)
+            b_liked = seed("tiktok", "user_liked_low", 900, "C", 55.0, 10)
+            b_fresh = seed("tiktok", "tt_fresh", 400, "C", 55.0, 2)
+            b_ok_10k = seed("tiktok", "tt_hit", 15_000, "C", 55.0, 10)
+
+            plan = plan_flop_video_prune(data_dir=data_dir, reco_db_path=reco_db, now=now)
+            self.assertTrue(plan["ok"])
+            self.assertEqual(
+                {c["video_key"] for c in plan["candidates"]},
+                {
+                    "tiktok:tt_flop_b",
+                    "douyin:dy_flop_c",
+                    "youtube:yt_low",
+                    "youtube:yt_short_low",
+                    "bilibili:bili_low",
+                },
+            )
+            self.assertEqual(plan["protected_counts"]["high_quality_grade"], 1)
+            self.assertEqual(plan["protected_counts"]["high_content_score"], 1)
+            self.assertEqual(plan["protected_counts"]["user_engaged"], 1)
+            self.assertEqual(plan["protected_counts"]["too_fresh"], 1)
+
+            applied = apply_flop_video_prune(
+                data_dir=data_dir, reco_db_path=reco_db, apply=True, now=now
+            )
+            self.assertTrue(applied["applied"])
+            self.assertEqual(applied["pruned_count"], 5)
+            for pruned_dir in (b_tt_flop, b_dy_flop, b_yt_flop, b_yt_short_flop, b_bili_flop):
+                self.assertFalse((pruned_dir / "media").exists())
+                self.assertTrue((pruned_dir / "manifest.json").is_file())
+            for kept in (b_grade_a, b_high_nd, b_liked, b_fresh, b_ok_10k, b_yt_ok, b_bili_ok):
+                self.assertTrue((kept / "media" / "video.mp4").is_file())
+
+            # Warehouse verification stays 100% green AND pruned IDs stay in dedupe history
+            verify = warehouse.verify_warehouse(data_dir=data_dir)
+            self.assertTrue(verify["ok"], verify["errors"])
+            seen_ids = channel_baseline.load_warehouse_video_ids(data_dir)
+            self.assertIn("tiktok:tt_flop_b", seen_ids)
+            self.assertIn("youtube:yt_low", seen_ids)
+            self.assertIn("bilibili:bili_low", seen_ids)
 
 
 if __name__ == "__main__":

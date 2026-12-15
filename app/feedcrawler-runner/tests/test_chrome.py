@@ -1,6 +1,5 @@
 import importlib.util
 import os
-import signal
 import subprocess
 import tempfile
 import unittest
@@ -94,7 +93,7 @@ class ChromeLifecycleTest(unittest.TestCase):
         proc.terminate.assert_not_called()
         proc.kill.assert_not_called()
 
-    def test_terminate_browser_process_falls_back_to_sigterm_then_sigkill_on_timeout(self):
+    def test_terminate_browser_process_leaves_browser_running_on_timeout(self):
         proc = mock.MagicMock()
         proc.poll.return_value = None
         proc.args = [chrome.DEFAULT_CHROME_BIN, "--remote-debugging-port=9227"]
@@ -106,8 +105,8 @@ class ChromeLifecycleTest(unittest.TestCase):
         with mock.patch.object(chrome, "graceful_close_chrome_via_cdp", return_value=True):
             chrome.terminate_browser_process(proc)
 
-        proc.terminate.assert_called_once()
-        proc.kill.assert_called_once()
+        proc.terminate.assert_not_called()
+        proc.kill.assert_not_called()
 
     def test_close_chrome_profile_uses_cdp_first_and_never_kills_helpers(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -122,7 +121,7 @@ class ChromeLifecycleTest(unittest.TestCase):
                 mock.patch.object(chrome, "clean_stale_chrome_locks") as clean_locks,
                 mock.patch.object(chrome.os, "kill") as os_kill,
             ):
-                result = chrome.close_chrome_profile(profile_dir)
+                result = chrome.close_chrome_profile(profile_dir, fallback_ports=(9999,))
 
             self.assertTrue(result["ok"])
             self.assertEqual(result["method"], "cdp")
@@ -131,7 +130,7 @@ class ChromeLifecycleTest(unittest.TestCase):
             os_kill.assert_not_called()
             clean_locks.assert_called_once()
 
-    def test_close_chrome_profile_fallback_sends_sigterm_only_to_main_pid(self):
+    def test_close_chrome_profile_fails_safely_on_timeout(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             profile_dir = Path(temp_dir)
             main_procs = [{"pid": 6001, "command": "Chrome", "debug_port": 9222}]
@@ -147,9 +146,10 @@ class ChromeLifecycleTest(unittest.TestCase):
             ):
                 result = chrome.close_chrome_profile(profile_dir)
 
-            self.assertEqual(result["method"], "sigterm")
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["method"], "timeout")
             self.assertFalse(result["normalized_exit_type"])
-            os_kill.assert_called_once_with(6001, signal.SIGTERM)
+            os_kill.assert_not_called()
 
     def test_close_chrome_profile_uses_macos_appkit_before_sigterm_and_normalizes_sticky_crash(
         self,
@@ -333,7 +333,7 @@ class ChromeLifecycleTest(unittest.TestCase):
                 {"url": "https://www.tiktok.com/@demo"},
             )
 
-            # Concurrent process active on same port -> splits into separate window (newWindow: True)
+            # Concurrent processes use separate windows.
             fake_cdp.call.reset_mock()
             with mock.patch.object(chrome, "_has_other_process_chrome_lease", return_value=True):
                 chrome.open_cdp_tab(9222, "https://www.tiktok.com/@demo")

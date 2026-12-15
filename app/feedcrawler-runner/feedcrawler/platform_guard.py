@@ -26,10 +26,13 @@ from typing import Any
 from feedcrawler.chrome import (
     DEFAULT_CHROME_BIN,
     DEFAULT_RUNTIME_TEMP_DIR,
+    _has_other_process_chrome_lease,
     cleanup_runtime_profile,
     devtools_version_info,
     find_running_chrome_devtools,
     open_chrome,
+    register_chrome_lease,
+    release_chrome_lease,
     terminate_browser_process,
 )
 from feedcrawler.config import (
@@ -661,7 +664,16 @@ def shared_chrome_session(
     running = find_running_chrome_devtools(profile, fallback_ports=fallback_ports)
     if running is not None:
         existing_port, _ = running
-        yield {"port": existing_port, "reused": True, "owned": False}
+        lease_path = register_chrome_lease(
+            profile,
+            existing_port,
+            task=f"crawl:{key}",
+            launched_browser=False,
+        )
+        try:
+            yield {"port": existing_port, "reused": True, "owned": False}
+        finally:
+            release_chrome_lease(lease_path)
         return
 
     port = fallback_ports[0]
@@ -674,6 +686,12 @@ def shared_chrome_session(
         DEFAULT_RUNTIME_TEMP_DIR,
         runtime_profile_prefix=f"chrome_{key}_shared_",
     )
+    lease_path = register_chrome_lease(
+        profile,
+        port,
+        task=f"crawl:{key}",
+        launched_browser=True,
+    )
     try:
         deadline = time.monotonic() + max(1.0, wait_timeout)
         while time.monotonic() < deadline:
@@ -685,5 +703,7 @@ def shared_chrome_session(
             time.sleep(0.35)
         yield {"port": port, "reused": False, "owned": True}
     finally:
-        terminate_browser_process(proc, debug_port=port)
+        release_chrome_lease(lease_path)
+        if not _has_other_process_chrome_lease(port):
+            terminate_browser_process(proc, debug_port=port)
         cleanup_runtime_profile(runtime_profile, DEFAULT_RUNTIME_TEMP_DIR)

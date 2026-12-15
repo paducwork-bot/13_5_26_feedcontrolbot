@@ -1492,7 +1492,9 @@ async def _crawl_single_target_with_client(client, platform, profile_url, histor
         profile_url=profile_url,
         data_dir=output_base,
     )
-    if use_baseline and baseline_report.get("baseline_available"):
+    if use_baseline and (
+        baseline_report.get("baseline_available") or baseline_report.get("latest_post_at")
+    ):
         save_channel_baseline(profile_url, baseline_report, data_dir=output_base)
     print_ingestion_plan(
         platform,

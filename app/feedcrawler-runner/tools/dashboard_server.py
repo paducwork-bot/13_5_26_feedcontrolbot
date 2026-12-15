@@ -80,6 +80,9 @@ def _cache_get(key: str, max_age: float) -> tuple[bool, Any]:
 
 def _cache_set(key: str, value: Any) -> Any:
     with _CACHE_LOCK:
+        if key not in _TTL_CACHE and len(_TTL_CACHE) >= 32:
+            oldest = min(_TTL_CACHE, key=lambda k: _TTL_CACHE[k][0])
+            _TTL_CACHE.pop(oldest)
         _TTL_CACHE[key] = (time.monotonic(), value)
     return value
 
@@ -140,10 +143,9 @@ def rub_web_base_url() -> str:
 
 
 def rub_reco_db_path(data_dir: Path) -> Path:
-    override = os.environ.get("RUB_RECO_DB", "").strip()
-    if override:
-        return Path(override).expanduser()
-    return data_dir / "rub-web" / "rub_reco.sqlite3"
+    from feedcrawler.warehouse_reconcile import rub_reco_db_path as resolve_reco
+
+    return resolve_reco(warehouse_root(data_dir=data_dir))
 
 
 def now_text() -> str:
@@ -708,6 +710,58 @@ def fetch_viewer_profile_state(
         return _read_reco_db_fallback(data_dir, selected_user_id)
 
 
+def fetch_learning_shadow_state(
+    selected_user_id: str | None = None,
+    *,
+    lang: str = "all",
+    duration: str = "all",
+    review_terms: str = "",
+) -> dict[str, Any]:
+    """Fetch S1 read-only Shadow Learning Inspector & Supply Matrix from local rub-web."""
+    params: dict[str, str] = {"limit": "20"}
+    if selected_user_id and USER_ID_RE.match(selected_user_id):
+        params["userId"] = selected_user_id
+    if lang in {"en", "zh", "all"}:
+        params["lang"] = lang
+    if duration in {"all", "long", "short"}:
+        params["duration"] = duration
+    if review_terms.strip():
+        params["reviewTerms"] = review_terms.strip()[:600]
+    qs = urllib.parse.urlencode(params)
+    try:
+        payload = _rub_internal_request(
+            "GET", f"/api/internal/reco/learning-shadow?{qs}", timeout=2.5
+        )
+        if isinstance(payload, dict):
+            payload.setdefault("error", "")
+            return payload
+    except Exception as exc:
+        return {
+            "available": False,
+            "totalIndexed": 0,
+            "activeLanguage": lang,
+            "durationFilter": duration,
+            "reviewTermsUsed": [],
+            "learningProfiles": [],
+            "topMatches": [],
+            "supplyMatrix": [],
+            "supplyGapsVi": [],
+            "error": f"Shadow Learning tạm offline (rub-web chưa bật?): {safe_error_summary(exc)}",
+        }
+    return {
+        "available": False,
+        "totalIndexed": 0,
+        "activeLanguage": lang,
+        "durationFilter": duration,
+        "reviewTermsUsed": [],
+        "learningProfiles": [],
+        "topMatches": [],
+        "supplyMatrix": [],
+        "supplyGapsVi": [],
+        "error": "",
+    }
+
+
 def fetch_discovery_profile(data_dir: Path) -> dict[str, Any]:
     """Fetch existing Cloud Discovery Taste Profile and deterministic warehouse summary."""
     try:
@@ -831,8 +885,13 @@ def build_supply_vs_demand(
 
 def fetch_cloud_summary() -> dict:
     try:
-        snapshot = sync_cloud.fetch_cloud_snapshot(run_id="dashboard", timeout=8)
-        targets = list(snapshot.get("targets") or [])
+        targets = sync_cloud.api_request("GET", "/api/targets", timeout=8)
+        try:
+            count = sync_cloud.api_request("GET", "/api/history/summary", timeout=8)["count"]
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            count = len(sync_cloud.api_request("GET", "/api/history", timeout=8))
         by_platform: dict[str, int] = {}
         for target in targets:
             platform = str(target.get("platform") or "unknown")
@@ -840,7 +899,7 @@ def fetch_cloud_summary() -> dict:
         return {
             "ok": True,
             "targets": len(targets),
-            "history": len(snapshot.get("history_ids") or []),
+            "history": count,
             "by_platform": by_platform,
             "error": "",
         }
@@ -952,11 +1011,17 @@ def dashboard_state(
     selected_user_id: str | None = None,
     flash: str = "",
     force_refresh: bool = False,
+    shadow_lang: str = "all",
+    shadow_dur: str = "all",
+    shadow_terms: str = "",
+    full_state: bool = True,
 ) -> dict:
     data_dir = runner_data_dir()
-    wh_key = _warehouse_cache_key(data_dir)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        local_f = pool.submit(collect_local_runs, data_dir)
+    tab = active_tab if active_tab in {"viewer", "warehouse", "ops"} else "viewer"
+    need_warehouse = full_state or tab == "warehouse"
+    wh_key = _warehouse_cache_key(data_dir) if need_warehouse else ""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+        local_f = pool.submit(collect_local_runs, data_dir) if full_state or tab == "ops" else None
         cloud_f = pool.submit(
             _cached_call,
             "cloud:summary",
@@ -965,32 +1030,51 @@ def dashboard_state(
             force_refresh=force_refresh,
         )
         profile_f = pool.submit(chrome_profile_summary)
-        warehouse_f = pool.submit(
-            _cached_call,
-            wh_key,
-            _WAREHOUSE_CACHE_TTL_SEC,
-            lambda: collect_warehouse_profile(data_dir),
-            force_refresh=force_refresh,
+        warehouse_f = (
+            pool.submit(
+                _cached_call,
+                wh_key,
+                _WAREHOUSE_CACHE_TTL_SEC,
+                lambda: collect_warehouse_profile(data_dir),
+                force_refresh=force_refresh,
+            )
+            if need_warehouse
+            else None
         )
         viewer_f = pool.submit(
             fetch_viewer_profile_state, data_dir, selected_user_id=selected_user_id
         )
-        discovery_f = pool.submit(
-            _cached_call,
-            f"discovery:{data_dir}",
-            _CLOUD_CACHE_TTL_SEC,
-            lambda: fetch_discovery_profile(data_dir),
-            force_refresh=force_refresh,
+        shadow_f = (
+            pool.submit(
+                fetch_learning_shadow_state,
+                selected_user_id,
+                lang=shadow_lang,
+                duration=shadow_dur,
+                review_terms=shadow_terms,
+            )
+            if full_state or tab == "viewer"
+            else None
         )
-        local = local_f.result()
+        discovery_f = (
+            pool.submit(
+                _cached_call,
+                f"discovery:{data_dir}",
+                _CLOUD_CACHE_TTL_SEC,
+                lambda: fetch_discovery_profile(data_dir),
+                force_refresh=force_refresh,
+            )
+            if need_warehouse
+            else None
+        )
+        local = local_f.result() if local_f else {"runs": []}
         cloud = cloud_f.result()
         profile = profile_f.result()
-        warehouse_prof = warehouse_f.result()
+        warehouse_prof = warehouse_f.result() if warehouse_f else {}
         viewer = viewer_f.result()
-        discovery = discovery_f.result()
+        learning_shadow = shadow_f.result() if shadow_f else {}
+        discovery = discovery_f.result() if discovery_f else {}
     supply_demand = build_supply_vs_demand(warehouse_prof, viewer)
     latest_run = local["runs"][0] if local["runs"] else {}
-    tab = active_tab if active_tab in {"viewer", "warehouse", "ops"} else "viewer"
     return {
         "generated_at": now_text(),
         "data_dir": str(data_dir),
@@ -1002,6 +1086,12 @@ def dashboard_state(
         "profile": profile,
         "warehouse": warehouse_prof,
         "viewer": viewer,
+        "learning_shadow": learning_shadow,
+        "shadow_query": {
+            "lang": shadow_lang,
+            "dur": shadow_dur,
+            "terms": shadow_terms,
+        },
         "discovery": discovery,
         "supply_demand": supply_demand,
     }
@@ -1086,6 +1176,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         user_id = (params.get("user") or [""])[0].strip() or None
         flash = (params.get("flash") or [""])[0].strip()
         force_refresh = (params.get("refresh") or [""])[0] in {"1", "true"}
+        shadow_lang = (params.get("slang") or ["all"])[0].strip().lower()
+        if shadow_lang not in {"all", "en", "zh"}:
+            shadow_lang = "all"
+        shadow_dur = (params.get("sdur") or ["all"])[0].strip().lower()
+        if shadow_dur not in {"all", "long", "short"}:
+            shadow_dur = "all"
+        shadow_terms = (params.get("sterms") or [""])[0].strip()[:600]
 
         if parsed.path in {"/", "/index.html"}:
             nonce = secrets.token_urlsafe(16)
@@ -1093,9 +1190,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 render_dashboard(
                     dashboard_state(
                         active_tab=tab,
+                        full_state=False,
                         selected_user_id=user_id,
                         flash=flash,
                         force_refresh=force_refresh,
+                        shadow_lang=shadow_lang,
+                        shadow_dur=shadow_dur,
+                        shadow_terms=shadow_terms,
                     ),
                     csp_nonce=nonce,
                 ),
@@ -1108,6 +1209,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     active_tab=tab,
                     selected_user_id=user_id,
                     force_refresh=force_refresh,
+                    shadow_lang=shadow_lang,
+                    shadow_dur=shadow_dur,
+                    shadow_terms=shadow_terms,
                 )
             )
             return
@@ -1124,6 +1228,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "/api/viewer/profiles/activate",
             "/api/viewer/profiles/reset",
             "/api/viewer/profiles/delete",
+            "/api/viewer/learning-profiles",
             "/api/discovery/rebuild",
         }
         parsed = urllib.parse.urlsplit(self.path)
@@ -1151,10 +1256,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.redirect_to("/?tab=ops&flash=" + urllib.parse.quote("Đã mở Chrome profile."))
             return
         if parsed.path == "/api/profile/close":
-            close_chrome_profile()
-            self.redirect_to(
-                "/?tab=ops&flash=" + urllib.parse.quote("Đã đóng Chrome profile an toàn.")
+            closed = close_chrome_profile()
+            message = (
+                "Đã đóng Chrome profile an toàn."
+                if closed.get("ok")
+                else "Chrome đang bận hoặc chưa đóng được an toàn."
             )
+            self.redirect_to("/?tab=ops&flash=" + urllib.parse.quote(message))
             return
 
         if parsed.path == "/api/viewer/profiles/create":
@@ -1233,6 +1341,57 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 msg = f"Không xóa được hồ sơ: {safe_error_summary(exc)}"
             self.redirect_to(f"/?tab=viewer&flash={urllib.parse.quote(msg)}")
+            return
+
+        if parsed.path == "/api/viewer/learning-profiles":
+            uid = form.get("user_id", "").strip().lower() or "owner"
+            if not USER_ID_RE.match(uid):
+                self.redirect_to(
+                    "/?tab=viewer&flash=" + urllib.parse.quote("user_id không hợp lệ.")
+                )
+                return
+            allowed_states = {"weak", "average", "strong", "skip"}
+
+            def _skill(key: str) -> str:
+                val = form.get(key, "average").strip().lower()
+                return val if val in allowed_states else "average"
+
+            preferred = form.get("preferred_lang", "en").strip().lower()
+            profiles_payload: list[dict[str, Any]] = []
+            for code, default_cert in (("en", "IELTS"), ("zh", "HSK")):
+                if form.get(f"{code}_enabled", "") != "1":
+                    continue
+                cert = form.get(f"{code}_cert", default_cert).strip()[:32] or default_cert
+                level = form.get(f"{code}_level", "").strip()[:32]
+                if not level:
+                    continue
+                profiles_payload.append(
+                    {
+                        "code": code,
+                        "cert": cert,
+                        "level": level,
+                        "isPreferred": preferred == code,
+                        "skills": {
+                            "listening": _skill(f"{code}_listening"),
+                            "speaking": _skill(f"{code}_speaking"),
+                            "reading": _skill(f"{code}_reading"),
+                            "writing": _skill(f"{code}_writing"),
+                        },
+                        "notes": form.get(f"{code}_notes", "").strip()[:300],
+                    }
+                )
+            try:
+                _rub_internal_request(
+                    "POST",
+                    "/api/internal/reco/learning-profiles",
+                    {"userId": uid, "learningProfiles": profiles_payload},
+                )
+                msg = f"Đã lưu hồ sơ trình độ & 4 kỹ năng cho @{uid}."
+            except Exception as exc:
+                msg = f"Không lưu được hồ sơ trình độ: {safe_error_summary(exc)}"
+            self.redirect_to(
+                f"/?tab=viewer&user={urllib.parse.quote(uid)}&flash={urllib.parse.quote(msg)}"
+            )
             return
 
         if parsed.path == "/api/discovery/rebuild":

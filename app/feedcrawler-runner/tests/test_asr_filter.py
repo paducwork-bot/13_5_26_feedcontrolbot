@@ -18,7 +18,9 @@ from feedcrawler.asr_filter import (  # noqa: E402
     is_likely_whisper_hallucination,
     is_non_speech_sfx_cue,
     merge_vad_intervals_to_clip_timestamps,
+    refine_asr_segments_with_words,
     sanitize_asr_segments,
+    tighten_segments_with_vad,
 )
 from feedcrawler.subtitle_translate import build_subtitle_pack_for_video  # noqa: E402
 from feedcrawler.warehouse import (  # noqa: E402
@@ -32,6 +34,7 @@ from feedcrawler.warehouse import (  # noqa: E402
     init_warehouse,
     relpath_posix,
     segments_to_srt,
+    tighten_warehouse_subtitles,
     transcribe_pending,
     utc_now_iso,
     verify_warehouse,
@@ -508,6 +511,272 @@ class AsrFilterUnitTests(unittest.TestCase):
             target_langs=["de"],
         )
         self.assertEqual([c["text"] for c in pack_yt["cues"]], ["Willkommen im Weltraum."])
+
+    def test_refine_asr_segments_with_words_splits_pauses_and_snaps_onset(self) -> None:
+        raw_segments = [
+            {
+                "start": 0.0,
+                "end": 9.5,
+                "text": "Hello world. Welcome back",
+                "avg_logprob": -0.25,
+                "no_speech_prob": 0.02,
+                "words": [
+                    # First word artificially stretched across 1.8s of intro silence
+                    {"word": " Hello", "start": 0.0, "end": 2.1},
+                    {"word": " world.", "start": 2.15, "end": 2.7},
+                    # 2.3s silence pause between sentences -> must split into 2 cues!
+                    {"word": " Welcome", "start": 5.0, "end": 5.45},
+                    {"word": " back", "start": 5.5, "end": 5.95},
+                ],
+            }
+        ]
+        refined = refine_asr_segments_with_words(raw_segments, duration_sec=10.0)
+        self.assertEqual(len(refined), 2)
+        self.assertEqual(refined[0]["text"], "Hello world.")
+        # Stretched first word clamped to end - 0.50 = 1.60, minus 0.10 pre-roll = 1.50
+        self.assertAlmostEqual(refined[0]["start"], 1.5, places=2)
+        self.assertAlmostEqual(refined[0]["end"], 2.8, places=2)
+        self.assertEqual(refined[1]["text"], "Welcome back")
+        # 5.0 - 0.10 pre-roll = 4.90, leaving a real silent gap [2.80 .. 4.90]
+        self.assertAlmostEqual(refined[1]["start"], 4.9, places=2)
+        self.assertAlmostEqual(refined[1]["end"], 6.05, places=2)
+        self.assertEqual(refined[1]["avg_logprob"], -0.25)
+
+    def test_tighten_segments_with_vad_trims_silence_carryover_and_is_idempotent(self) -> None:
+        segs = [
+            {"start": 0.0, "end": 5.0, "text": "Câu một"},
+            # Carryover spillover of cue 1 ends at 5.20s, then 1.8s silence until speech at 7.00s
+            {"start": 5.0, "end": 12.0, "text": "Câu hai hiện sớm"},
+            # Pure leading silence before speech at 14.80s, and trailing silence after 16.50s
+            {"start": 12.0, "end": 18.0, "text": "Câu ba có khoảng lặng đầu đuôi"},
+            # Quiet cue missed by VAD -> MUST stay completely untouched
+            {"start": 18.0, "end": 20.0, "text": "Câu bốn thì thầm"},
+        ]
+        vad = [
+            {"start": 0.05, "end": 5.20},  # spills 0.20s into cue 2
+            {"start": 7.00, "end": 11.90},
+            {"start": 14.80, "end": 16.50},
+        ]
+        tightened, stats = tighten_segments_with_vad(segs, vad, duration_sec=21.0)
+        self.assertEqual(len(tightened), 4)
+        self.assertEqual(stats["adjusted_cues"], 2)
+        self.assertEqual(stats["lead_trimmed_cues"], 2)
+        self.assertEqual(stats["tail_trimmed_cues"], 1)
+
+        # Cue 1 untouched (speech fills [0.05..5.0])
+        self.assertEqual((tightened[0]["start"], tightened[0]["end"]), (0.0, 5.0))
+        # Cue 2 ignores 0.20s carryover spillover and snaps to 7.00 - 0.12 = 6.88
+        self.assertAlmostEqual(tightened[1]["start"], 6.88, places=2)
+        self.assertAlmostEqual(tightened[1]["end"], 12.0, places=2)
+        # Cue 3 trims both leading (14.80 - 0.12 = 14.68) and trailing (16.50 + 0.18 = 16.68)
+        self.assertAlmostEqual(tightened[2]["start"], 14.68, places=2)
+        self.assertAlmostEqual(tightened[2]["end"], 16.68, places=2)
+        # Cue 4 untouched
+        self.assertEqual((tightened[3]["start"], tightened[3]["end"]), (18.0, 20.0))
+
+        # Second pass must be 100% idempotent
+        tightened2, stats2 = tighten_segments_with_vad(tightened, vad, duration_sec=21.0)
+        self.assertEqual(stats2["adjusted_cues"], 0)
+        self.assertEqual(tightened2, tightened)
+
+    def test_tighten_warehouse_subtitles_preserves_translations_glosses_and_skips_music(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            wh = Path(temp) / "warehouse"
+            root = init_warehouse(warehouse_dir=wh)
+            now = utc_now_iso()
+
+            # Bundle 1: Douyin ASR + sub_pack.json with translations, pinyin & glosses
+            b1 = root / "videos" / "douyin" / "2001"
+            (b1 / "media").mkdir(parents=True, exist_ok=True)
+            (b1 / "transcripts").mkdir(parents=True, exist_ok=True)
+            v1 = b1 / "media" / "video.mp4"
+            v1.write_bytes(b"mp4-speech")
+            asr_segs = [
+                {"start": 0.0, "end": 4.0, "text": "第一句话"},
+                {"start": 4.0, "end": 10.0, "text": "第二句话等很久"},
+            ]
+            srt_path = b1 / "transcripts" / "asr_mlx_whisper.srt"
+            srt_sha, srt_size = _write_text_atomic(srt_path, segments_to_srt(asr_segs))
+            srt_rel = relpath_posix(root, srt_path)
+            aj_path = b1 / "transcripts" / "asr_mlx_whisper.json"
+            _write_json_atomic(aj_path, {"model": "test", "language": "zh", "segments": asr_segs})
+            pack_path = b1 / "transcripts" / "sub_pack.json"
+            pack_obj = {
+                "schema_version": "onlydict.subtitle_pack.v1",
+                "video_key": "douyin:2001",
+                "source_relpath": srt_rel,
+                "source_sha256": srt_sha,
+                "source_language": "zh",
+                "needs_transliteration": True,
+                "transliteration_kind": "pinyin",
+                "cues": [
+                    {
+                        "id": "c0",
+                        "start": 0.0,
+                        "end": 4.0,
+                        "text": "第一句话",
+                        "sourceTransliteration": "Dì yī jù huà",
+                    },
+                    {
+                        "id": "c1",
+                        "start": 4.0,
+                        "end": 10.0,
+                        "text": "第二句话等很久",
+                        "sourceTransliteration": "Dì èr jù huà děng hěn jiǔ",
+                    },
+                ],
+                "translations": {
+                    "vi": {
+                        "provider": "test",
+                        "cues": ["Câu thứ nhất", "Câu thứ hai chờ rất lâu"],
+                        "glosses": [
+                            [{"s": "第一", "m": "thứ nhất"}],
+                            [{"s": "很久", "m": "rất lâu"}],
+                        ],
+                    }
+                },
+            }
+            p_sha, p_size = _write_text_atomic(
+                pack_path, json.dumps(pack_obj, ensure_ascii=False) + "\n"
+            )
+            m1 = {
+                "schema_version": "1",
+                "video_key": "douyin:2001",
+                "platform": "douyin",
+                "post_id": "2001",
+                "bundle_relpath": "videos/douyin/2001",
+                "source_status": "complete",
+                "audio_type": "speech",
+                "media_probe": {
+                    "ok": True,
+                    "has_video": True,
+                    "has_audio": True,
+                    "duration_sec": 12.0,
+                },
+                "assets": [
+                    {
+                        "role": "video",
+                        "relpath": relpath_posix(root, v1),
+                        "sha256": checksum(v1),
+                        "size_bytes": v1.stat().st_size,
+                        "media_type": "video/mp4",
+                        "verified_at": now,
+                    },
+                    {
+                        "role": "subtitle",
+                        "relpath": srt_rel,
+                        "sha256": srt_sha,
+                        "size_bytes": srt_size,
+                        "media_type": "application/x-subrip",
+                        "verified_at": now,
+                    },
+                    {
+                        "role": "transcript",
+                        "relpath": relpath_posix(root, aj_path),
+                        "sha256": checksum(aj_path),
+                        "size_bytes": aj_path.stat().st_size,
+                        "media_type": "application/json",
+                        "verified_at": now,
+                    },
+                    {
+                        "role": "subtitle_pack",
+                        "relpath": relpath_posix(root, pack_path),
+                        "sha256": p_sha,
+                        "size_bytes": p_size,
+                        "media_type": "application/json",
+                        "verified_at": now,
+                    },
+                ],
+                "transcripts": [],
+                "ingested_at": now,
+                "updated_at": now,
+            }
+            _write_json_atomic(b1 / "manifest.json", m1)
+
+            # Bundle 2: Music-only with lyrics -> must be skipped
+            b2 = root / "videos" / "tiktok" / "2002"
+            (b2 / "media").mkdir(parents=True, exist_ok=True)
+            (b2 / "transcripts").mkdir(parents=True, exist_ok=True)
+            v2 = b2 / "media" / "video.mp4"
+            v2.write_bytes(b"mp4-music")
+            m2 = {
+                "schema_version": "1",
+                "video_key": "tiktok:2002",
+                "platform": "tiktok",
+                "post_id": "2002",
+                "bundle_relpath": "videos/tiktok/2002",
+                "source_status": "complete",
+                "audio_type": "music_only",
+                "lyrics_status": "verified",
+                "media_probe": {
+                    "ok": True,
+                    "has_video": True,
+                    "has_audio": True,
+                    "duration_sec": 12.0,
+                },
+                "assets": [
+                    {
+                        "role": "video",
+                        "relpath": relpath_posix(root, v2),
+                        "sha256": checksum(v2),
+                        "size_bytes": v2.stat().st_size,
+                        "media_type": "video/mp4",
+                        "verified_at": now,
+                    }
+                ],
+                "transcripts": [],
+                "ingested_at": now,
+                "updated_at": now,
+            }
+            _write_json_atomic(b2 / "manifest.json", m2)
+
+            with connect_db(root) as conn:
+                _sync_manifest_to_db(conn, root, m1)
+                _sync_manifest_to_db(conn, root, m2)
+                conn.commit()
+
+            def fake_vad(_audio_path: Path):
+                return (
+                    [{"start": 0.1, "end": 3.8}, {"start": 6.5, "end": 9.1}],
+                    {"vad_applied": True, "audio_duration_sec": 12.0},
+                )
+
+            res = tighten_warehouse_subtitles(warehouse_dir=wh, vad_fn=fake_vad, dry_run=False)
+            self.assertEqual(res["videos_updated"], 1)
+            self.assertEqual(res["asr_updated"], 1)
+            self.assertEqual(res["sub_packs_updated"], 1)
+            self.assertEqual(res["skipped_music_or_silent"], 1)
+            self.assertTrue(verify_warehouse(warehouse_dir=wh)["ok"])
+
+            updated_pack = json.loads(pack_path.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(updated_pack["cues"][1]["start"], 6.38, places=2)
+            self.assertAlmostEqual(updated_pack["cues"][1]["end"], 9.28, places=2)
+            # Translations, pinyin, and glosses must be 100% preserved
+            self.assertEqual(
+                updated_pack["cues"][1]["sourceTransliteration"], "Dì èr jù huà děng hěn jiǔ"
+            )
+            self.assertEqual(
+                updated_pack["translations"]["vi"]["cues"],
+                ["Câu thứ nhất", "Câu thứ hai chờ rất lâu"],
+            )
+            self.assertEqual(
+                updated_pack["translations"]["vi"]["glosses"],
+                [[{"s": "第一", "m": "thứ nhất"}], [{"s": "很久", "m": "rất lâu"}]],
+            )
+            self.assertEqual(updated_pack["source_sha256"], checksum(srt_path))
+            self.assertTrue((b1 / "transcripts" / "sub_translated_vi.vtt").is_file())
+
+            # Second pass skips already-tightened bundle; --force is also 100% idempotent
+            res2 = tighten_warehouse_subtitles(warehouse_dir=wh, vad_fn=fake_vad, dry_run=False)
+            self.assertEqual(res2["videos_updated"], 0)
+            self.assertEqual(res2["skipped_already_done"], 1)
+            res3 = tighten_warehouse_subtitles(
+                warehouse_dir=wh, vad_fn=fake_vad, dry_run=False, force=True
+            )
+            self.assertEqual(res3["videos_updated"], 0)
+            self.assertEqual(res3["cues_adjusted"], 0)
 
 
 if __name__ == "__main__":

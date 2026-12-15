@@ -66,6 +66,403 @@ def _render_affinity_bars(items: list[dict[str, Any]], empty_text: str = "Chưa 
     return "\n".join(rows)
 
 
+def _render_skill_select(name: str, current: str) -> str:
+    opts = [
+        ("weak", "Yếu"),
+        ("average", "TB"),
+        ("strong", "Mạnh"),
+        ("skip", "Không học"),
+    ]
+    rendered = []
+    for val, label in opts:
+        sel = " selected" if current == val else ""
+        rendered.append(f'<option value="{val}"{sel}>{label}</option>')
+    return f'<select name="{esc(name)}">{"".join(rendered)}</select>'
+
+
+def _render_shadow_learning_section(
+    state: dict[str, Any], selected_uid: str, csrf_token: str
+) -> str:
+    shadow = state.get("learning_shadow") or {}
+    sq = state.get("shadow_query") or {}
+    slang = str(sq.get("lang") or shadow.get("activeLanguage") or "all")
+    sdur = str(sq.get("dur") or shadow.get("durationFilter") or "all")
+    sterms = str(sq.get("terms") or "")
+
+    lp_list = shadow.get("learningProfiles") or []
+    lp_by_code = {str(p.get("code")): p for p in lp_list if isinstance(p, dict)}
+    pref_code = next(
+        (str(p.get("code")) for p in lp_list if isinstance(p, dict) and p.get("isPreferred")),
+        "en",
+    )
+
+    en_lp = lp_by_code.get("en") or {}
+    zh_lp = lp_by_code.get("zh") or {}
+    en_skills = en_lp.get("skills") or {}
+    zh_skills = zh_lp.get("skills") or {}
+
+    status_html = ""
+    if shadow.get("error"):
+        status_html = f'<div class="callout warn">{esc(shadow["error"])}</div>'
+
+    gap_items = shadow.get("supplyGapsVi") or []
+    gaps_html = ""
+    if gap_items:
+        gap_lis = "".join(f"<li>{esc(g)}</li>" for g in gap_items)
+        gaps_html = (
+            '<div class="callout warn" style="margin-top:10px;">'
+            f"<strong>Lỗ hổng nguồn cung so với mục tiêu học:</strong><ul>{gap_lis}</ul></div>"
+        )
+
+    match_rows = []
+    for item in shadow.get("topMatches") or []:
+        dur_sec = item.get("durationSec")
+        dur_txt = f"{int(round(float(dur_sec)))}s" if dur_sec else "-"
+        if dur_sec and float(dur_sec) >= 60:
+            dur_txt = f"{float(dur_sec) / 60.0:.1f}p"
+        matched_terms = item.get("matchedTerms") or []
+        terms_txt = ", ".join(f"{t.get('term')}×{t.get('count')}" for t in matched_terms[:5])
+        patterns_txt = ", ".join(
+            str(p.get("id", "")).split(":")[-1] for p in (item.get("matchedPatterns") or [])[:3]
+        )
+        hints_txt = " · ".join(item.get("skillHintsVi") or [])
+        cloze_badge = (
+            render_badge("Cloze OK", "good")
+            if item.get("clozeEligible")
+            else render_badge("Skip", "neutral")
+        )
+        band_badge = render_badge(
+            f"{item.get('language', '').upper()} {item.get('bandCode')}",
+            "info" if item.get("language") == "en" else "accent",
+        )
+        conf_pct = int(round(float(item.get("profilerConfidence") or 0) * 100))
+        util_txt = _fmt_score(item.get("learningUtility"), signed=False)
+        lvl_txt = _fmt_score(item.get("levelFit"), signed=False)
+        rev_txt = _fmt_score(item.get("reviewOverlap"), signed=False)
+        sk_txt = _fmt_score(item.get("skillFit"), signed=False)
+        match_rows.append(
+            f"""
+            <tr>
+              <td class="mono">{esc(item.get("rank"))}</td>
+              <td>
+                <div class="cell-title">{esc(item.get("title"))}</div>
+                <div class="muted small">
+                  @{esc(item.get("creator"))} · {esc(item.get("platform"))} · {esc(dur_txt)}
+                  ({esc(item.get("durationTier"))}) · {esc(item.get("archetypeHint"))}
+                </div>
+              </td>
+              <td>
+                {band_badge}
+                <div class="muted small mono">
+                  {esc(item.get("speechRateSpm"))} {esc(item.get("speechRateUnit"))}
+                </div>
+              </td>
+              <td class="mono small">{esc(conf_pct)}%</td>
+              <td class="mono strong pos">{esc(util_txt)}</td>
+              <td class="mono">{esc(lvl_txt)}</td>
+              <td>
+                <div class="mono">{esc(rev_txt)}</div>
+                <div class="muted small">{esc(terms_txt or patterns_txt or "—")}</div>
+              </td>
+              <td>
+                <div class="mono">{esc(sk_txt)}</div>
+                <div class="muted small">{esc(hints_txt or "—")}</div>
+              </td>
+              <td>{cloze_badge}</td>
+            </tr>
+            """
+        )
+
+    supply_blocks = []
+    for sup in shadow.get("supplyMatrix") or []:
+        lang_code = str(sup.get("language") or "")
+        lang_title = "Tiếng Anh (CEFR)" if lang_code == "en" else "Tiếng Trung (HSK)"
+        arch = sup.get("archetypes") or {}
+        band_rows = []
+        for b in sup.get("bands") or []:
+            band_rows.append(
+                f"""
+                <tr>
+                  <td class="mono strong">{esc(b.get("bandCode"))}</td>
+                  <td class="mono">{esc(b.get("total"))}</td>
+                  <td class="mono">{esc(b.get("micro"))}</td>
+                  <td class="mono">{esc(b.get("short"))}</td>
+                  <td class="mono">{esc(b.get("medium"))}</td>
+                  <td class="mono strong">{esc(b.get("long"))}</td>
+                  <td class="mono">{esc(b.get("clozeEligible"))}</td>
+                </tr>
+                """
+            )
+        supply_blocks.append(
+            f"""
+            <div class="subpanel">
+              <div class="row">
+                <h3>{esc(lang_title)} — {esc(sup.get("total"))} video</h3>
+                <span class="muted small">
+                  Dài ≥3p: <strong>{esc(sup.get("longCount"))}</strong> ·
+                  Cloze OK: <strong>{esc(sup.get("clozeEligible"))}</strong>
+                </span>
+              </div>
+              <div class="muted small" style="margin:4px 0 8px;">
+                Vai trò: Học sâu {esc(arch.get("pure_study", 0))} ·
+                Edutainment {esc(arch.get("stealth_learning", 0))} ·
+                Động lực {esc(arch.get("motivation_bridge", 0))} ·
+                Xả não {esc(arch.get("pure_relief", 0))}
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Bậc</th><th>Tổng</th><th>&lt;30s</th><th>30-90s</th>
+                      <th>1.5-3p</th><th>Dài ≥3p</th><th>Cloze</th>
+                    </tr>
+                  </thead>
+                  <tbody>{"".join(band_rows)}</tbody>
+                </table>
+              </div>
+            </div>
+            """
+        )
+
+    od_sync = shadow.get("onlydictSync") or {}
+    od_badge = ""
+    if od_sync:
+        if od_sync.get("linked"):
+            od_email = esc(od_sync.get("externalEmail") or "OnlyDict")
+            od_src = (
+                "tự nạp từ SRS OnlyDict"
+                if od_sync.get("reviewTermsSource") == "onlydict_cache"
+                else "từ nhập tay"
+            )
+            due_cnt = esc(od_sync.get("vocabDueCount", 0))
+            tot_cnt = esc(od_sync.get("vocabTotal", 0))
+            od_badge = (
+                f" · OnlyDict: <strong>{od_email}</strong> "
+                f"(SRS {due_cnt}/{tot_cnt} · "
+                f"streak {esc(od_sync.get('streakDays', 0))}d · {od_src})"
+            )
+        else:
+            od_mode = esc(od_sync.get("ssoMode") or "off")
+            od_badge = f" · OnlyDict SSO ({od_mode}): chưa liên kết hồ sơ này"
+
+    meta_line = (
+        f"Stage 7 {esc(shadow.get('profilerVersion') or 'n/a')} · "
+        f"{esc(shadow.get('totalIndexed', 0))} video EN/ZH · "
+        f"{esc(shadow.get('latencyMs', 0))}ms{od_badge}"
+    )
+    match_empty = (
+        '<tr><td colspan="9" class="muted">'
+        "Chưa có dữ liệu Shadow Learning — chạy <code>warehouse profile-scripts</code> "
+        "và bật rub-web.</td></tr>"
+    )
+    en_checked = "checked" if ("en" in lp_by_code or not lp_by_code) else ""
+    zh_checked = "checked" if ("zh" in lp_by_code or not lp_by_code) else ""
+    en_pref = "checked" if pref_code != "zh" else ""
+    zh_pref = "checked" if pref_code == "zh" else ""
+    en_lis = _render_skill_select("en_listening", str(en_skills.get("listening") or "average"))
+    en_spk = _render_skill_select("en_speaking", str(en_skills.get("speaking") or "average"))
+    en_rd = _render_skill_select("en_reading", str(en_skills.get("reading") or "strong"))
+    en_wr = _render_skill_select("en_writing", str(en_skills.get("writing") or "weak"))
+    zh_lis = _render_skill_select("zh_listening", str(zh_skills.get("listening") or "strong"))
+    zh_spk = _render_skill_select("zh_speaking", str(zh_skills.get("speaking") or "strong"))
+    zh_rd = _render_skill_select("zh_reading", str(zh_skills.get("reading") or "weak"))
+    zh_wr = _render_skill_select("zh_writing", str(zh_skills.get("writing") or "skip"))
+    en_cert_val = esc(en_lp.get("cert") or "IELTS")
+    en_lvl_val = esc(en_lp.get("level") or "6.5")
+    en_notes_val = esc(en_lp.get("notes") or "")
+    zh_cert_val = esc(zh_lp.get("cert") or "HSK")
+    zh_lvl_val = esc(zh_lp.get("level") or "4")
+    zh_notes_val = esc(zh_lp.get("notes") or "")
+    sel_all_l = "selected" if slang == "all" else ""
+    sel_en_l = "selected" if slang == "en" else ""
+    sel_zh_l = "selected" if slang == "zh" else ""
+    sel_all_d = "selected" if sdur == "all" else ""
+    sel_long_d = "selected" if sdur == "long" else ""
+    sel_short_d = "selected" if sdur == "short" else ""
+
+    return f"""
+    <section class="panel" style="margin-top:14px;">
+      <div class="row">
+        <h2>🎓 S1 Shadow Learning Inspector & Ma trận Cung–Cầu — @{esc(selected_uid)}</h2>
+        <span class="mono small muted">{meta_line}</span>
+      </div>
+      {status_html}
+
+      <div class="grid-2" style="margin-top:10px;">
+        <form method="post" action="/api/viewer/learning-profiles" class="subpanel stack">
+          <input type="hidden" name="csrf_token" value="{esc(csrf_token)}">
+          <input type="hidden" name="user_id" value="{esc(selected_uid)}">
+          <h3>Thiết lập nhanh Trình độ & 4 Kỹ năng (đồng bộ cùng Profile rub-web)</h3>
+          <div class="row small">
+            <label class="check-row">
+              <input type="checkbox" name="en_enabled" value="1" {en_checked}>
+              <strong>Tiếng Anh</strong>
+            </label>
+            <label class="small">
+              <input type="radio" name="preferred_lang" value="en" {en_pref}> Chính
+            </label>
+            <input name="en_cert" value="{en_cert_val}" style="width:82px;" placeholder="IELTS">
+            <input name="en_level" value="{en_lvl_val}" style="width:74px;" placeholder="6.5">
+          </div>
+          <div class="row small">
+            <span>Nghe {en_lis}</span>
+            <span>Nói {en_spk}</span>
+            <span>Đọc {en_rd}</span>
+            <span>Viết {en_wr}</span>
+          </div>
+          <input name="en_notes" value="{en_notes_val}"
+                 placeholder="Ghi chú Tiếng Anh (vd: mạnh reading, yếu writing)">
+
+          <div class="row small" style="margin-top:6px;">
+            <label class="check-row">
+              <input type="checkbox" name="zh_enabled" value="1" {zh_checked}>
+              <strong>Tiếng Trung</strong>
+            </label>
+            <label class="small">
+              <input type="radio" name="preferred_lang" value="zh" {zh_pref}> Chính
+            </label>
+            <input name="zh_cert" value="{zh_cert_val}" style="width:82px;" placeholder="HSK">
+            <input name="zh_level" value="{zh_lvl_val}" style="width:74px;" placeholder="4">
+          </div>
+          <div class="row small">
+            <span>Nghe {zh_lis}</span>
+            <span>Nói {zh_spk}</span>
+            <span>Đọc {zh_rd}</span>
+            <span>Viết {zh_wr}</span>
+          </div>
+          <input name="zh_notes" value="{zh_notes_val}"
+                 placeholder="Ghi chú Tiếng Trung (vd: mạnh nghe nói, yếu đọc, không học viết)">
+          <div>
+            <button type="submit" class="primary small">Lưu trình độ & tính lại Shadow</button>
+          </div>
+        </form>
+
+        <form method="get" action="/" class="subpanel stack">
+          <input type="hidden" name="tab" value="viewer">
+          <input type="hidden" name="user" value="{esc(selected_uid)}">
+          <h3>Bộ lọc & Giả lập Từ vựng Cần Ôn Tập (S1 Shadow Test)</h3>
+          <div class="row small">
+            <label class="field" style="flex:1;">
+              <span>Ngôn ngữ</span>
+              <select name="slang">
+                <option value="all" {sel_all_l}>Tất cả (EN + ZH)</option>
+                <option value="en" {sel_en_l}>Tiếng Anh (CEFR)</option>
+                <option value="zh" {sel_zh_l}>Tiếng Trung (HSK)</option>
+              </select>
+            </label>
+            <label class="field" style="flex:1;">
+              <span>Thời lượng</span>
+              <select name="sdur">
+                <option value="all" {sel_all_d}>Mọi thời lượng</option>
+                <option value="long" {sel_long_d}>Video dài (≥3 phút)</option>
+                <option value="short" {sel_short_d}>Video ngắn (&lt;3 phút)</option>
+              </select>
+            </label>
+          </div>
+          <label class="field">
+            <span>Từ vựng ôn tập giả lập (cách nhau bằng dấu phẩy)</span>
+            <input name="sterms" value="{esc(sterms)}"
+                   placeholder="vd: significant, algorithm, economy, 阅读, 经济, 发展">
+          </label>
+          <p class="muted small">
+            Kiểm chứng thực tế độ khớp trình độ, chuẩn hoá thời lượng <code>reviewOverlap</code> và
+            gợi ý kỹ năng trước khi nối OnlyDict ở S2.
+          </p>
+          <div><button type="submit" class="primary small">Chạy Shadow Scoring</button></div>
+        </form>
+      </div>
+
+      {gaps_html}
+
+      <div class="table-wrap" style="margin-top:12px;">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Video (Shadow Match)</th>
+              <th>Bậc & Tốc độ</th>
+              <th>Tin cậy</th>
+              <th>Utility</th>
+              <th>LevelFit</th>
+              <th>ReviewOverlap</th>
+              <th>SkillFit & Gợi ý</th>
+              <th>Cloze</th>
+            </tr>
+          </thead>
+          <tbody>
+            {"".join(match_rows) or match_empty}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="grid-2" style="margin-top:12px;">
+        {"".join(supply_blocks)}
+      </div>
+    </section>
+    """
+
+
+def _render_delivery_metrics(metrics: dict[str, Any]) -> str:
+    if not metrics:
+        return ""
+    total = metrics.get("total") or {}
+    shown = int(total.get("shown") or 0)
+    if not shown:
+        return '<div class="panel">Chưa có lượt hiển thị từ rub-reco-v3.2.</div>'
+
+    def row(label: str, group: dict[str, Any], duration: bool = False) -> str:
+        watched = int(group.get("watched") or 0)
+        visible = int(group.get("shown") or 0)
+        counts = [int(group.get(key) or 0) for key in ("skips", "complete", "study")]
+        cells = "".join(
+            f"<td>{count / watched:.1%}</td>" if watched else "<td>—</td>" for count in counts
+        )
+        return (
+            f"<tr><td>{esc(label)}</td><td>{'—' if duration else visible}</td>"
+            f"<td>{watched}</td>{cells}</tr>"
+        )
+
+    rows = [row("Tất cả", total)]
+    for key, labels in (
+        ("slots", {"exploit": "Đúng gu", "explore": "Khám phá", "fresh": "Mới", "relief": "Nghỉ"}),
+        ("modes", {"chill": "Thư giãn", "balanced": "Cân bằng", "focus": "Tập trung"}),
+        (
+            "durations",
+            {
+                "short": "Dưới 1 phút",
+                "medium": "1 đến dưới 3 phút",
+                "long": "Từ 3 phút",
+                "unknown": "Chưa rõ thời lượng",
+            },
+        ),
+    ):
+        for name, label in labels.items():
+            rows.append(row(label, (metrics.get(key) or {}).get(name, {}), key == "durations"))
+
+    cloze = metrics.get("cloze") or {}
+    submitted = int(cloze.get("submitted") or 0)
+    skipped = int(cloze.get("skipped") or 0)
+    slots = metrics.get("slots") or {}
+    warning = ""
+    if shown >= 50 and not (slots.get("explore") or {}).get("shown"):
+        warning = '<div class="callout warn">Không có lượt khám phá. Kiểm tra nhịp phân phối.</div>'
+    return f"""
+    <section class="panel">
+      <h2>Hiệu quả gợi ý · {shown} lượt hiển thị gần nhất</h2>
+      {warning}
+      <div class="table-wrap"><table>
+        <thead><tr><th>Nhóm</th><th>Đã hiện</th><th>Có dữ liệu xem</th><th>Lướt nhanh</th>
+        <th>Xem trọn một lần</th><th>Tương tác học</th></tr></thead>
+        <tbody>{"".join(rows)}</tbody>
+      </table></div>
+      <p class="muted small">Tối đa 200 thẻ. Tỷ lệ tính trên lần ghi nhận xem đầu tiên của mỗi thẻ.
+      Nhóm thời lượng chỉ gồm thẻ có dữ liệu xem.
+      Tương tác học gồm tua lại, dùng phụ đề hoặc giảm tốc.</p>
+      <p>Cloze · {submitted} phản hồi gần nhất · {submitted - skipped} đã làm · {skipped} bỏ qua</p>
+    </section>
+    """
+
+
 def _render_viewer_tab(state: dict[str, Any], csrf_token: str) -> str:
     viewer = state.get("viewer") or {}
     profiles = viewer.get("profiles") or []
@@ -256,10 +653,23 @@ def _render_viewer_tab(state: dict[str, Any], csrf_token: str) -> str:
 
     psych = inspect.get("psychology") or {}
     fatigue_pct = int(round(float(psych.get("cognitiveFatigue") or 0) * 100))
+    focus_score_val = psych.get("focusScore")
+    focus_zone_val = psych.get("focusZone") or psych.get("learningMode")
+    focus_lang_val = psych.get("focusLanguage")
+    ex_intensity_val = psych.get("exerciseIntensity")
+    focus_bits: list[str] = []
+    if focus_score_val is not None:
+        zone_txt = esc(str(focus_zone_val or ""))
+        lang_txt = f" · khóa {esc(str(focus_lang_val).upper())}" if focus_lang_val else ""
+        score_txt = esc(round(float(focus_score_val), 1))
+        focus_bits.append(f"Focus {score_txt}/100 ({zone_txt}{lang_txt})")
+    if ex_intensity_val is not None:
+        focus_bits.append(f"Bài tập {int(round(float(ex_intensity_val) * 100))}%")
+    focus_suffix = f" · {' · '.join(focus_bits)}" if focus_bits else ""
     phase_suffix = (
-        f" · Pha: {esc(psych.get('phaseLabel'))} (Tải não {fatigue_pct}%)"
+        f" · Pha: {esc(psych.get('phaseLabel'))} (Tải não {fatigue_pct}%){focus_suffix}"
         if psych.get("phaseLabel")
-        else ""
+        else focus_suffix
     )
     formula_line = (
         f"Công thức {esc(inspect.get('formulaVersion') or 'rub-reco-v2')}: "
@@ -300,6 +710,7 @@ def _render_viewer_tab(state: dict[str, Any], csrf_token: str) -> str:
       <code>rub-web</code> chỉ cập nhật hồ sơ này, <strong>không làm nhiễu Discovery</strong>.
     </div>
     {status_notice}
+    {_render_delivery_metrics(inspect.get("delivery") or {})}
 
     <section class="grid-2">
       <div class="panel">
@@ -424,6 +835,7 @@ def _render_viewer_tab(state: dict[str, Any], csrf_token: str) -> str:
         </table>
       </div>
     </section>
+    {_render_shadow_learning_section(state, selected_uid, csrf_token)}
     """
 
 

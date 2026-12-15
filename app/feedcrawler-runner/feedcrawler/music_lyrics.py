@@ -1798,12 +1798,26 @@ def _resolve_local_whisper_model(model: str) -> str:
 def _default_vocal_transcribe(vocals_wav: Path, model: str) -> dict[str, Any]:
     import mlx_whisper  # type: ignore[import-not-found]
 
+    from feedcrawler.asr_filter import refine_asr_segments_with_words
+
     resolved = _resolve_local_whisper_model(model)
-    return mlx_whisper.transcribe(
-        str(vocals_wav),
-        path_or_hf_repo=resolved,
-        condition_on_previous_text=False,
-    )
+    try:
+        result = mlx_whisper.transcribe(
+            str(vocals_wav),
+            path_or_hf_repo=resolved,
+            condition_on_previous_text=False,
+            word_timestamps=True,
+        )
+        if isinstance(result, dict) and isinstance(result.get("segments"), list):
+            result = dict(result)
+            result["segments"] = refine_asr_segments_with_words(result["segments"])
+        return result
+    except Exception:
+        return mlx_whisper.transcribe(
+            str(vocals_wav),
+            path_or_hf_repo=resolved,
+            condition_on_previous_text=False,
+        )
 
 
 def _bundle_has_music_caption_hint(bundle_dir: Path, title: str | None) -> bool:

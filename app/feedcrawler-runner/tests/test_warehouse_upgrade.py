@@ -131,6 +131,22 @@ class QualityDecisionTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "already_max")
 
+        # 1080p -> 1440p (2K) upgrades under default 1440p cap; 1080p -> 2160p is skipped
+        q1440 = {**q1080, "short_side": 1440, "long_side": 2560}
+        q2160 = {**q1080, "short_side": 2160, "long_side": 3840}
+        ok, reason = wu.should_replace_video(q1080, q1440)
+        self.assertTrue(ok)
+        self.assertIn("resolution_up", reason)
+
+        ok, reason = wu.should_replace_video(q1080, q2160)
+        self.assertFalse(ok)
+        self.assertIn("candidate_above_cap", reason)
+
+        # Existing 4K local file is never downgraded to 1440p
+        ok, reason = wu.should_replace_video(q2160, q1440)
+        self.assertFalse(ok)
+        self.assertIn("resolution_lower", reason)
+
     def test_api_stream_can_improve_skips_when_already_max(self):
         cur_1080 = {
             "short_side": 1080,
@@ -144,8 +160,18 @@ class QualityDecisionTests(unittest.TestCase):
         can, _ = wu.api_stream_can_improve(cur_1080, top_same)
         self.assertFalse(can)
 
+        top_2k = [{"short_side": 1440, "bitrate": 5_000_000, "size_bytes": 20_000_000}]
+        can, reason = wu.api_stream_can_improve(cur_1080, top_2k)
+        self.assertTrue(can)
+        self.assertIn("api_higher_res", reason)
+
+        # Default 1440p cap skips upgrading 1080p to 4K unless uncapped
         top_4k = [{"short_side": 2160, "bitrate": 8_000_000, "size_bytes": 30_000_000}]
         can, reason = wu.api_stream_can_improve(cur_1080, top_4k)
+        self.assertFalse(can)
+        self.assertIn("api_above_cap", reason)
+
+        can, reason = wu.api_stream_can_improve(cur_1080, top_4k, max_short_side=0)
         self.assertTrue(can)
         self.assertIn("api_higher_res", reason)
 

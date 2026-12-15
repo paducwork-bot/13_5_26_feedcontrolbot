@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import time
@@ -59,6 +60,14 @@ def pid_is_alive(pid: int) -> bool:
 def acquire_lock(lock_dir: Path, stale_without_pid_seconds: int = 60) -> bool:
     """Acquire an atomic directory lock with stale-PID and missing-PID recovery."""
     lock_dir.parent.mkdir(parents=True, exist_ok=True)
+    # A check followed by rename alone lets two stale-lock waiters move the
+    # winning process's new directory. Serialize only the short acquisition.
+    with lock_dir.with_name(lock_dir.name + ".guard").open("a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        return _try_acquire(lock_dir, stale_without_pid_seconds)
+
+
+def _try_acquire(lock_dir: Path, stale_without_pid_seconds: int) -> bool:
     pid_file = lock_dir / "pid"
     try:
         lock_dir.mkdir()
@@ -67,27 +76,21 @@ def acquire_lock(lock_dir: Path, stale_without_pid_seconds: int = 60) -> bool:
     except FileExistsError:
         pass
 
-    stale = False
-    if pid_file.exists():
+    try:
+        holder_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    except (FileNotFoundError, ValueError):
+        # A legacy wrapper may still be writing the PID.
         try:
-            holder_pid = int(pid_file.read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            holder_pid = 0
-        if not pid_is_alive(holder_pid):
-            stale = True
-    else:
-        try:
-            age = time.time() - lock_dir.stat().st_mtime
-            if age >= stale_without_pid_seconds:
-                stale = True
+            if time.time() - lock_dir.stat().st_mtime < stale_without_pid_seconds:
+                return False
         except OSError:
-            stale = False
-
-    if not stale:
+            return False
+    except OSError:
         return False
+    else:
+        if pid_is_alive(holder_pid):
+            return False
 
-    # Atomically move stale lock aside before removing so two racing waiters can
-    # never unlink a newly acquired winner's PID file.
     stale_dir = lock_dir.with_name(f"{lock_dir.name}.stale.{os.getpid()}.{time.time_ns()}")
     try:
         lock_dir.rename(stale_dir)
@@ -132,13 +135,18 @@ def runner_lock(
     *,
     stale_without_pid_seconds: int = 60,
     env_held_var: str = "FEEDCONTROL_LOCK_HELD",
+    wait_seconds: int = 0,
 ) -> Iterator[bool]:
     """Acquire the shared runner lock unless an outer launchd wrapper already holds it."""
     if os.environ.get(env_held_var, "").strip() == "1":
         yield True
         return
     target = lock_dir or DEFAULT_LOCK_PATH
+    deadline = time.monotonic() + wait_seconds
     acquired = acquire_lock(target, stale_without_pid_seconds=stale_without_pid_seconds)
+    while not acquired and (remaining := deadline - time.monotonic()) > 0:
+        time.sleep(min(15, remaining))
+        acquired = acquire_lock(target, stale_without_pid_seconds=stale_without_pid_seconds)
     try:
         yield acquired
     finally:

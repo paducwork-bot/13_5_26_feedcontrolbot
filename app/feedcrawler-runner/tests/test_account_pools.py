@@ -911,6 +911,27 @@ class AccountPoolsTest(unittest.TestCase):
         self.assertEqual(snap["account_id"], "12345")
         self.assertEqual(len(snap["posts"]), 1)
 
+    def test_busy_ml_skips_cleanup_and_enrichment_without_blocking_poll(self):
+        from feedcrawler import account_pools
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict("os.environ", {"FEEDCONTROL_ML_LOCK_HELD": "0"}),
+            patch.object(account_pools, "DEFAULT_ML_LOCK_PATH", Path(tmp) / "ml.lock") as lock,
+        ):
+            with account_pools.runner_lock(lock, env_held_var="FEEDCONTROL_ML_LOCK_HELD") as held:
+                self.assertTrue(held)
+                with patch("feedcrawler.warehouse.enrich_warehouse_videos") as enrich:
+                    self.assertEqual(
+                        account_pools._enrich_pool_videos(Path(tmp), ["youtube:a"]),
+                        {"skipped": "ml_lock_busy"},
+                    )
+                    enrich.assert_not_called()
+                self.assertEqual(
+                    account_pools.run_pool_maintenance(self.fail), {"skipped": "ml_lock_busy"}
+                )
+            self.assertEqual(account_pools.run_pool_maintenance(dict, ok=True), {"ok": True})
+
     def test_run_cycle_scopes_promotion_enrich_to_ingested_video_keys(self):
         from feedcrawler import account_pools
 
@@ -941,6 +962,7 @@ class AccountPoolsTest(unittest.TestCase):
                     account_pools, "sync_taste_profile_if_needed", return_value={"rebuilt": False}
                 ),
                 patch.object(account_pools, "process_recommendation_requests", return_value=[]),
+                patch.object(account_pools, "DEFAULT_ML_LOCK_PATH", data_dir / "ml.lock"),
                 patch("feedcrawler.warehouse.enrich_warehouse_videos", side_effect=fake_enrich),
             ):
                 report_instant = account_pools.run_cycle(

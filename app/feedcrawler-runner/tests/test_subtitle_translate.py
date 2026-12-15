@@ -51,6 +51,30 @@ Sam Altman said
         self.assertAlmostEqual(cues[0].start, 0.0, places=2)
         self.assertAlmostEqual(cues[0].end, 1.8, places=2)
 
+    def test_parse_youtube_rolling_vtt_tightens_early_start_safely(self) -> None:
+        raw_vtt = """WEBVTT
+Kind: captions
+Language: en
+
+00:00:03.000 --> 00:00:07.500 align:start position:0%
+<00:00:05.400><c>Hello</c><00:00:05.900><c> world</c>
+
+00:00:48.720 --> 00:00:50.210 align:start position:0%
+do <00:00:50.168><c>next?”</c>
+
+00:03:13.890 --> 00:03:15.680 align:start position:0%
+information.<00:03:14.992><c> It's</c><00:03:15.192><c> just</c>
+"""
+        cues = parse_subtitle_cues(raw_vtt)
+        self.assertEqual(len(cues), 3)
+        # Empty lead before <00:00:05.400> -> snaps to 5.40 - 0.12 = 5.28
+        self.assertAlmostEqual(cues[0].start, 5.28, places=2)
+        # Short unpunctuated lead "do" with 1.448s gap -> advances past dead air (~49.74)
+        self.assertGreater(cues[1].start, 49.5)
+        self.assertLess(cues[1].start, 49.95)
+        # Punctuated lead "information." -> preserved at 193.89 so word is never clipped
+        self.assertAlmostEqual(cues[2].start, 193.89, places=2)
+
     def test_script_detection_and_transliteration_kinds(self) -> None:
         self.assertEqual(detect_script_language("为何生命最终都会走向死亡"), "zh")
         self.assertEqual(detect_script_language("アーニャさんの母です"), "ja")
@@ -395,6 +419,22 @@ Sam Altman said
             self.assertEqual(res2["selected"], 0)
             self.assertEqual(res2["skipped_already_done"], 1)
 
+            vtt_file.unlink()
+            with connect_db(root) as conn:
+                conn.execute("DELETE FROM assets WHERE role='subtitle_pack'")
+            repaired = translate_warehouse_subtitles(
+                warehouse_dir=root,
+                target_langs=["vi"],
+                concurrency=1,
+                translate_fn=lambda *_: self.fail("repair must reuse existing translations"),
+            )
+            self.assertEqual(repaired["failed"], [])
+            self.assertTrue(vtt_file.is_file())
+            with connect_db(root) as conn:
+                self.assertIsNotNone(
+                    conn.execute("SELECT 1 FROM assets WHERE role='subtitle_pack'").fetchone()
+                )
+
     def test_build_webvtt_formats_timestamps(self) -> None:
         cues = parse_subtitle_cues("1\n00:01:02,340 --> 00:01:05,000\nHello\n")
         vtt = build_webvtt(cues, ["Xin chào"], "vi")
@@ -555,6 +595,107 @@ Sam Altman said
         self.assertTrue(changed)
         self.assertEqual(pack["source_language"], "zh-Hans")
         self.assertEqual(pack["cues"][0]["text"], "很显然刚才这段画面")
+
+    def test_backfills_only_missing_non_latin_pinyin_and_clears_bogus_latin_flag(self) -> None:
+        existing_zh_pack = {
+            "schema_version": SCHEMA_VERSION,
+            "video_key": "douyin:p1",
+            "source_relpath": "videos/douyin/p1/transcripts/asr_mlx_whisper.srt",
+            "source_sha256": "shap1",
+            "source_language": "zh",
+            "needs_transliteration": True,
+            "transliteration_kind": "pinyin",
+            "cues": [
+                {
+                    "id": "c0",
+                    "start": 0.0,
+                    "end": 2.0,
+                    "text": "你好",
+                    "sourceTransliteration": "Nǐ hǎo",
+                },
+                {"id": "c1", "start": 2.0, "end": 4.0, "text": "ADC"},
+                {"id": "c2", "start": 4.0, "end": 6.0, "text": "世界"},
+            ],
+            "translations": {
+                "vi": {
+                    "provider": "llm_batch",
+                    "generated_at": "2026-12-12T00:00:00Z",
+                    "cues": ["Xin chào", "ADC", "Thế giới"],
+                }
+            },
+        }
+        called_lines: list[list[str]] = []
+
+        def fake_translate(lines, sl, tl, want_rm):
+            called_lines.append(list(lines))
+            return ([f"[{tl}] {ln}" for ln in lines], [f"py({ln})" for ln in lines], "zh-CN")
+
+        pack, changed = build_subtitle_pack_for_video(
+            video_key="douyin:p1",
+            source_relpath="videos/douyin/p1/transcripts/asr_mlx_whisper.srt",
+            source_sha256="shap1",
+            raw_subtitle_text="",
+            source_language="zh",
+            target_langs=["vi"],
+            existing_pack=existing_zh_pack,
+            translate_fn=fake_translate,
+        )
+        self.assertTrue(changed)
+        # Only the missing Chinese cue "世界" is queried — not "你好" or pure-Latin "ADC"
+        self.assertEqual(called_lines, [["世界"]])
+        self.assertEqual(pack["cues"][0]["sourceTransliteration"], "Nǐ hǎo")
+        self.assertNotIn("sourceTransliteration", pack["cues"][1])
+        self.assertEqual(pack["cues"][2]["sourceTransliteration"], "py(世界)")
+        # Existing Vietnamese translations must be preserved untouched
+        self.assertEqual(pack["translations"]["vi"]["cues"], ["Xin chào", "ADC", "Thế giới"])
+
+        # Second call with all non-Latin cues having Pinyin must be a 0-API no-op (ignores "ADC")
+        called_lines.clear()
+        _, changed2 = build_subtitle_pack_for_video(
+            video_key="douyin:p1",
+            source_relpath="videos/douyin/p1/transcripts/asr_mlx_whisper.srt",
+            source_sha256="shap1",
+            raw_subtitle_text="",
+            source_language="zh",
+            target_langs=["vi"],
+            existing_pack=pack,
+            translate_fn=fake_translate,
+        )
+        self.assertFalse(changed2)
+        self.assertEqual(called_lines, [])
+
+        # Pure-English pack wrongly flagged needs_transliteration=True gets cleared with 0 API calls
+        bogus_en_pack = {
+            "schema_version": SCHEMA_VERSION,
+            "video_key": "tiktok:en1",
+            "source_relpath": "videos/tiktok/en1/transcripts/asr_mlx_whisper.srt",
+            "source_sha256": "shaen1",
+            "source_language": "en",
+            "needs_transliteration": True,
+            "transliteration_kind": "transliteration",
+            "cues": [{"id": "c0", "start": 0.0, "end": 2.0, "text": "Hello world"}],
+            "translations": {
+                "vi": {
+                    "provider": "llm_batch",
+                    "generated_at": "2026-12-12T00:00:00Z",
+                    "cues": ["Xin chào thế giới"],
+                }
+            },
+        }
+        fixed_en, en_changed = build_subtitle_pack_for_video(
+            video_key="tiktok:en1",
+            source_relpath="videos/tiktok/en1/transcripts/asr_mlx_whisper.srt",
+            source_sha256="shaen1",
+            raw_subtitle_text="",
+            source_language="en",
+            target_langs=["vi"],
+            existing_pack=bogus_en_pack,
+            translate_fn=fake_translate,
+        )
+        self.assertTrue(en_changed)
+        self.assertFalse(fixed_en["needs_transliteration"])
+        self.assertIsNone(fixed_en["transliteration_kind"])
+        self.assertEqual(called_lines, [])
 
 
 if __name__ == "__main__":

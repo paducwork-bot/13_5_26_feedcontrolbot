@@ -953,6 +953,8 @@ def backfill_channel_to_warehouse(
         "viral_breakout_count": report.get("viral_breakout_count", 0),
         "save_rescue_count": report.get("save_rescue_count", 0),
         "skipped_below_baseline": report.get("below_baseline_count", 0),
+        "skipped_below_likes_floor": report.get("below_likes_floor_count", 0),
+        "skipped_below_views_floor": report.get("below_views_floor_count", 0),
         "skipped_ads_suspect": report.get("ads_suspect_count", 0),
         "skipped_clickbait": report.get("clickbait_skipped_count", 0),
         "skipped_short_low_depth": report.get("short_low_depth_count", 0),

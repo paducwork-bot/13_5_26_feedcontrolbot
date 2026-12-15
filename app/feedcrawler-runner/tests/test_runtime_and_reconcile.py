@@ -29,6 +29,20 @@ class RuntimeHelpersTest(unittest.TestCase):
         self.assertIn("?<redacted>", summary)
         self.assertIn("Authorization: <redacted>", summary)
 
+    def test_concurrent_stale_lock_waiters_have_one_winner(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "test.lock"
+            lock.mkdir()
+            (lock / "pid").write_text("")
+            self.assertFalse(runtime.acquire_lock(lock))
+            (lock / "pid").write_text("99999999")
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                wins = list(pool.map(runtime.acquire_lock, [lock] * 16))
+            self.assertEqual(sum(wins), 1)
+            runtime.release_lock(lock)
+
     def test_acquire_lock_recovers_stale_missing_pid_and_respects_held_env(self):
         with tempfile.TemporaryDirectory() as tmp:
             lock_dir = Path(tmp) / "feedcrawler-runner.lock"
@@ -170,6 +184,46 @@ class WarehouseConcurrencyAndReconcileTest(unittest.TestCase):
             self.assertEqual(rows["tiktok:101"], ("verified_manifest", [1001, 1002]))
             self.assertEqual(rows["tiktok:102"], ("verified_manifest", [2001]))
             self.assertEqual(rows["tiktok:103"], ("warehouse_v2", [301]))
+            with warehouse.connect_db(wh_dir) as conn:
+                stale = dict(
+                    conn.execute("SELECT * FROM videos WHERE video_key='tiktok:101'").fetchone()
+                )
+                stale["telegram_replicas"] = [
+                    {"telegram_message_ids": [1001, 1002], "fidelity": "unverified"}
+                ]
+                warehouse._sync_manifest_to_db(conn, wh_dir, stale)
+                self.assertEqual(
+                    [
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT fidelity FROM telegram_replicas WHERE video_key='tiktok:101'"
+                        )
+                    ],
+                    ["verified_manifest"],
+                )
+
+    def test_custom_backup_and_missing_reco(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            warehouse.init_warehouse(data_dir=tmp)
+            db = Path(tmp) / "custom.sqlite3"
+            with mock.patch.dict(os.environ, {"RUB_RECO_DB": str(db)}):
+                result = warehouse_reconcile.backup_sqlite_databases(data_dir=tmp)
+                self.assertEqual(result["missing"], ["rub_reco.sqlite3"])
+                conn = sqlite3.connect(db)
+                conn.execute("CREATE TABLE demo (x)")
+                conn.close()
+                result = warehouse_reconcile.backup_sqlite_databases(data_dir=tmp)
+                self.assertEqual(result["missing"], [])
+                self.assertEqual(len(result["databases"]), 2)
+                complete = Path(result["snapshot_dir"])
+                db.rename(db.with_suffix(".offline"))
+                for _ in range(2):
+                    incomplete = warehouse_reconcile.backup_sqlite_databases(
+                        data_dir=tmp, keep_last=1
+                    )
+                    self.assertEqual(incomplete["missing"], ["rub_reco.sqlite3"])
+                self.assertTrue((complete / "rub_reco.sqlite3").is_file())
+                self.assertEqual(incomplete["retained_snapshots"], 1)
 
     def test_backup_sqlite_databases_creates_verified_snapshots_and_rotates(self):
         with tempfile.TemporaryDirectory() as tmp:

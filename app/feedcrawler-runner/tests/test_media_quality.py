@@ -169,6 +169,82 @@ class MediaQualityRankingTests(unittest.TestCase):
             [s["url"] for s in ranked["fallback_streams"]], ["https://dy.example/br_540.mp4"]
         )
 
+    def test_douyin_caps_preferred_streams_at_1440p_and_skips_4k(self):
+        def _make_content(include_1440: bool):
+            gears = [
+                {
+                    "gear_name": "origin_4k_0",
+                    "bit_rate": 12_000_000,
+                    "play_addr": {
+                        "width": 2160,
+                        "height": 3840,
+                        "url_list": ["https://dy.example/br_4k.mp4"],
+                    },
+                },
+                {
+                    "gear_name": "normal_1080_0",
+                    "bit_rate": 4_000_000,
+                    "play_addr": {
+                        "width": 1080,
+                        "height": 1920,
+                        "url_list": ["https://dy.example/br_1080.mp4"],
+                    },
+                },
+                {
+                    "gear_name": "normal_540_0",
+                    "bit_rate": 800_000,
+                    "play_addr": {
+                        "width": 540,
+                        "height": 960,
+                        "url_list": ["https://dy.example/br_540.mp4"],
+                    },
+                },
+            ]
+            if include_1440:
+                gears.append(
+                    {
+                        "gear_name": "normal_1440_0",
+                        "bit_rate": 7_000_000,
+                        "play_addr": {
+                            "width": 1440,
+                            "height": 2560,
+                            "url_list": ["https://dy.example/br_1440.mp4"],
+                        },
+                    }
+                )
+            return SimpleNamespace(raw={"video": {"bit_rate": gears}})
+
+        # With 4K + 1440p + 1080p + 540p -> prefers 1440p, then 1080p; 4K deferred to last fallback
+        ranked = mq.rank_direct_api_video_streams("douyin", {}, _make_content(True))
+        self.assertEqual(ranked["available_max_short_side"], 2160)
+        self.assertEqual(ranked["target_max_short_side"], 1440)
+        self.assertEqual(ranked["max_short_side_cap"], 1440)
+        self.assertEqual(
+            [s["url"] for s in ranked["preferred_streams"]],
+            ["https://dy.example/br_1440.mp4", "https://dy.example/br_1080.mp4"],
+        )
+        self.assertEqual(
+            [s["url"] for s in ranked["fallback_streams"]],
+            ["https://dy.example/br_540.mp4", "https://dy.example/br_4k.mp4"],
+        )
+
+        # Without 1440p -> picks 1080p instead of jumping to 4K
+        ranked_no_2k = mq.rank_direct_api_video_streams("douyin", {}, _make_content(False))
+        self.assertEqual(ranked_no_2k["target_max_short_side"], 1080)
+        self.assertEqual(
+            [s["url"] for s in ranked_no_2k["preferred_streams"]],
+            ["https://dy.example/br_1080.mp4"],
+        )
+
+        # Uncapped override (max_short_side=0) keeps 4K first
+        ranked_uncapped = mq.rank_direct_api_video_streams(
+            "douyin", {}, _make_content(True), max_short_side=0
+        )
+        self.assertIsNone(ranked_uncapped["max_short_side_cap"])
+        self.assertEqual(
+            ranked_uncapped["preferred_streams"][0]["url"], "https://dy.example/br_4k.mp4"
+        )
+
     def test_build_low_quality_warning_diagnostics(self):
         q540 = {
             "width": 576,

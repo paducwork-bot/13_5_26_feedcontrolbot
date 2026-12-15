@@ -15,6 +15,7 @@ from pathlib import Path
 
 from feedcrawler.config import RUNNER_ROOT, runner_data_dir
 from feedcrawler.paths import profile_key_from_url
+from feedcrawler.runtime import safe_error_summary
 from feedcrawler.sync_cloud import local_timestamp, required_env, sync_delivery_status, write_json
 
 try:
@@ -876,89 +877,97 @@ async def send_post_with_pyrogram(client, item: dict):
     return message_ids
 
 
-def deliver_items_to_telegram(items: list[dict], logger: logging.Logger | None = None) -> dict:
+def _staging_identity(item: dict, data_dir: Path) -> list[list[int]]:
+    """Detect staging paths replaced between sending and retention."""
+    stamps = []
+    for name in item.get("media_paths", []):
+        stat = (data_dir / name).stat()
+        stamps.append([stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns])
+    return stamps
+
+
+def _checkpoint(run_dir: Path | None, record: dict) -> None:
+    if run_dir is None:
+        return
+    # Keep the receipt even when the process exits before the final run manifest.
+    path = run_dir / "delivery_pending.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as out:
+        out.write(json.dumps(record, ensure_ascii=False) + "\n")
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def deliver_items_to_telegram(
+    items: list[dict], logger: logging.Logger | None = None, *, run_dir: Path | None = None
+) -> dict:
     if not items:
         return {"sent": [], "failed": []}
     log = logger or logging.getLogger("feedcrawler.delivery")
     backend = telegram_upload_backend()
     log.info("Sending Telegram media with %s backend", backend)
 
+    async def send_all(client, send):
+        sent, failed = [], []
+        for item in items:
+            try:
+                stamps = _staging_identity(item, run_dir.parent.parent) if run_dir else None
+                ids = await asyncio.wait_for(
+                    send(client, item), timeout=env_int("TELEGRAM_ITEM_TIMEOUT_SECONDS", 1200)
+                )
+            except Exception as error:
+                detail = safe_error_summary(error)
+                log.error("Telegram send failed for %s: %s", item["video_id"], detail)
+                record = build_sync_record(item, "failed", error=detail)
+                failed.append(record)
+            else:
+                record = build_sync_record(item, "sent", ids)
+                if stamps is not None:
+                    record["staging_identity"] = stamps
+                sent.append(record)
+            _checkpoint(run_dir, record)
+        return {"sent": sent, "failed": failed}
+
     if backend == "mtproto":
 
         async def pyrogram_runner():
-            client = create_pyrogram_client()
-            sent = []
-            failed = []
-            async with client:
-                for item in items:
-                    log.info(
-                        "Sending %s to Telegram thread %s with %s media file(s)",
-                        item["video_id"],
-                        item["thread_id"],
-                        len(item.get("media_paths", [])),
-                    )
-                    try:
-                        message_ids = await asyncio.wait_for(
-                            send_post_with_pyrogram(client, item),
-                            timeout=env_int("TELEGRAM_ITEM_TIMEOUT_SECONDS", 1200),
-                        )
-                    except Exception as error:
-                        log.exception("Telegram send failed for %s", item["video_id"])
-                        failed.append(build_sync_record(item, "failed", error=str(error)))
-                        continue
-                    sent.append(build_sync_record(item, "sent", message_ids))
-            return {"sent": sent, "failed": failed}
+            async with create_pyrogram_client() as client:
+                return await send_all(client, send_post_with_pyrogram)
 
         return asyncio.run(pyrogram_runner())
 
     if Bot is None:
-        error = (
-            "python-telegram-bot is not installed. Run: python3 -m pip install -r requirements.txt"
-        )
+        error = "python-telegram-bot missing. Run python3 -m pip install -r requirements.txt"
         log.error(error)
-        return {
-            "sent": [],
-            "failed": [build_sync_record(item, "failed", error=error) for item in items],
-        }
+        failures = [build_sync_record(item, "failed", error=error) for item in items]
+        for failure in failures:
+            _checkpoint(run_dir, failure)
+        return {"sent": [], "failed": failures}
 
-    bot = Bot(required_env("BOT_TOKEN"))
-
-    async def bot_api_runner():
-        sent = []
-        failed = []
-        for item in items:
-            log.info(
-                "Sending %s to Telegram thread %s with %s media file(s)",
-                item["video_id"],
-                item["thread_id"],
-                len(item.get("media_paths", [])),
-            )
-            try:
-                message_ids = await asyncio.wait_for(
-                    send_post_with_retry(bot, item),
-                    timeout=env_int("TELEGRAM_ITEM_TIMEOUT_SECONDS", 1200),
-                )
-            except Exception as error:
-                log.exception("Telegram send failed for %s", item["video_id"])
-                failed.append(build_sync_record(item, "failed", error=str(error)))
-                continue
-            sent.append(build_sync_record(item, "sent", message_ids))
-        return {"sent": sent, "failed": failed}
-
-    return asyncio.run(bot_api_runner())
+    return asyncio.run(send_all(Bot(required_env("BOT_TOKEN")), send_post_with_retry))
 
 
 def deliver_crawl_results(
     crawl_results: dict,
     sender=None,
     logger: logging.Logger | None = None,
+    *,
+    run_dir: Path | None = None,
 ) -> dict:
     items = list(crawl_results.get("items") or [])
     sendable_items, preflight_failed = split_sendable_items(items)
+    # One destination per post, matching the global Sent_History primary key.
+    unique = {}
+    for item in sendable_items:
+        unique.setdefault(item["video_id"], item)
+    sendable_items = list(unique.values())
+    preflight_failed = [item for item in preflight_failed if item["video_id"] not in unique]
+    for item in preflight_failed:
+        _checkpoint(run_dir, item)
     delivery_result = (
         sender(sendable_items)
         if sender
-        else deliver_items_to_telegram(sendable_items, logger=logger)
+        else deliver_items_to_telegram(sendable_items, logger=logger, run_dir=run_dir)
     )
     if not isinstance(delivery_result, dict):
         delivery_result = {"sent": [], "failed": []}
@@ -982,8 +991,9 @@ def write_delivery_results(result: dict, run_dir: Path) -> Path:
     return write_json(run_dir / "delivery_results.json", payload)
 
 
-def sync_delivery_result(delivery_result: dict):
+def sync_delivery_result(delivery_result: dict, *, acknowledged=None):
     return sync_delivery_status(
+        acknowledged=acknowledged,
         sent=[cloud_sync_record(item) for item in delivery_result.get("sent", [])],
         failed=[cloud_sync_record(item) for item in delivery_result.get("failed", [])],
     )
@@ -997,7 +1007,13 @@ def cleanup_delivered_media(
     data_path = runner_data_dir(data_dir)
     extensions = media_extensions or MEDIA_EXTENSIONS
     resolved_data_path = data_path.resolve()
-    warehouse_prefix = resolved_data_path / "warehouse"
+    from feedcrawler.warehouse import warehouse_root
+
+    protected = {warehouse_root(data_dir=data_path), resolved_data_path / "warehouse"}
+
+    def is_warehouse(path: Path) -> bool:
+        return any(path.is_relative_to(root) for root in protected)
+
     media_paths: list[str] = []
     staging_dirs: set[Path] = set()
     for item in result.get("sent", []) if isinstance(result, dict) else []:
@@ -1016,8 +1032,7 @@ def cleanup_delivered_media(
             if (
                 resolved_dir != resolved_data_path
                 and resolved_data_path in resolved_dir.parents
-                and resolved_dir != warehouse_prefix
-                and warehouse_prefix not in resolved_dir.parents
+                and not is_warehouse(resolved_dir)
             ):
                 staging_dirs.add(resolved_dir)
 
@@ -1033,7 +1048,7 @@ def cleanup_delivered_media(
             continue
         if resolved_path == resolved_data_path or resolved_data_path not in resolved_path.parents:
             continue
-        if resolved_path == warehouse_prefix or warehouse_prefix in resolved_path.parents:
+        if is_warehouse(resolved_path):
             continue
         if path.suffix.lower() not in extensions:
             continue
@@ -1056,7 +1071,7 @@ def cleanup_delivered_media(
                 continue
             if (
                 resolved_data_path not in resolved_entry.parents
-                or warehouse_prefix in resolved_entry.parents
+                or is_warehouse(resolved_entry)
                 or resolved_entry in seen_deleted
             ):
                 continue
@@ -1071,7 +1086,7 @@ def cleanup_delivered_media(
         except OSError:
             continue
         while current != resolved_data_path and resolved_data_path in current.parents:
-            if current == warehouse_prefix or warehouse_prefix in current.parents:
+            if is_warehouse(current):
                 break
             candidate_dirs.add(current)
             current = current.parent
@@ -1085,20 +1100,124 @@ def cleanup_delivered_media(
 
 
 def sync_and_cleanup_delivery(delivery_result: dict, data_dir: str | Path | None = None) -> dict:
-    sent_items = delivery_result.get("sent", []) if isinstance(delivery_result, dict) else []
-    failed_items = delivery_result.get("failed", []) if isinstance(delivery_result, dict) else []
     from feedcrawler.warehouse import retain_delivery_to_warehouse
 
-    retained = retain_delivery_to_warehouse(delivery_result, data_dir)
-    sync_response = sync_delivery_result({"sent": sent_items, "failed": failed_items})
-    cleanup = cleanup_delivered_media(delivery_result, data_dir)
+    sent_items = delivery_result.get("sent", [])
+    failed_items = delivery_result.get("failed", [])
+    log = logging.getLogger("feedcrawler.delivery")
+    run_dir = delivery_result.get("_checkpoint_dir")
+    pending = Path(run_dir) / "delivery_pending.jsonl" if run_dir else None
+    data = runner_data_dir(data_dir)
+    retained_ids = set(delivery_result.get("_retained", []))
+    ready = []
+    for item in sent_items:
+        key = item["video_id"]
+        try:
+            if key not in retained_ids:
+                if "staging_identity" in item and item["staging_identity"] != _staging_identity(
+                    item, data
+                ):
+                    raise ValueError("staging_media_replaced")
+                if not retain_delivery_to_warehouse({"sent": [item]}, data_dir):
+                    raise ValueError("missing_staging_media")
+                _checkpoint(run_dir, {"status": "retained", "video_id": key})
+                retained_ids.add(key)
+            ready.append(item)
+        except Exception as exc:
+            log.error("Retention pending for %s: %s", key, safe_error_summary(exc))
+    if delivery_result.get("_synced"):
+        sync_response = {"ok": True}
+    else:
+
+        def acknowledged(field, batch):
+            _checkpoint(
+                run_dir, {"status": "ack", "field": field, "ids": [r["video_id"] for r in batch]}
+            )
+
+        ack = delivery_result.get("_ack", {})
+        outstanding = {
+            field: [item for item in items if item["video_id"] not in ack.get(field, set())]
+            for field, items in (("sent", sent_items), ("failed", failed_items))
+        }
+        sync_response = sync_delivery_result(outstanding, acknowledged=acknowledged)
+        _checkpoint(run_dir, {"status": "synced"})
+    # Keep shared staging directories intact if another post still needs its
+    # media or audio sidecar. Replay never removes paths from a previous run.
+    cleanup = {}
+    if not delivery_result.get("_replay"):
+        blocked = {
+            (data / name).parent.resolve()
+            for item in [
+                *failed_items,
+                *(it for it in sent_items if it["video_id"] not in retained_ids),
+            ]
+            for name in item.get("media_paths", [])
+        }
+        disposable = []
+        for item in ready:
+            if any(
+                (data / name).parent.resolve() in blocked for name in item.get("media_paths", [])
+            ):
+                continue
+            try:
+                if "staging_identity" in item and item["staging_identity"] != _staging_identity(
+                    item, data
+                ):
+                    continue
+            except OSError:
+                continue
+            disposable.append(item)
+        cleanup = cleanup_delivered_media({"sent": disposable}, data_dir)
+    if pending and pending.is_file() and len(ready) == len(sent_items):
+        pending.rename(pending.with_name("delivery_receipts.jsonl"))
     return {
         "sync_response": sync_response,
-        "retained_assets": len(retained),
+        "retained_assets": len(ready),
+        "retention_pending": len(sent_items) - len(ready),
         "deleted_media_files": cleanup.get("deleted_media_files", 0),
         "sent_count": len(sent_items),
         "failed_count": len(failed_items),
     }
+
+
+def recover_pending_deliveries(data_dir: Path) -> set[str]:
+    """Replay only local retention and status sync. Never call Telegram."""
+    recovered = set()
+    for path in sorted((data_dir / "_runs").glob("*/delivery_pending.jsonl")):
+        result = {
+            "sent": [],
+            "failed": [],
+            "_retained": [],
+            "_replay": True,
+            "_checkpoint_dir": path.parent,
+            "run_id": path.parent.name,
+        }
+        content = path.read_bytes()
+        for number, line in enumerate(content.splitlines(), start=1):
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                raise ValueError(f"damaged_delivery_receipt:{path.parent.name}:{number}") from exc
+            status = row["status"]
+            if status == "retained":
+                result["_retained"].append(row["video_id"])
+            elif status == "ack":
+                result.setdefault("_ack", {}).setdefault(row["field"], set()).update(row["ids"])
+            elif status == "synced":
+                result["_synced"] = True
+            elif status in ("sent", "failed"):
+                result[status].append(row)
+        if content and not content.endswith(b"\n"):
+            # A complete JSON object may be missing its final line separator.
+            with path.open("ab") as out:
+                out.write(b"\n")
+                out.flush()
+                os.fsync(out.fileno())
+        recovered.update(item["video_id"] for item in result["sent"])
+        if not (path.parent / "delivery_results.json").exists():
+            write_delivery_results(result, path.parent)
+        sync_and_cleanup_delivery(result, data_dir)
+    return recovered
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1123,7 +1242,7 @@ def main() -> int:
             "failed": [],
         }
     else:
-        result = deliver_crawl_results(crawl_results)
+        result = deliver_crawl_results(crawl_results, run_dir=run_dir)
     print(write_delivery_results(result, run_dir))
     return 0
 

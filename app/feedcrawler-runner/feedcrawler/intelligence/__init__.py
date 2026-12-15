@@ -35,9 +35,11 @@ from feedcrawler.intelligence.evidence import (
 )
 from feedcrawler.intelligence.predownload_triage import (
     PREDOWNLOAD_MODEL_VERSION,
+    apply_flop_video_prune,
     apply_low_value_prune,
     evaluate_channel_viral_breakout,
     fit_predownload_model,
+    plan_flop_video_prune,
     plan_low_value_prune,
     refresh_predownload_model_if_stale,
     resolve_unfiltered_channel_baselines,
@@ -87,6 +89,7 @@ __all__ = [
     "VALID_SCORE_BASES",
     "DimensionSpec",
     "RubricSpec",
+    "apply_flop_video_prune",
     "apply_low_value_prune",
     "backfill_tiktok_published_at",
     "build_cohort_priors",
@@ -110,6 +113,7 @@ __all__ = [
     "format_account_quality_tag",
     "grade_from_score",
     "macro_cluster_for_topic",
+    "plan_flop_video_prune",
     "plan_low_value_prune",
     "plan_timeline_timestamps",
     "profile_stats_account_quality_fields",

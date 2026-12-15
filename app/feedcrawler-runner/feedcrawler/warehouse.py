@@ -11,6 +11,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import Callable
@@ -1568,9 +1569,24 @@ def _sync_manifest_to_db(conn: sqlite3.Connection, root: Path, manifest: dict[st
             ),
         )
 
-    conn.execute("DELETE FROM telegram_replicas WHERE video_key = ?", (video_key,))
+    # A subtitle/assessment refresh can replay an older bundle manifest. Keep
+    # independent evidence discovered from delivery receipts or the cloud.
+    verified_ids = {
+        tuple(sorted(json.loads(row[0])))
+        for row in conn.execute(
+            "SELECT message_ids_json FROM telegram_replicas WHERE video_key = ? "
+            "AND fidelity IN ('verified_manifest','verified_cloud','warehouse_v2')",
+            (video_key,),
+        )
+    }
+    conn.execute(
+        "DELETE FROM telegram_replicas WHERE video_key = ? AND fidelity = 'unverified'",
+        (video_key,),
+    )
     for rep in replicas:
         msg_ids = rep.get("telegram_message_ids") or []
+        if tuple(sorted(msg_ids)) in verified_ids:
+            continue
         rep_id = hashlib.sha256(
             json.dumps(
                 {
@@ -2964,19 +2980,6 @@ def verify_warehouse(
     }
 
 
-def _directory_size_bytes(path: Path) -> int:
-    total = 0
-    if not path.exists():
-        return 0
-    for child in path.rglob("*"):
-        try:
-            if child.is_file() and not child.is_symlink():
-                total += child.stat().st_size
-        except OSError:
-            continue
-    return total
-
-
 def purge_channel_videos_from_warehouse(
     *,
     platform: str,
@@ -2986,110 +2989,16 @@ def purge_channel_videos_from_warehouse(
     data_dir: str | Path | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Delete all local warehouse videos and DB rows belonging to one archived channel.
+    """Keep the public entry point for archive jobs and CLI consumers."""
+    from feedcrawler.warehouse_cleanup import purge_archived_channel
 
-    Preserves channel metadata/assessments outside warehouse video bundles (such as
-    ``_catalog/jobs/*.json`` and cloud D1 ``Accounts`` / ``Account_Assessments``).
-    """
-    from feedcrawler.taste_profile import extract_handle_key, normalize_account_url
-
-    root = warehouse_root(warehouse_dir=warehouse_dir, data_dir=data_dir)
-    db_path = warehouse_db_path(root)
-    if not db_path.is_file():
-        return {
-            "ok": True,
-            "skipped": "warehouse_db_missing",
-            "deleted_videos": 0,
-            "freed_bytes": 0,
-            "video_keys": [],
-        }
-
-    target_plat = str(platform or "").strip().lower()
-    target_norm_url = normalize_account_url(profile_url)
-    target_clean_handle = str(handle or "").strip().lstrip("@").lower()
-    if any(ch.isspace() for ch in target_clean_handle) or len(target_clean_handle) < 2:
-        target_clean_handle = ""
-    target_hk = extract_handle_key(profile_url, target_plat, target_clean_handle or None)
-    if not target_plat or not (target_norm_url or target_hk or target_clean_handle):
-        return {
-            "ok": False,
-            "error": "invalid_channel_identity",
-            "deleted_videos": 0,
-            "freed_bytes": 0,
-            "video_keys": [],
-        }
-
-    videos_root = (root / "videos").resolve()
-    matched_keys: list[str] = []
-    bundle_dirs: list[Path] = []
-    freed_bytes = 0
-
-    with connect_db(root) as conn:
-        rows = conn.execute(
-            "SELECT video_key, platform, profile_url, account_handle, bundle_relpath "
-            "FROM videos WHERE LOWER(platform) = ?",
-            (target_plat,),
-        ).fetchall()
-        for row in rows:
-            row_norm_url = normalize_account_url(row["profile_url"])
-            row_handle = str(row["account_handle"] or "").strip().lstrip("@").lower()
-            row_hk = extract_handle_key(row["profile_url"], target_plat, row["account_handle"])
-            is_match = bool(
-                (target_norm_url and row_norm_url == target_norm_url)
-                or (target_hk and row_hk == target_hk)
-                or (target_clean_handle and row_handle == target_clean_handle)
-            )
-            if not is_match:
-                continue
-            rel = str(row["bundle_relpath"] or "").strip()
-            if not rel:
-                continue
-            resolved_bundle = resolve_relpath(root, rel).resolve()
-            if (
-                resolved_bundle == videos_root
-                or resolved_bundle.parent == videos_root
-                or not resolved_bundle.is_relative_to(videos_root)
-            ):
-                raise ValueError(f"unsafe_bundle_path:{rel}")
-            matched_keys.append(str(row["video_key"]))
-            bundle_dirs.append(resolved_bundle)
-
-        for bdir in bundle_dirs:
-            freed_bytes += _directory_size_bytes(bdir)
-
-        if matched_keys and not dry_run:
-            chunk_size = 200
-            for idx in range(0, len(matched_keys), chunk_size):
-                chunk = matched_keys[idx : idx + chunk_size]
-                placeholders = ",".join("?" for _ in chunk)
-                for table in (
-                    "video_metrics_snapshots",
-                    "video_assessments",
-                    "transcripts",
-                    "telegram_replicas",
-                    "assets",
-                    "videos",
-                ):
-                    conn.execute(
-                        f"DELETE FROM {table} WHERE video_key IN ({placeholders})",
-                        chunk,
-                    )
-
-    removed_dirs = 0
-    if bundle_dirs and not dry_run:
-        for bdir in bundle_dirs:
-            if bdir.exists():
-                shutil.rmtree(bdir)
-                removed_dirs += 1
-
-    return {
-        "ok": True,
-        "dry_run": bool(dry_run),
-        "deleted_videos": len(matched_keys),
-        "removed_bundle_dirs": removed_dirs,
-        "freed_bytes": freed_bytes,
-        "video_keys": matched_keys,
-    }
+    return purge_archived_channel(
+        platform=platform,
+        profile_url=profile_url,
+        warehouse_dir=warehouse_dir,
+        data_dir=data_dir,
+        dry_run=dry_run,
+    )
 
 
 def restore_video(
@@ -3569,9 +3478,28 @@ def _build_parser() -> argparse.ArgumentParser:
     enr.add_argument("--no-transcribe", action="store_true")
     enr.add_argument("--no-classify", action="store_true")
     enr.add_argument("--no-translate-subtitles", action="store_true")
+    enr.add_argument("--no-profile-scripts", action="store_true")
     enr.add_argument("--no-frames", action="store_true")
     enr.add_argument("--no-ocr", action="store_true")
     enr.add_argument("--video-key", action="append", default=None)
+
+    pscr = sub.add_parser(
+        "profile-scripts",
+        help=(
+            "Stage 7 offline linguistic profiling (en/zh) from clean sub_pack.json into "
+            "read-only warehouse_linguistics.sqlite3 (incremental by sub_pack_sha256)."
+        ),
+    )
+    pscr.add_argument(
+        "--lang",
+        action="append",
+        default=None,
+        help="Language code to profile (repeatable, default: en, zh).",
+    )
+    pscr.add_argument("--limit", type=int, default=None)
+    pscr.add_argument("--force", action="store_true")
+    pscr.add_argument("--no-external-dict", action="store_true")
+    pscr.add_argument("--video-key", action="append", default=None)
 
     tsub = sub.add_parser(
         "translate-subtitles",
@@ -3622,6 +3550,38 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     csub.add_argument("--limit", type=int, default=None)
     csub.add_argument("--video-key", action="append", default=None)
+
+    tsub = sub.add_parser(
+        "tighten-subtitles",
+        help=(
+            "Tighten early-starting / trailing-silence subtitle timestamps to real Silero VAD "
+            "speech onset across existing warehouse bundles without re-running Whisper or LLM."
+        ),
+    )
+    tsub.add_argument(
+        "--dry-run", action="store_true", help="Report timing fixes without modifying files."
+    )
+    tsub.add_argument(
+        "--asr-only",
+        action="store_true",
+        help="Only tighten local Whisper ASR tracks (skip non-ASR sub_pack.json timing).",
+    )
+    tsub.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-check videos even if already marked timing_tightened.",
+    )
+    tsub.add_argument(
+        "--workers",
+        type=int,
+        default=6,
+        help="Number of parallel Silero VAD worker processes (default: 6).",
+    )
+    tsub.add_argument("--limit", type=int, default=None)
+    tsub.add_argument("--video-key", action="append", default=None)
+    tsub.add_argument("--lead-in", type=float, default=0.12)
+    tsub.add_argument("--tail-pad", type=float, default=0.18)
+    tsub.add_argument("--quiet", action="store_true", help="Suppress stderr progress updates.")
 
     sub.add_parser("verify", help="Verify sha256 checksums for all warehouse assets.")
 
@@ -4395,6 +4355,571 @@ def clean_warehouse_subtitles(
     }
 
 
+def _resolve_bundle_audio_media(root: Path, manifest: dict[str, Any]) -> Path | None:
+    assets = manifest.get("assets") or []
+    for role in ("audio", "video"):
+        for asset in assets:
+            if asset.get("role") != role:
+                continue
+            rel = asset.get("relpath")
+            if not rel:
+                continue
+            cand = resolve_relpath(root, str(rel))
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _init_vad_worker() -> None:
+    """Configure single-threaded PyTorch and pre-warm Silero VAD per worker process."""
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        torch.set_num_threads(1)
+    except Exception:
+        pass
+    try:
+        from feedcrawler.asr_filter import _get_silero_vad_model
+
+        _get_silero_vad_model()
+    except Exception:
+        pass
+
+
+def _vad_detect_worker(
+    audio_media_str: str,
+) -> tuple[list[dict[str, float]] | None, dict[str, Any], str | None]:
+    from feedcrawler.asr_filter import detect_speech_segments
+
+    try:
+        vad_segs, vad_meta = detect_speech_segments(Path(audio_media_str))
+        return vad_segs, vad_meta, None
+    except Exception as exc:
+        return None, {}, f"vad_failed:{str(exc)[:160]}"
+
+
+def tighten_warehouse_subtitles(
+    warehouse_dir: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    *,
+    video_keys: list[str] | None = None,
+    limit: int | None = None,
+    dry_run: bool = False,
+    asr_only: bool = False,
+    force: bool = False,
+    workers: int = 1,
+    lead_in_sec: float = 0.12,
+    tail_pad_sec: float = 0.18,
+    min_lead_trim_sec: float = 0.22,
+    min_tail_trim_sec: float = 0.45,
+    vad_fn: Callable[[Path], tuple[list[dict[str, float]] | None, dict[str, Any]]] | None = None,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """Tighten early-starting/lingering subtitle cues to real Silero VAD speech onset/offset.
+
+    Strictly contracts cues within their original ``[start, end]`` windows so cue counts,
+    order, translations, transliterations, and contextual glosses remain 100% intact.
+    Skips verified music lyrics and music-only/silent bundles.
+    """
+    from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+
+    from feedcrawler.asr_filter import detect_speech_segments, tighten_segments_with_vad
+    from feedcrawler.music_lyrics import parse_srt_segments
+    from feedcrawler.subtitle_translate import SubtitleCue, build_webvtt
+
+    root = init_warehouse(warehouse_dir=warehouse_dir, data_dir=data_dir)
+    with connect_db(root) as conn:
+        query = (
+            "SELECT video_key, bundle_relpath, duration_sec, audio_type, lyrics_status "
+            "FROM videos WHERE has_video = 1"
+        )
+        params: list[Any] = []
+        if video_keys:
+            placeholders = ",".join("?" for _ in video_keys)
+            query += f" AND video_key IN ({placeholders})"
+            params.extend(video_keys)
+        query += " ORDER BY video_key ASC"
+        rows = [dict(r) for r in conn.execute(query, tuple(params)).fetchall()]
+
+    if limit is not None and limit >= 0:
+        rows = rows[:limit]
+
+    vad_runner = vad_fn or detect_speech_segments
+
+    scanned = 0
+    vad_checked = 0
+    skipped_music_or_silent = 0
+    skipped_no_subtitles = 0
+    skipped_no_audio = 0
+    skipped_already_done = 0
+    vad_unavailable_count = 0
+    videos_updated = 0
+    asr_updated = 0
+    packs_updated = 0
+    cues_adjusted = 0
+    lead_trimmed_cues = 0
+    tail_trimmed_cues = 0
+    total_lead_trimmed_sec = 0.0
+    total_tail_trimmed_sec = 0.0
+    max_lead_trimmed_sec = 0.0
+    sample_changes: list[dict[str, Any]] = []
+    failed: list[dict[str, str]] = []
+
+    work_items: list[dict[str, Any]] = []
+    for row in rows:
+        scanned += 1
+        vk = str(row["video_key"])
+        audio_type = str(row.get("audio_type") or "")
+        lyrics_status = str(row.get("lyrics_status") or "")
+        if audio_type in {"music_only", "silent", "ambient_only"}:
+            skipped_music_or_silent += 1
+            continue
+
+        bundle_dir = resolve_relpath(root, str(row["bundle_relpath"]))
+        manifest = _load_manifest(bundle_dir)
+        if not manifest:
+            skipped_no_subtitles += 1
+            continue
+
+        tr_dir = bundle_dir / "transcripts"
+        if not tr_dir.is_dir():
+            skipped_no_subtitles += 1
+            continue
+
+        asr_srt_path = tr_dir / "asr_mlx_whisper.srt"
+        asr_json_path = tr_dir / "asr_mlx_whisper.json"
+        pack_path = tr_dir / "sub_pack.json"
+
+        # Load ASR cues if present and non-empty
+        asr_payload: dict[str, Any] | None = None
+        asr_segs: list[dict[str, Any]] = []
+        if asr_json_path.is_file():
+            try:
+                loaded = json.loads(asr_json_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    asr_payload = loaded
+                    asr_segs = [
+                        dict(s)
+                        for s in (loaded.get("segments") or [])
+                        if isinstance(s, dict) and str(s.get("text") or "").strip()
+                    ]
+            except Exception:
+                asr_payload = None
+        if not asr_segs and asr_srt_path.is_file() and asr_srt_path.stat().st_size > 0:
+            asr_segs = parse_srt_segments(
+                asr_srt_path.read_text(encoding="utf-8", errors="replace")
+            )
+
+        # Load sub_pack.json if present and eligible
+        pack_obj: dict[str, Any] | None = None
+        pack_src_rel = ""
+        pack_eligible = False
+        if pack_path.is_file():
+            try:
+                loaded_pack = json.loads(pack_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_pack, dict) and isinstance(loaded_pack.get("cues"), list):
+                    pack_obj = loaded_pack
+                    pack_src_rel = str(loaded_pack.get("source_relpath") or "")
+                    pack_src_name = Path(pack_src_rel).name.lower() if pack_src_rel else ""
+                    is_lyrics_pack = pack_src_name.startswith("lyrics_") or (
+                        lyrics_status == "verified" and not pack_src_name.startswith("asr_")
+                    )
+                    if not is_lyrics_pack and len(loaded_pack["cues"]) > 0:
+                        if not asr_only or pack_src_name.startswith("asr_"):
+                            pack_eligible = True
+            except Exception:
+                pack_obj = None
+
+        has_asr_work = bool(asr_segs) and asr_srt_path.is_file()
+        if not has_asr_work and not pack_eligible:
+            skipped_no_subtitles += 1
+            continue
+
+        # Skip bundles already tightened unless --force is passed
+        if not force:
+            asr_done = (not has_asr_work) or bool(
+                asr_payload and asr_payload.get("timing_tightened")
+            )
+            pack_done = (not pack_eligible) or bool(
+                pack_obj
+                and (
+                    pack_obj.get("timing_tightened_v")
+                    or (
+                        has_asr_work
+                        and pack_src_rel == relpath_posix(root, asr_srt_path)
+                        and asr_done
+                    )
+                )
+            )
+            if asr_done and pack_done:
+                skipped_already_done += 1
+                continue
+
+        audio_media = _resolve_bundle_audio_media(root, manifest)
+        if audio_media is None:
+            skipped_no_audio += 1
+            continue
+
+        work_items.append(
+            {
+                "row": row,
+                "vk": vk,
+                "bundle_dir": bundle_dir,
+                "tr_dir": tr_dir,
+                "manifest": manifest,
+                "asr_srt_path": asr_srt_path,
+                "asr_json_path": asr_json_path,
+                "asr_payload": asr_payload,
+                "asr_segs": asr_segs,
+                "has_asr_work": has_asr_work,
+                "pack_path": pack_path,
+                "pack_obj": pack_obj,
+                "pack_src_rel": pack_src_rel,
+                "pack_eligible": pack_eligible,
+                "audio_media": audio_media,
+            }
+        )
+
+    pending_db_manifests: list[dict[str, Any]] = []
+
+    def _flush_db_batch() -> None:
+        if dry_run or not pending_db_manifests:
+            pending_db_manifests.clear()
+            return
+        with connect_db(root) as conn:
+            for mf in pending_db_manifests:
+                _sync_manifest_to_db(conn, root, mf)
+            conn.commit()
+        pending_db_manifests.clear()
+
+    def _apply_vad_result(
+        item: dict[str, Any],
+        vad_segs: list[dict[str, float]] | None,
+        vad_meta: dict[str, Any],
+        vad_err: str | None,
+    ) -> None:
+        nonlocal vad_checked, vad_unavailable_count, videos_updated, asr_updated, packs_updated
+        nonlocal cues_adjusted, lead_trimmed_cues, tail_trimmed_cues
+        nonlocal total_lead_trimmed_sec, total_tail_trimmed_sec, max_lead_trimmed_sec
+
+        vk = item["vk"]
+        if vad_err:
+            failed.append({"video_key": vk, "error": vad_err})
+            return
+        if vad_segs is None:
+            vad_unavailable_count += 1
+            return
+        vad_checked += 1
+        if not vad_segs:
+            return
+
+        row = item["row"]
+        bundle_dir = item["bundle_dir"]
+        tr_dir = item["tr_dir"]
+        manifest = item["manifest"]
+        asr_srt_path = item["asr_srt_path"]
+        asr_json_path = item["asr_json_path"]
+        asr_payload = item["asr_payload"]
+        asr_segs = item["asr_segs"]
+        has_asr_work = item["has_asr_work"]
+        pack_path = item["pack_path"]
+        pack_obj = item["pack_obj"]
+        pack_src_rel = item["pack_src_rel"]
+        pack_eligible = item["pack_eligible"]
+
+        duration_sec = row.get("duration_sec") or (manifest.get("media_probe") or {}).get(
+            "duration_sec"
+        )
+        if not duration_sec and vad_meta.get("audio_duration_sec"):
+            duration_sec = vad_meta.get("audio_duration_sec")
+        dur_f = float(duration_sec) if duration_sec else None
+
+        now = utc_now_iso()
+        bundle_changed = False
+        asr_changed = False
+        pack_changed = False
+        asr_rel = relpath_posix(root, asr_srt_path) if has_asr_work else None
+        new_asr_sha: str | None = None
+        tightened_asr: list[dict[str, Any]] = []
+        bundle_lead_trim = 0.0
+        bundle_adj = 0
+
+        # 1. Tighten local Whisper ASR track
+        if has_asr_work and asr_rel is not None:
+            tightened_asr, asr_stats = tighten_segments_with_vad(
+                asr_segs,
+                vad_segs,
+                duration_sec=dur_f,
+                lead_in_sec=lead_in_sec,
+                tail_pad_sec=tail_pad_sec,
+                min_lead_trim_sec=min_lead_trim_sec,
+                min_tail_trim_sec=min_tail_trim_sec,
+            )
+            if asr_stats["adjusted_cues"] > 0:
+                asr_changed = True
+                bundle_changed = True
+                asr_updated += 1
+                cues_adjusted += int(asr_stats["adjusted_cues"])
+                lead_trimmed_cues += int(asr_stats["lead_trimmed_cues"])
+                tail_trimmed_cues += int(asr_stats["tail_trimmed_cues"])
+                total_lead_trimmed_sec = round(
+                    total_lead_trimmed_sec + float(asr_stats["total_lead_trimmed_sec"]), 3
+                )
+                total_tail_trimmed_sec = round(
+                    total_tail_trimmed_sec + float(asr_stats["total_tail_trimmed_sec"]), 3
+                )
+                max_lead_trimmed_sec = max(
+                    max_lead_trimmed_sec, float(asr_stats["max_lead_trimmed_sec"])
+                )
+                bundle_lead_trim += float(asr_stats["total_lead_trimmed_sec"])
+                bundle_adj += int(asr_stats["adjusted_cues"])
+
+                if not dry_run:
+                    new_srt = segments_to_srt(tightened_asr)
+                    srt_sha, srt_size = _write_text_atomic(asr_srt_path, new_srt)
+                    new_asr_sha = srt_sha
+                    _upsert_asset_entry(
+                        manifest.setdefault("assets", []),
+                        role="subtitle",
+                        relpath=asr_rel,
+                        sha256=srt_sha,
+                        size_bytes=srt_size,
+                        media_type="application/x-subrip",
+                        verified_at=now,
+                    )
+                    if asr_payload is not None:
+                        updated_asr = dict(asr_payload)
+                        updated_asr["segments"] = tightened_asr
+                        updated_asr["timing_tightened"] = {
+                            "adjusted_cues": asr_stats["adjusted_cues"],
+                            "lead_trimmed_cues": asr_stats["lead_trimmed_cues"],
+                            "tail_trimmed_cues": asr_stats["tail_trimmed_cues"],
+                            "total_lead_trimmed_sec": asr_stats["total_lead_trimmed_sec"],
+                            "total_tail_trimmed_sec": asr_stats["total_tail_trimmed_sec"],
+                            "tightened_at": now,
+                        }
+                        _write_json_atomic(asr_json_path, updated_asr)
+                        _upsert_asset_entry(
+                            manifest.setdefault("assets", []),
+                            role="transcript",
+                            relpath=relpath_posix(root, asr_json_path),
+                            sha256=checksum(asr_json_path),
+                            size_bytes=asr_json_path.stat().st_size,
+                            media_type="application/json",
+                            verified_at=now,
+                        )
+
+        # 2. Tighten or sync sub_pack.json (preserving all translations, pinyin & glosses)
+        if pack_eligible and pack_obj is not None:
+            old_pack_cues = [dict(c) for c in pack_obj["cues"] if isinstance(c, dict)]
+            pack_from_asr = bool(asr_rel and pack_src_rel == asr_rel)
+            if pack_from_asr and asr_changed and len(old_pack_cues) == len(tightened_asr):
+                new_pack_cues = []
+                for oc, ns in zip(old_pack_cues, tightened_asr, strict=True):
+                    nc = dict(oc)
+                    nc["start"] = ns["start"]
+                    nc["end"] = ns["end"]
+                    new_pack_cues.append(nc)
+                pack_changed = True
+            else:
+                new_pack_cues, pack_stats = tighten_segments_with_vad(
+                    old_pack_cues,
+                    vad_segs,
+                    duration_sec=dur_f,
+                    lead_in_sec=lead_in_sec,
+                    tail_pad_sec=tail_pad_sec,
+                    min_lead_trim_sec=min_lead_trim_sec,
+                    min_tail_trim_sec=min_tail_trim_sec,
+                )
+                if pack_stats["adjusted_cues"] > 0 or (
+                    pack_from_asr and new_asr_sha and pack_obj.get("source_sha256") != new_asr_sha
+                ):
+                    pack_changed = True
+                    if not pack_from_asr or not asr_changed:
+                        cues_adjusted += int(pack_stats["adjusted_cues"])
+                        lead_trimmed_cues += int(pack_stats["lead_trimmed_cues"])
+                        tail_trimmed_cues += int(pack_stats["tail_trimmed_cues"])
+                        total_lead_trimmed_sec = round(
+                            total_lead_trimmed_sec + float(pack_stats["total_lead_trimmed_sec"]), 3
+                        )
+                        total_tail_trimmed_sec = round(
+                            total_tail_trimmed_sec + float(pack_stats["total_tail_trimmed_sec"]), 3
+                        )
+                        max_lead_trimmed_sec = max(
+                            max_lead_trimmed_sec, float(pack_stats["max_lead_trimmed_sec"])
+                        )
+                        bundle_lead_trim += float(pack_stats["total_lead_trimmed_sec"])
+                        bundle_adj += int(pack_stats["adjusted_cues"])
+
+            if pack_changed:
+                bundle_changed = True
+                packs_updated += 1
+                if not dry_run:
+                    updated_pack = dict(pack_obj)
+                    updated_pack["cues"] = new_pack_cues
+                    updated_pack["timing_tightened_v"] = 1
+                    if pack_from_asr and new_asr_sha:
+                        updated_pack["source_sha256"] = new_asr_sha
+                    pack_sha, pack_size = _write_text_atomic(
+                        pack_path,
+                        json.dumps(updated_pack, ensure_ascii=False, separators=(",", ":")) + "\n",
+                    )
+                    _upsert_asset_entry(
+                        manifest.setdefault("assets", []),
+                        role="subtitle_pack",
+                        relpath=relpath_posix(root, pack_path),
+                        sha256=pack_sha,
+                        size_bytes=pack_size,
+                        media_type="application/json",
+                        verified_at=now,
+                    )
+                    cues_objs = [
+                        SubtitleCue(
+                            id=str(c.get("id") or f"c{idx}"),
+                            start=float(c.get("start") or 0.0),
+                            end=float(c.get("end") or 0.0),
+                            text=str(c.get("text") or ""),
+                            source_transliteration=c.get("sourceTransliteration"),
+                        )
+                        for idx, c in enumerate(new_pack_cues)
+                    ]
+                    translations = updated_pack.get("translations") or {}
+                    if isinstance(translations, dict):
+                        for tl, tr_bucket in translations.items():
+                            if not isinstance(tr_bucket, dict):
+                                continue
+                            tr_cues = tr_bucket.get("cues")
+                            if not isinstance(tr_cues, list) or len(tr_cues) != len(cues_objs):
+                                continue
+                            vtt_text = build_webvtt(cues_objs, [str(x) for x in tr_cues], tl)
+                            vtt_path = tr_dir / f"sub_translated_{tl}.vtt"
+                            vtt_sha, vtt_size = _write_text_atomic(vtt_path, vtt_text)
+                            _upsert_asset_entry(
+                                manifest.setdefault("assets", []),
+                                role="subtitle_translation",
+                                relpath=relpath_posix(root, vtt_path),
+                                sha256=vtt_sha,
+                                size_bytes=vtt_size,
+                                media_type="text/vtt",
+                                verified_at=now,
+                            )
+
+        if bundle_changed:
+            videos_updated += 1
+            if len(sample_changes) < 20:
+                sample_changes.append(
+                    {
+                        "video_key": vk,
+                        "adjusted_cues": bundle_adj,
+                        "lead_trimmed_sec": round(bundle_lead_trim, 2),
+                        "asr_updated": asr_changed,
+                        "pack_updated": pack_changed,
+                    }
+                )
+            if not dry_run:
+                manifest["updated_at"] = now
+                _write_text_atomic(
+                    bundle_dir / "manifest.json",
+                    json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+                )
+                pending_db_manifests.append(manifest)
+                if len(pending_db_manifests) >= 12:
+                    _flush_db_batch()
+
+    effective_workers = max(1, int(workers or 1))
+    use_pool = vad_fn is None and effective_workers > 1 and len(work_items) > 1
+    completed = 0
+    total_work = len(work_items)
+    if verbose:
+        active_workers = effective_workers if use_pool else 1
+        print(
+            f"[tighten-subtitles] queued={total_work}/{scanned} "
+            f"(skipped_done={skipped_already_done}, workers={active_workers})",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    if use_pool:
+        max_in_flight = effective_workers * 3
+        item_iter = iter(work_items)
+        in_flight: dict[Future[Any], dict[str, Any]] = {}
+        with ProcessPoolExecutor(
+            max_workers=effective_workers,
+            initializer=_init_vad_worker,
+        ) as pool:
+            for _ in range(min(max_in_flight, total_work)):
+                nxt = next(item_iter, None)
+                if nxt is None:
+                    break
+                fut = pool.submit(_vad_detect_worker, str(nxt["audio_media"]))
+                in_flight[fut] = nxt
+
+            while in_flight:
+                done_futs, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    item = in_flight.pop(fut)
+                    try:
+                        v_segs, v_meta, v_err = fut.result()
+                    except Exception as exc:
+                        v_segs, v_meta, v_err = None, {}, f"worker_failed:{str(exc)[:160]}"
+                    _apply_vad_result(item, v_segs, v_meta, v_err)
+                    completed += 1
+                    if verbose and completed % 100 == 0:
+                        print(
+                            f"[tighten-subtitles] {completed}/{total_work} "
+                            f"(updated={videos_updated}, cues={cues_adjusted}, "
+                            f"lead_trimmed={total_lead_trimmed_sec:.1f}s)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    nxt = next(item_iter, None)
+                    if nxt is not None:
+                        nfut = pool.submit(_vad_detect_worker, str(nxt["audio_media"]))
+                        in_flight[nfut] = nxt
+    else:
+        for item in work_items:
+            try:
+                v_segs, v_meta = vad_runner(item["audio_media"])
+                v_err = None
+            except Exception as exc:
+                v_segs, v_meta, v_err = None, {}, f"vad_failed:{str(exc)[:160]}"
+            _apply_vad_result(item, v_segs, v_meta, v_err)
+            completed += 1
+            if verbose and completed % 100 == 0:
+                print(
+                    f"[tighten-subtitles] {completed}/{total_work} "
+                    f"(updated={videos_updated}, cues={cues_adjusted}, "
+                    f"lead_trimmed={total_lead_trimmed_sec:.1f}s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    _flush_db_batch()
+
+    return {
+        "dry_run": dry_run,
+        "asr_only": asr_only,
+        "scanned": scanned,
+        "vad_checked": vad_checked,
+        "skipped_music_or_silent": skipped_music_or_silent,
+        "skipped_no_subtitles": skipped_no_subtitles,
+        "skipped_no_audio": skipped_no_audio,
+        "skipped_already_done": skipped_already_done,
+        "vad_unavailable": vad_unavailable_count,
+        "videos_updated": videos_updated,
+        "asr_updated": asr_updated,
+        "sub_packs_updated": packs_updated,
+        "cues_adjusted": cues_adjusted,
+        "lead_trimmed_cues": lead_trimmed_cues,
+        "tail_trimmed_cues": tail_trimmed_cues,
+        "total_lead_trimmed_sec": round(total_lead_trimmed_sec, 3),
+        "total_tail_trimmed_sec": round(total_tail_trimmed_sec, 3),
+        "max_lead_trimmed_sec": round(max_lead_trimmed_sec, 3),
+        "sample_changes": sample_changes,
+        "failed": failed[:25],
+    }
+
+
 def enrich_warehouse_videos(
     warehouse_dir: str | Path | None = None,
     data_dir: str | Path | None = None,
@@ -4414,6 +4939,7 @@ def enrich_warehouse_videos(
     run_classify: bool = True,
     run_engagement: bool = True,
     run_translate_subtitles: bool = True,
+    run_profile_scripts: bool = True,
     subtitle_target_langs: list[str] | None = None,
     transcribe_fn: Callable[[Path, str], dict[str, Any]] | None = None,
     classify_fn: Callable[..., dict[str, Any]] | None = None,
@@ -4428,6 +4954,7 @@ def enrich_warehouse_videos(
     4. Multimodal LLM classification & grading (auto_v3 by default, skipping already-done items)
     5. Platform-normalized Bayesian engagement & ranking.v2 selection_score (65/15/20 + calibration)
     6. Multi-language subtitle translation & non-Latin transliteration (`sub_pack.json`)
+    7. Offline en/zh script linguistic profiling (`warehouse_linguistics.sqlite3`)
     """
     root = init_warehouse(warehouse_dir=warehouse_dir, data_dir=data_dir)
     summary: dict[str, Any] = {
@@ -4441,6 +4968,7 @@ def enrich_warehouse_videos(
         "classify": None,
         "score_engagement": None,
         "translate_subtitles": None,
+        "profile_scripts": None,
     }
 
     if run_extract_audio and not video_keys:
@@ -4530,6 +5058,15 @@ def enrich_warehouse_videos(
             video_keys=video_keys,
             concurrency=concurrency,
             translate_fn=translate_subtitles_fn,
+        )
+
+    if run_profile_scripts:
+        from feedcrawler.script_profiler import profile_warehouse_scripts
+
+        summary["profile_scripts"] = profile_warehouse_scripts(
+            warehouse_dir=root,
+            data_dir=data_dir,
+            video_keys=video_keys,
         )
 
     return summary
@@ -4702,6 +5239,19 @@ def main(argv: list[str] | None = None) -> int:
             run_transcribe=not args.no_transcribe,
             run_classify=not args.no_classify,
             run_translate_subtitles=not args.no_translate_subtitles,
+            run_profile_scripts=not args.no_profile_scripts,
+        )
+    elif args.command == "profile-scripts":
+        from feedcrawler.script_profiler import profile_warehouse_scripts
+
+        out = profile_warehouse_scripts(
+            warehouse_dir=args.warehouse_dir,
+            data_dir=args.data_dir,
+            languages=args.lang,
+            video_keys=args.video_key,
+            limit=args.limit,
+            force=args.force,
+            allow_external_dict=not args.no_external_dict,
         )
     elif args.command == "translate-subtitles":
         from feedcrawler.subtitle_translate import translate_warehouse_subtitles
@@ -4731,6 +5281,20 @@ def main(argv: list[str] | None = None) -> int:
             video_keys=args.video_key,
             limit=args.limit,
             dry_run=args.dry_run,
+        )
+    elif args.command == "tighten-subtitles":
+        out = tighten_warehouse_subtitles(
+            warehouse_dir=args.warehouse_dir,
+            data_dir=args.data_dir,
+            video_keys=args.video_key,
+            limit=args.limit,
+            dry_run=args.dry_run,
+            asr_only=args.asr_only,
+            force=args.force,
+            workers=args.workers,
+            lead_in_sec=args.lead_in,
+            tail_pad_sec=args.tail_pad,
+            verbose=not args.quiet,
         )
     elif args.command == "verify":
         out = verify_warehouse(warehouse_dir=args.warehouse_dir, data_dir=args.data_dir)

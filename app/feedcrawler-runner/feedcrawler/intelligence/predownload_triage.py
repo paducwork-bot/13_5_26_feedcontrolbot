@@ -32,14 +32,20 @@ import httpx
 
 from feedcrawler.channel_baseline import (
     DEFAULT_MULTISIGNAL_WEIGHTS,
+    DEFAULT_PLATFORM_MIN_LIKES_FLOOR,
+    DEFAULT_PLATFORM_MIN_VIEWS_FLOOR,
     DEFAULT_TIER_CUTOFFS,
     DEFAULT_VIRAL_BREAKOUT_MULTIPLIER,
+    DEFAULT_YOUTUBE_SHORTS_MIN_LIKES_FLOOR,
+    DEFAULT_YOUTUBE_SHORTS_MIN_VIEWS_FLOOR,
     is_disharmony_ads_suspect,
     is_short_format_topic,
+    is_youtube_short_item,
     load_channel_baselines,
     predownload_model_state_path,
 )
 from feedcrawler.config import REPO_ROOT, runner_data_dir
+from feedcrawler.intelligence.engagement import parse_iso_timestamp
 from feedcrawler.taste_profile import extract_handle_key, normalize_account_url
 from feedcrawler.warehouse import (
     _write_json_atomic,
@@ -64,6 +70,15 @@ DEFAULT_TRIAGE_TIMEOUT_SECONDS = 30.0
 DEFAULT_TRIAGE_MAX_BATCH = 25
 DEFAULT_PRUNE_MAX_CONTENT_SCORE = 55.0
 DEFAULT_PRUNE_MAX_ENGAGEMENT_SCORE = 70.0
+DEFAULT_FLOP_PRUNE_MIN_LIKES: dict[str, int] = dict(DEFAULT_PLATFORM_MIN_LIKES_FLOOR)
+DEFAULT_FLOP_PRUNE_MIN_VIEWS: dict[str, int] = {
+    k: v for k, v in DEFAULT_PLATFORM_MIN_VIEWS_FLOOR.items() if v > 0
+}
+DEFAULT_FLOP_PRUNE_YT_SHORTS_MIN_VIEWS = DEFAULT_YOUTUBE_SHORTS_MIN_VIEWS_FLOOR
+DEFAULT_FLOP_PRUNE_YT_SHORTS_MIN_LIKES = DEFAULT_YOUTUBE_SHORTS_MIN_LIKES_FLOOR
+DEFAULT_FLOP_PRUNE_PROTECT_CONTENT_SCORE = 78.0
+DEFAULT_FLOP_PRUNE_PROTECT_GRADES: frozenset[str] = frozenset({"A"})
+DEFAULT_FLOP_PRUNE_MIN_AGE_HOURS = 120.0
 DEFAULT_FOLLOWER_VIRAL_VIEW_RATIO = 2.0
 DEFAULT_FOLLOWER_VIRAL_LIKE_RATIO = 0.50
 
@@ -517,8 +532,10 @@ def _default_reco_db_path(data_dir: str | os.PathLike[str] | None = None) -> Pat
     env_path = os.environ.get("RUB_RECO_DB_PATH", "").strip()
     if env_path:
         return Path(env_path)
-    candidate = runner_data_dir(data_dir) / "rub-web" / "rub_reco.sqlite3"
-    if candidate.is_file():
+    from feedcrawler.warehouse_reconcile import rub_reco_db_path
+
+    candidate = rub_reco_db_path(warehouse_root(data_dir=data_dir))
+    if os.environ.get("RUB_RECO_DB", "").strip() or candidate.is_file():
         return candidate
     return REPO_ROOT / "app" / "rub-web" / "data" / "rub_reco.sqlite3"
 
@@ -1149,6 +1166,105 @@ def plan_low_value_prune(
     }
 
 
+def _prune_video_bundle_media(
+    conn: sqlite3.Connection,
+    root: Path,
+    *,
+    video_key: str,
+    bundle_rel: str,
+    now_iso: str,
+    retention_tier: str = "pruned_low_value",
+    prune_reason: str | None = None,
+) -> tuple[bool, int]:
+    """Delete heavy media subdirectories for one bundle while preserving manifest & SQLite row."""
+    rel = str(bundle_rel or "").strip()
+    if not rel:
+        return False, 0
+    videos_root = (root / "videos").resolve()
+    try:
+        bundle_dir = resolve_relpath(root, rel).resolve()
+    except ValueError:
+        return False, 0
+    if (
+        not bundle_dir.is_dir()
+        or bundle_dir == videos_root
+        or bundle_dir.parent == videos_root
+        or not bundle_dir.is_relative_to(videos_root)
+    ):
+        return False, 0
+
+    freed_bytes = 0
+    pruned_prefixes = tuple(f"{rel.rstrip('/')}/{sub}/" for sub in PRUNE_MEDIA_SUBDIRS)
+    for sub in PRUNE_MEDIA_SUBDIRS:
+        sub_dir = bundle_dir / sub
+        if sub_dir.is_dir():
+            for fp in sub_dir.rglob("*"):
+                if fp.is_file():
+                    try:
+                        freed_bytes += fp.stat().st_size
+                    except OSError:
+                        pass
+            shutil.rmtree(sub_dir, ignore_errors=True)
+
+    manifest_path = bundle_dir / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["source_status"] = "pruned_low_value"
+            manifest["audio_gate_status"] = "media_missing"
+            manifest["retention_tier"] = retention_tier
+            if prune_reason:
+                manifest["prune_reason"] = prune_reason
+            manifest["pruned_at"] = now_iso
+            manifest["updated_at"] = now_iso
+            if isinstance(manifest.get("assets"), list):
+                kept_assets = []
+                for asset in manifest["assets"]:
+                    if not isinstance(asset, dict):
+                        continue
+                    arel = str(asset.get("relpath") or "")
+                    if any(arel.startswith(pref) for pref in pruned_prefixes):
+                        continue
+                    try:
+                        if arel and not resolve_relpath(root, arel).is_file():
+                            continue
+                    except ValueError:
+                        continue
+                    kept_assets.append(asset)
+                manifest["assets"] = kept_assets
+            _write_json_atomic(manifest_path, manifest)
+        except (OSError, ValueError):
+            pass
+
+    asset_rows = conn.execute(
+        "SELECT asset_id, relpath FROM assets WHERE video_key = ?",
+        (video_key,),
+    ).fetchall()
+    for arow in asset_rows:
+        arel = str(arow["relpath"] or "")
+        missing_on_disk = False
+        try:
+            missing_on_disk = bool(arel) and not resolve_relpath(root, arel).is_file()
+        except ValueError:
+            missing_on_disk = True
+        if missing_on_disk or any(arel.startswith(pref) for pref in pruned_prefixes):
+            conn.execute("DELETE FROM assets WHERE asset_id = ?", (arow["asset_id"],))
+
+    conn.execute(
+        """
+        UPDATE videos
+        SET has_video = 0,
+            has_extracted_audio = 0,
+            source_status = 'pruned_low_value',
+            audio_gate_status = 'media_missing',
+            updated_at = ?
+        WHERE video_key = ?
+        """,
+        (now_iso, video_key),
+    )
+    return True, freed_bytes
+
+
 def apply_low_value_prune(
     *,
     data_dir: str | os.PathLike[str] | None = None,
@@ -1181,76 +1297,335 @@ def apply_low_value_prune(
 
     with connect_db(root) as conn:
         for item in plan["candidates"]:
-            bundle_rel = str(item["bundle_relpath"] or "")
-            bundle_dir = root / bundle_rel
-            if not bundle_dir.is_dir():
-                continue
-            pruned_prefixes = tuple(
-                f"{bundle_rel.rstrip('/')}/{sub}/" for sub in PRUNE_MEDIA_SUBDIRS
+            pruned, bytes_here = _prune_video_bundle_media(
+                conn,
+                root,
+                video_key=str(item["video_key"]),
+                bundle_rel=str(item["bundle_relpath"] or ""),
+                now_iso=now_iso,
+                retention_tier="pruned_low_value",
+                prune_reason="grade_d_low_value",
             )
-            for sub in PRUNE_MEDIA_SUBDIRS:
-                sub_dir = bundle_dir / sub
-                if sub_dir.is_dir():
-                    for fp in sub_dir.rglob("*"):
-                        if fp.is_file():
-                            try:
-                                freed_bytes += fp.stat().st_size
-                            except OSError:
-                                pass
-                    shutil.rmtree(sub_dir, ignore_errors=True)
-            manifest_path = bundle_dir / "manifest.json"
-            if manifest_path.is_file():
-                try:
-                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    manifest["source_status"] = "pruned_low_value"
-                    manifest["audio_gate_status"] = "media_missing"
-                    manifest["retention_tier"] = "pruned_low_value"
-                    manifest["pruned_at"] = now_iso
-                    manifest["updated_at"] = now_iso
-                    if isinstance(manifest.get("assets"), list):
-                        kept_assets = []
-                        for asset in manifest["assets"]:
-                            if not isinstance(asset, dict):
-                                continue
-                            arel = str(asset.get("relpath") or "")
-                            if any(arel.startswith(pref) for pref in pruned_prefixes):
-                                continue
-                            try:
-                                if arel and not resolve_relpath(root, arel).is_file():
-                                    continue
-                            except ValueError:
-                                continue
-                            kept_assets.append(asset)
-                        manifest["assets"] = kept_assets
-                    _write_json_atomic(manifest_path, manifest)
-                except (OSError, ValueError):
-                    pass
-            asset_rows = conn.execute(
-                "SELECT asset_id, relpath FROM assets WHERE video_key = ?",
-                (item["video_key"],),
-            ).fetchall()
-            for arow in asset_rows:
-                arel = str(arow["relpath"] or "")
-                missing_on_disk = False
-                try:
-                    missing_on_disk = bool(arel) and not resolve_relpath(root, arel).is_file()
-                except ValueError:
-                    missing_on_disk = True
-                if missing_on_disk or any(arel.startswith(pref) for pref in pruned_prefixes):
-                    conn.execute("DELETE FROM assets WHERE asset_id = ?", (arow["asset_id"],))
-            conn.execute(
+            if pruned:
+                pruned_count += 1
+                freed_bytes += bytes_here
+        conn.commit()
+
+    return {
+        **plan,
+        "dry_run": False,
+        "applied": True,
+        "pruned_count": pruned_count,
+        "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+    }
+
+
+def plan_flop_video_prune(
+    *,
+    data_dir: str | os.PathLike[str] | None = None,
+    warehouse_dir: str | os.PathLike[str] | None = None,
+    reco_db_path: str | Path | None = None,
+    platform_min_likes: dict[str, int] | None = None,
+    platform_min_views: dict[str, int] | None = None,
+    youtube_shorts_min_views: int | None = None,
+    youtube_shorts_min_likes: int | None = None,
+    protect_content_score: float = DEFAULT_FLOP_PRUNE_PROTECT_CONTENT_SCORE,
+    protect_grades: Iterable[str] = DEFAULT_FLOP_PRUNE_PROTECT_GRADES,
+    min_age_hours: float = DEFAULT_FLOP_PRUNE_MIN_AGE_HOURS,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Read-only plan of low-engagement flop media bundles eligible for safe media pruning.
+
+    Default floors (balanced):
+      - Douyin & TikTok: ``likes < 10,000``
+      - YouTube long-form (>90s): ``views < 20,000`` or ``likes < 500``
+      - YouTube Shorts (<=90s or ``/shorts/``): ``views < 50,000`` or ``likes < 2,000``
+      - Bilibili: ``views < 20,000`` or ``likes < 1,000``
+
+    ALWAYS protects:
+      - Videos liked/saved/completed by the user in Rub-Web (``user_liked``).
+      - High-quality videos (``quality_grade`` in ``protect_grades`` or
+        ``content_score >= protect_content_score``).
+      - Fresh posts younger than ``min_age_hours`` (default 120h / 5 days).
+      - Missing metric values (never assumes ``NULL`` is zero).
+    """
+    data_path = runner_data_dir(data_dir)
+    root = warehouse_root(warehouse_dir=warehouse_dir, data_dir=data_path)
+    db_path = warehouse_db_path(root)
+    if not db_path.is_file():
+        return {"ok": False, "error": "warehouse_db_missing", "candidates": []}
+
+    likes_thresholds = {
+        str(k).strip().lower(): int(v)
+        for k, v in (
+            platform_min_likes if platform_min_likes is not None else DEFAULT_FLOP_PRUNE_MIN_LIKES
+        ).items()
+        if int(v) > 0
+    }
+    views_thresholds = {
+        str(k).strip().lower(): int(v)
+        for k, v in (
+            platform_min_views if platform_min_views is not None else DEFAULT_FLOP_PRUNE_MIN_VIEWS
+        ).items()
+        if int(v) > 0
+    }
+    yt_short_views = (
+        max(0, int(youtube_shorts_min_views))
+        if youtube_shorts_min_views is not None
+        else (DEFAULT_FLOP_PRUNE_YT_SHORTS_MIN_VIEWS if "youtube" in views_thresholds else 0)
+    )
+    yt_short_likes = (
+        max(0, int(youtube_shorts_min_likes))
+        if youtube_shorts_min_likes is not None
+        else (DEFAULT_FLOP_PRUNE_YT_SHORTS_MIN_LIKES if "youtube" in likes_thresholds else 0)
+    )
+    protected_grade_set = {str(g).strip().upper() for g in (protect_grades or ()) if str(g).strip()}
+    ref_now = (now or datetime.now(UTC)).astimezone(UTC)
+    eff_min_age_sec = max(0.0, float(min_age_hours)) * 3600.0
+    user_liked, _ = _load_rub_user_feedback(reco_db_path, data_dir=data_path)
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
+    try:
+        rows = [
+            dict(r)
+            for r in conn.execute(
                 """
-                UPDATE videos
-                SET has_video = 0,
-                    has_extracted_audio = 0,
-                    source_status = 'pruned_low_value',
-                    audio_gate_status = 'media_missing',
-                    updated_at = ?
-                WHERE video_key = ?
-                """,
-                (now_iso, item["video_key"]),
+                SELECT v.video_key, v.platform, v.post_id, v.bundle_relpath, v.account_handle,
+                       v.profile_url, v.post_url, v.title, v.duration_sec, v.has_video,
+                       v.source_status, v.views, v.likes, v.content_score, v.quality_grade,
+                       v.published_at,
+                       EXISTS(
+                           SELECT 1 FROM assets a
+                           WHERE a.video_key = v.video_key
+                             AND a.role IN ('video', 'live_video', 'image', 'audio')
+                       ) AS has_media_asset
+                FROM videos v
+                WHERE v.source_status NOT IN (
+                    'pruned_low_value', 'missing_source_media', 'media_missing', 'corrupt_media'
+                )
+                """
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+    videos_root = (root / "videos").resolve()
+    candidates: list[dict[str, Any]] = []
+    by_platform: dict[str, int] = defaultdict(int)
+    protected_counts = {
+        "user_engaged": 0,
+        "high_quality_grade": 0,
+        "high_content_score": 0,
+        "too_fresh": 0,
+    }
+    total_reclaimable_bytes = 0
+
+    for r in rows:
+        plat = str(r.get("platform") or "").strip().lower()
+        min_likes = likes_thresholds.get(plat, 0)
+        min_views = views_thresholds.get(plat, 0)
+        is_yt_short = plat == "youtube" and is_youtube_short_item(r)
+        if is_yt_short:
+            if yt_short_views > 0:
+                min_views = yt_short_views
+            if yt_short_likes > 0:
+                min_likes = yt_short_likes
+        if min_likes <= 0 and min_views <= 0:
+            continue
+        if int(r.get("has_video") or 0) != 1 and int(r.get("has_media_asset") or 0) != 1:
+            continue
+
+        raw_likes = r.get("likes")
+        likes_val = (
+            int(raw_likes)
+            if isinstance(raw_likes, (int, float))
+            and not isinstance(raw_likes, bool)
+            and raw_likes >= 0
+            else None
+        )
+        raw_views = r.get("views")
+        views_val = (
+            int(raw_views)
+            if isinstance(raw_views, (int, float))
+            and not isinstance(raw_views, bool)
+            and raw_views >= 0
+            else None
+        )
+
+        hit_views = bool(min_views > 0 and views_val is not None and views_val < min_views)
+        hit_likes = bool(min_likes > 0 and likes_val is not None and likes_val < min_likes)
+        if not (hit_views or hit_likes):
+            continue
+
+        vkey = str(r["video_key"])
+        if vkey in user_liked:
+            protected_counts["user_engaged"] += 1
+            continue
+
+        grade = str(r.get("quality_grade") or "").strip().upper()
+        if grade and grade in protected_grade_set:
+            protected_counts["high_quality_grade"] += 1
+            continue
+
+        cs = r.get("content_score")
+        if (
+            protect_content_score is not None
+            and isinstance(cs, (int, float))
+            and not isinstance(cs, bool)
+            and float(cs) >= float(protect_content_score)
+        ):
+            protected_counts["high_content_score"] += 1
+            continue
+
+        if eff_min_age_sec > 0.0 and r.get("published_at"):
+            pub_dt = parse_iso_timestamp(str(r["published_at"]))
+            if pub_dt is not None and (ref_now - pub_dt).total_seconds() < eff_min_age_sec:
+                protected_counts["too_fresh"] += 1
+                continue
+
+        bundle_rel = str(r.get("bundle_relpath") or "").strip()
+        if not bundle_rel:
+            continue
+        try:
+            bundle_dir = resolve_relpath(root, bundle_rel).resolve()
+        except ValueError:
+            continue
+        if (
+            not bundle_dir.is_dir()
+            or bundle_dir == videos_root
+            or bundle_dir.parent == videos_root
+            or not bundle_dir.is_relative_to(videos_root)
+        ):
+            continue
+
+        reclaim_bytes = 0
+        for sub in PRUNE_MEDIA_SUBDIRS:
+            sub_dir = bundle_dir / sub
+            if sub_dir.is_dir():
+                for fp in sub_dir.rglob("*"):
+                    if fp.is_file():
+                        try:
+                            reclaim_bytes += fp.stat().st_size
+                        except OSError:
+                            pass
+        total_reclaimable_bytes += reclaim_bytes
+        by_platform[plat] += 1
+        if is_yt_short:
+            prune_reason = f"below_youtube_shorts_floor:{min_views}v/{min_likes}l"
+        elif hit_views and hit_likes:
+            prune_reason = f"below_floor:{min_views}v/{min_likes}l"
+        elif hit_views:
+            prune_reason = f"below_views_floor:{min_views}"
+        else:
+            prune_reason = f"below_likes_floor:{min_likes}"
+
+        candidates.append(
+            {
+                "video_key": vkey,
+                "platform": plat,
+                "account_handle": r.get("account_handle"),
+                "title": (r.get("title") or "")[:100],
+                "views": views_val,
+                "likes": likes_val,
+                "min_views_floor": min_views,
+                "min_likes_floor": min_likes,
+                "prune_reason": prune_reason,
+                "quality_grade": grade or None,
+                "content_score": round(float(cs), 1)
+                if isinstance(cs, (int, float)) and not isinstance(cs, bool)
+                else None,
+                "bundle_relpath": bundle_rel,
+                "reclaimable_mb": round(reclaim_bytes / (1024 * 1024), 2),
+            }
+        )
+
+    candidates.sort(
+        key=lambda item: (
+            item["likes"] if item["likes"] is not None else 10**9,
+            item["views"] if item["views"] is not None else 10**9,
+            -item["reclaimable_mb"],
+            item["video_key"],
+        )
+    )
+    return {
+        "ok": True,
+        "dry_run": True,
+        "thresholds": {
+            "min_likes": likes_thresholds,
+            "min_views": views_thresholds,
+            "youtube_shorts_min_views": yt_short_views,
+            "youtube_shorts_min_likes": yt_short_likes,
+        },
+        "protect_content_score": float(protect_content_score),
+        "protect_grades": sorted(protected_grade_set),
+        "candidate_count": len(candidates),
+        "by_platform": dict(by_platform),
+        "reclaimable_mb": round(total_reclaimable_bytes / (1024 * 1024), 2),
+        "protected_counts": protected_counts,
+        "candidates": candidates,
+    }
+
+
+def apply_flop_video_prune(
+    *,
+    data_dir: str | os.PathLike[str] | None = None,
+    warehouse_dir: str | os.PathLike[str] | None = None,
+    reco_db_path: str | Path | None = None,
+    apply: bool = False,
+    platform_min_likes: dict[str, int] | None = None,
+    platform_min_views: dict[str, int] | None = None,
+    youtube_shorts_min_views: int | None = None,
+    youtube_shorts_min_likes: int | None = None,
+    protect_content_score: float = DEFAULT_FLOP_PRUNE_PROTECT_CONTENT_SCORE,
+    protect_grades: Iterable[str] = DEFAULT_FLOP_PRUNE_PROTECT_GRADES,
+    min_age_hours: float = DEFAULT_FLOP_PRUNE_MIN_AGE_HOURS,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Prune heavy media for low-engagement flop videos ONLY when ``apply=True``.
+
+    Preserves manifest + SQLite row (``source_status='pruned_low_value'``) so future
+    crawls never re-download pruned flops and Rub-Web immediately hides them.
+    """
+    plan = plan_flop_video_prune(
+        data_dir=data_dir,
+        warehouse_dir=warehouse_dir,
+        reco_db_path=reco_db_path,
+        platform_min_likes=platform_min_likes,
+        platform_min_views=platform_min_views,
+        youtube_shorts_min_views=youtube_shorts_min_views,
+        youtube_shorts_min_likes=youtube_shorts_min_likes,
+        protect_content_score=protect_content_score,
+        protect_grades=protect_grades,
+        min_age_hours=min_age_hours,
+        now=now,
+    )
+    if not plan.get("ok") or not apply:
+        return {**plan, "applied": False, "pruned_count": 0, "freed_mb": 0.0}
+
+    data_path = runner_data_dir(data_dir)
+    root = warehouse_root(warehouse_dir=warehouse_dir, data_dir=data_path)
+    now_iso = _iso_utc()
+    pruned_count = 0
+    freed_bytes = 0
+
+    with connect_db(root) as conn:
+        for item in plan["candidates"]:
+            pruned, bytes_here = _prune_video_bundle_media(
+                conn,
+                root,
+                video_key=str(item["video_key"]),
+                bundle_rel=str(item["bundle_relpath"] or ""),
+                now_iso=now_iso,
+                retention_tier="pruned_flop",
+                prune_reason=str(
+                    item.get("prune_reason") or f"below_likes_floor:{item['min_likes_floor']}"
+                ),
             )
-            pruned_count += 1
+            if pruned:
+                pruned_count += 1
+                freed_bytes += bytes_here
         conn.commit()
 
     return {
@@ -1264,7 +1639,7 @@ def apply_low_value_prune(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Tier-3 Pre-Download Model Calibration & Safe Low-Value Prune"
+        description="Tier-3 Pre-Download Model Calibration & Safe Low-Value/Flop Prune"
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("calibrate", help="Fit _state/predownload_model.json on warehouse.sqlite3")
@@ -1274,10 +1649,84 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Explicitly delete media/frames of strict Grade-D non-viral videos (default: dry-run)",
     )
+    p_flops = sub.add_parser(
+        "prune-flops",
+        help="Plan (or explicitly apply) Douyin/TikTok/YouTube/Bilibili flop media cleanup",
+    )
+    p_flops.add_argument(
+        "--apply",
+        action="store_true",
+        help="Explicitly delete media/frames of flop videos (default: dry-run)",
+    )
+    p_flops.add_argument(
+        "--douyin-min-likes",
+        type=int,
+        default=DEFAULT_FLOP_PRUNE_MIN_LIKES["douyin"],
+    )
+    p_flops.add_argument(
+        "--tiktok-min-likes",
+        type=int,
+        default=DEFAULT_FLOP_PRUNE_MIN_LIKES["tiktok"],
+    )
+    p_flops.add_argument(
+        "--youtube-min-views",
+        type=int,
+        default=DEFAULT_FLOP_PRUNE_MIN_VIEWS["youtube"],
+    )
+    p_flops.add_argument(
+        "--youtube-min-likes",
+        type=int,
+        default=DEFAULT_FLOP_PRUNE_MIN_LIKES["youtube"],
+    )
+    p_flops.add_argument(
+        "--youtube-shorts-min-views",
+        type=int,
+        default=DEFAULT_FLOP_PRUNE_YT_SHORTS_MIN_VIEWS,
+    )
+    p_flops.add_argument(
+        "--youtube-shorts-min-likes",
+        type=int,
+        default=DEFAULT_FLOP_PRUNE_YT_SHORTS_MIN_LIKES,
+    )
+    p_flops.add_argument(
+        "--bilibili-min-views",
+        type=int,
+        default=DEFAULT_FLOP_PRUNE_MIN_VIEWS["bilibili"],
+    )
+    p_flops.add_argument(
+        "--bilibili-min-likes",
+        type=int,
+        default=DEFAULT_FLOP_PRUNE_MIN_LIKES["bilibili"],
+    )
+    p_flops.add_argument(
+        "--protect-content-score",
+        type=float,
+        default=DEFAULT_FLOP_PRUNE_PROTECT_CONTENT_SCORE,
+    )
     args = parser.parse_args(argv)
     if args.cmd == "calibrate":
         res = fit_predownload_model(write_state=True)
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "prune-flops":
+        res = apply_flop_video_prune(
+            apply=bool(args.apply),
+            platform_min_likes={
+                "douyin": max(0, int(args.douyin_min_likes)),
+                "tiktok": max(0, int(args.tiktok_min_likes)),
+                "youtube": max(0, int(args.youtube_min_likes)),
+                "bilibili": max(0, int(args.bilibili_min_likes)),
+            },
+            platform_min_views={
+                "youtube": max(0, int(args.youtube_min_views)),
+                "bilibili": max(0, int(args.bilibili_min_views)),
+            },
+            youtube_shorts_min_views=max(0, int(args.youtube_shorts_min_views)),
+            youtube_shorts_min_likes=max(0, int(args.youtube_shorts_min_likes)),
+            protect_content_score=float(args.protect_content_score),
+        )
+        summary = {k: v for k, v in res.items() if k != "candidates"}
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
     res = apply_low_value_prune(apply=bool(args.apply))
     print(json.dumps(res, ensure_ascii=False, indent=2))

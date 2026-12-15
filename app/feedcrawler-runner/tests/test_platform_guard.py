@@ -200,6 +200,36 @@ class PlatformGuardUnitTests(unittest.TestCase):
             open_mock.assert_called_once()
             close_mock.assert_called_once_with(fake_proc, debug_port=info["port"])
 
+    def test_shared_chrome_session_registers_lease_and_preserves_chrome_when_other_project_active(
+        self,
+    ):
+        fake_proc = SimpleNamespace(poll=lambda: None)
+        with tempfile.TemporaryDirectory() as state_dir:
+            with (
+                mock.patch.dict(os.environ, {"SF_CHROME_STATE_DIR": state_dir}),
+                mock.patch.object(platform_guard, "use_runtime_chrome_profile", return_value=False),
+                mock.patch.object(
+                    platform_guard, "find_running_chrome_devtools", return_value=None
+                ),
+                mock.patch.object(platform_guard, "open_chrome", return_value=(None, fake_proc)),
+                mock.patch.object(
+                    platform_guard,
+                    "devtools_version_info",
+                    return_value={"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/3"},
+                ),
+                mock.patch.object(
+                    platform_guard, "_has_other_process_chrome_lease", return_value=True
+                ),
+                mock.patch.object(platform_guard, "terminate_browser_process") as close_mock,
+                mock.patch.object(platform_guard, "cleanup_runtime_profile"),
+            ):
+                with platform_guard.shared_chrome_session("tiktok", debug_port=9222) as info:
+                    self.assertTrue(info["owned"])
+                    leases = list((Path(state_dir) / "leases").glob("*/lease-fc-*.json"))
+                    self.assertEqual(len(leases), 1)
+                self.assertEqual(list((Path(state_dir) / "leases").glob("*/lease-fc-*.json")), [])
+                close_mock.assert_not_called()
+
     def test_crawl_cadence_5_day_rotation_buckets_and_next_day_retry(self):
         base = datetime(2026, 12, 10, 6, 0, 0, tzinfo=UTC)
         targets = [
@@ -786,6 +816,34 @@ class ManageCrawlAndAccountPoolsIntegrationTests(unittest.TestCase):
         self.assertEqual(payload["access_status"], "accessible")
         self.assertFalse(payload["complete"])
         self.assertIsNone(payload["latest_post_at"])
+
+        # When data_dir has a fresh baseline latest_post_at (<=24h), forward it to Account_Checks
+        with tempfile.TemporaryDirectory() as temp:
+            from feedcrawler import channel_baseline
+
+            fresh_now = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+            channel_baseline.save_channel_baseline(
+                "https://www.tiktok.com/@a",
+                {
+                    "platform": "tiktok",
+                    "evaluated_at": fresh_now,
+                    "latest_post_at": "2026-10-01T00:00:00Z",
+                    "baseline_available": True,
+                    "baseline_median": 5000.0,
+                },
+                data_dir=temp,
+            )
+            posted_with_bl = []
+            sync_cloud.report_crawl_accessibility_checks(
+                crawl_results,
+                api_request_fn=lambda m, p, body, timeout=30: (
+                    posted_with_bl.append(body) or {"action": "none"}
+                ),
+                data_dir=temp,
+            )
+            self.assertEqual(len(posted_with_bl), 1)
+            self.assertEqual(posted_with_bl[0]["latest_post_at"], "2026-10-01T00:00:00Z")
+            self.assertFalse(posted_with_bl[0]["complete"])
 
     def test_morning_intake_passes_exclude_platforms_when_in_cooldown(self):
         with tempfile.TemporaryDirectory() as temp:

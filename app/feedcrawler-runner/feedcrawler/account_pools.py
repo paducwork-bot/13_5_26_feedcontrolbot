@@ -74,6 +74,7 @@ from feedcrawler.platform_guard import (
     shared_chrome_session,
 )
 from feedcrawler.recommendations import process_recommendation_requests
+from feedcrawler.runtime import DEFAULT_ML_LOCK_PATH, runner_lock
 from feedcrawler.sync_cloud import api_request
 from feedcrawler.taste_profile import sync_taste_profile_if_needed
 from feedcrawler.urls import classify_social_url
@@ -1757,6 +1758,35 @@ def _maintenance_check_delay_seconds() -> float:
     return maintenance_delay_seconds()
 
 
+def run_pool_maintenance(task, *args, **kwargs) -> dict:
+    """Pool callers hold the crawl lock. Never wait behind daily offline ML."""
+    with runner_lock(DEFAULT_ML_LOCK_PATH, env_held_var="FEEDCONTROL_ML_LOCK_HELD") as acquired:
+        if not acquired:
+            return {"skipped": "ml_lock_busy"}
+        return task(*args, **kwargs)
+
+
+def _enrich_pool_videos(data_dir: Path, keys: list[str]) -> dict:
+    try:
+        from feedcrawler.warehouse import enrich_warehouse_videos
+
+        try:
+            concurrency = int(os.environ.get("WAREHOUSE_AUTO_ENRICH_CONCURRENCY", "2") or 2)
+        except ValueError:
+            concurrency = 2
+        return run_pool_maintenance(
+            enrich_warehouse_videos,
+            data_dir=data_dir,
+            video_keys=keys,
+            version=os.environ.get("WAREHOUSE_AUTO_ENRICH_VERSION", "").strip() or "auto_v3",
+            concurrency=max(1, min(8, concurrency)),
+            run_extract_audio=False,
+            run_backfill_metrics=False,
+        )
+    except Exception as exc:
+        return {"error": type(exc).__name__}
+
+
 def run_cycle(
     max_jobs=3,
     maintenance=False,
@@ -1779,7 +1809,8 @@ def run_cycle(
     try:
         from feedcrawler.weak_accounts import reconcile_archived_weak_account_videos
 
-        archived_cleanup = reconcile_archived_weak_account_videos(
+        archived_cleanup = run_pool_maintenance(
+            reconcile_archived_weak_account_videos,
             api_request,
             data_dir=data_dir,
         )
@@ -1787,49 +1818,26 @@ def run_cycle(
             report["archived_video_cleanup"] = archived_cleanup
     except Exception as exc:
         LOGGER.warning("Archived weak-account cleanup skipped (%s)", type(exc).__name__)
+    if auto_enrich_backfill is None:
+        auto_enrich_backfill = os.environ.get("WAREHOUSE_AUTO_ENRICH", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
     if (
         promotion["approved_reviews"]
         or promotion["cleaned_reviews"]
         or promotion["ingested_videos"]
     ):
         report["warehouse_promotion"] = promotion
-        should_enrich_promotion = (
-            auto_enrich_backfill
-            if auto_enrich_backfill is not None
-            else (
-                os.environ.get("WAREHOUSE_AUTO_ENRICH", "1").strip().lower()
-                not in {"0", "false", "no", "off"}
-            )
-        )
         promoted_keys = [
             str(key).strip()
             for key in (promotion.get("ingested_video_keys") or [])
             if str(key).strip()
         ]
-        if promotion["ingested_videos"] > 0 and promoted_keys and should_enrich_promotion:
-            try:
-                from feedcrawler.warehouse import enrich_warehouse_videos
-
-                enrich_ver = (
-                    os.environ.get("WAREHOUSE_AUTO_ENRICH_VERSION", "auto_v3").strip() or "auto_v3"
-                )
-                try:
-                    enrich_conc = max(
-                        1,
-                        min(8, int(os.environ.get("WAREHOUSE_AUTO_ENRICH_CONCURRENCY", "2") or 2)),
-                    )
-                except ValueError:
-                    enrich_conc = 2
-                report["warehouse_enrichment"] = enrich_warehouse_videos(
-                    data_dir=data_dir,
-                    video_keys=promoted_keys,
-                    version=enrich_ver,
-                    concurrency=enrich_conc,
-                    run_extract_audio=False,
-                    run_backfill_metrics=False,
-                )
-            except Exception as exc:
-                report["warehouse_enrichment"] = {"error": type(exc).__name__}
+        if promotion["ingested_videos"] > 0 and promoted_keys and auto_enrich_backfill:
+            report["warehouse_enrichment"] = _enrich_pool_videos(data_dir, promoted_keys)
 
     def get_policies():
         nonlocal policies
@@ -2130,38 +2138,10 @@ def run_cycle(
     # Enrich newly backfilled videos immediately (ASR + auto_v3 + engagement.v2 + ranking.v2)
     # when run_cycle executes standalone (run_daily passes auto_enrich_backfill=False and runs
     # run_morning_warehouse_enrich right after closing Chrome).
-    should_enrich_backfill = (
-        auto_enrich_backfill
-        if auto_enrich_backfill is not None
-        else (
-            os.environ.get("WAREHOUSE_AUTO_ENRICH", "1").strip().lower()
-            not in {"0", "false", "no", "off"}
+    if backfill_ingested_keys and auto_enrich_backfill:
+        report["warehouse_backfill_enrichment"] = _enrich_pool_videos(
+            data_dir, backfill_ingested_keys
         )
-    )
-    if backfill_ingested_keys and should_enrich_backfill:
-        try:
-            from feedcrawler.warehouse import enrich_warehouse_videos
-
-            enrich_ver = (
-                os.environ.get("WAREHOUSE_AUTO_ENRICH_VERSION", "auto_v3").strip() or "auto_v3"
-            )
-            try:
-                enrich_conc = max(
-                    1,
-                    min(8, int(os.environ.get("WAREHOUSE_AUTO_ENRICH_CONCURRENCY", "2") or 2)),
-                )
-            except ValueError:
-                enrich_conc = 2
-            report["warehouse_backfill_enrichment"] = enrich_warehouse_videos(
-                data_dir=data_dir,
-                video_keys=backfill_ingested_keys,
-                version=enrich_ver,
-                concurrency=enrich_conc,
-                run_extract_audio=False,
-                run_backfill_metrics=False,
-            )
-        except Exception as exc:
-            report["warehouse_backfill_enrichment"] = {"error": type(exc).__name__}
 
     # Keep User_Taste_Profiles synchronized and process queued /find_new recommendation
     # requests after manual intake jobs, independent of ENABLE_ACCOUNT_DISCOVERY.
@@ -2302,8 +2282,10 @@ def run_cycle(
             try:
                 from feedcrawler.weak_accounts import sync_weak_accounts_for_review
 
-                weak_res = sync_weak_accounts_for_review(
+                weak_res = run_pool_maintenance(
+                    sync_weak_accounts_for_review,
                     api_request,
+                    reconcile_cleanup=False,
                     data_dir=data_dir,
                     notify=True,
                 )

@@ -65,12 +65,13 @@ def main():
     if not acquire_lock(lock):
         return 0
     try:
-        from feedcrawler.account_pools import api_request, run_cycle
+        from feedcrawler.account_pools import api_request, run_cycle, run_pool_maintenance
 
         if args.cleanup_archived_videos:
             from feedcrawler.weak_accounts import reconcile_archived_weak_account_videos
 
-            cleanup_res = reconcile_archived_weak_account_videos(
+            cleanup_res = run_pool_maintenance(
+                reconcile_archived_weak_account_videos,
                 api_request,
                 data_dir=runner_data_dir(),
             )
@@ -80,7 +81,8 @@ def main():
         if args.sync_weak_accounts:
             from feedcrawler.weak_accounts import sync_weak_accounts_for_review
 
-            weak_result = sync_weak_accounts_for_review(
+            weak_result = run_pool_maintenance(
+                sync_weak_accounts_for_review,
                 api_request,
                 data_dir=runner_data_dir(),
                 notify=True,

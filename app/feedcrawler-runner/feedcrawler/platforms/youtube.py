@@ -25,6 +25,11 @@ from feedcrawler.channel_baseline import (
 )
 from feedcrawler.chrome import (
     DEFAULT_RUNTIME_TEMP_DIR,
+    close_cdp_tab,
+    find_running_chrome_devtools,
+    open_cdp_tab,
+    register_chrome_lease,
+    release_chrome_lease,
 )
 from feedcrawler.chrome import (
     cleanup_runtime_profile as _cleanup_runtime_profile,
@@ -60,6 +65,7 @@ from feedcrawler.media_quality import (
     needs_quality_warning,
     notify_low_video_quality,
     probe_video_quality,
+    yt_dlp_video_format_options,
 )
 from feedcrawler.paths import post_output_dir as _post_output_dir
 from feedcrawler.paths import write_crawl_marker as _write_crawl_marker
@@ -781,12 +787,12 @@ def _downloader_args(
         else:
             args.extend(["--write-sub", "--write-auto-sub", "--sub-lang", subtitle_languages])
     else:
-        # Always pull highest available video + highest available original-language audio
-        # (no 1080p/codec cap). Putting `lang` first keeps original audio ahead of dubbed tracks.
-        formats = "bestvideo+bestaudio/best"
+        # Pull highest available video up to CRAWLER_MAX_VIDEO_HEIGHT (default 1440p / 2K,
+        # orientation-safe via yt-dlp `res:<N>`) plus original-language audio ahead of dubs.
+        formats, format_sort = yt_dlp_video_format_options()
         args.extend(["--format", formats, "--merge-output-format", "mp4"])
         if backend == "yt-dlp":
-            args.extend(["--format-sort", "lang,res,fps,hdr:12,vbr,abr,ext:mp4:m4a"])
+            args.extend(["--format-sort", ",".join(format_sort)])
     args.extend(["--", video_url])
     return args
 
@@ -1106,20 +1112,30 @@ def fetch_yt_metadata(
                 return candidates
         except Exception as error:
             errors.append(f"{backend}: {redact_url(error, channel_tab_url)}")
-    runtime_profile = browser_process = cdp = None
+    runtime_profile = browser_process = cdp = target_id = lease = None
+    running = find_running_chrome_devtools(PROFILE_DIR)
+    port = running[0] if running else int(debug_port or DEBUG_PORT)
     try:
-        runtime_profile, browser_process = open_chrome(
-            channel_tab_url, int(debug_port or DEBUG_PORT)
-        )
-        websocket_url = wait_for_youtube_tab(channel_tab_url, int(debug_port or DEBUG_PORT))
+        if running:
+            lease = register_chrome_lease(PROFILE_DIR, port, task="youtube:metadata")
+            target_id, websocket_url = open_cdp_tab(port, channel_tab_url)
+        else:
+            runtime_profile, browser_process = open_chrome(channel_tab_url, port)
+            websocket_url = wait_for_youtube_tab(channel_tab_url, port)
         cdp = CDPClient(websocket_url)
         info = extract_first_video_with_chrome(cdp, include_debug=debug)
         return [_candidate_from_video_info(info)] if info else []
     finally:
-        if cdp is not None:
-            cdp.close()
-        terminate_browser_process(browser_process)
-        cleanup_runtime_profile(runtime_profile)
+        try:
+            if cdp is not None:
+                cdp.close()
+            if target_id:
+                close_cdp_tab(port, target_id)
+        finally:
+            release_chrome_lease(lease)
+            if browser_process is not None:
+                terminate_browser_process(browser_process)
+                cleanup_runtime_profile(runtime_profile)
 
 
 def _write_youtube_status(output_dir, profile_url, post_id, status, result=None):
@@ -1302,7 +1318,9 @@ def crawl_yt_targets(channel_url=None, history_ids=None, limit=5, args=None, no_
         profile_url=channel_url,
         data_dir=output_base,
     )
-    if use_baseline and baseline_report.get("baseline_available"):
+    if use_baseline and (
+        baseline_report.get("baseline_available") or baseline_report.get("latest_post_at")
+    ):
         save_channel_baseline(channel_url, baseline_report, data_dir=output_base)
     _print_ingestion_plan(
         "youtube",

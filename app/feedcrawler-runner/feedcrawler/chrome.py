@@ -4,7 +4,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -13,6 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 from feedcrawler.cdp import CDPClient
@@ -215,11 +215,8 @@ def find_running_chrome_devtools(
         if isinstance(port, int) and port > 0 and port not in candidates:
             candidates.append(port)
     active_port = _devtools_active_port(profile_dir)
-    if active_port and active_port not in candidates:
+    if active_port and not candidates:
         candidates.append(active_port)
-    for port in fallback_ports:
-        if isinstance(port, int) and port > 0 and port not in candidates:
-            candidates.append(port)
 
     for port in candidates:
         info = devtools_version_info(port, timeout=1.5)
@@ -229,10 +226,21 @@ def find_running_chrome_devtools(
     return None
 
 
-def _has_other_process_chrome_lease(debug_port: int | None = None) -> bool:
-    """Return True if another live process holds an active SoftwareFactory Chrome lease on this port."""
+def _chrome_state_root() -> Path | None:
     state_root = os.environ.get("SF_CHROME_STATE_DIR", "").strip()
-    base = Path(state_root).expanduser() if state_root else Path("/Volumes/WD_BLACK/System/Temp/sf-chrome-state")
+    if state_root:
+        return Path(state_root).expanduser()
+    wd_temp = Path("/Volumes/WD_BLACK/System/Temp")
+    if wd_temp.is_dir():
+        return wd_temp / "sf-chrome-state"
+    return None
+
+
+def _has_other_process_chrome_lease(debug_port: int | None = None) -> bool:
+    """Check whether another live process holds a Chrome lease on this port."""
+    base = _chrome_state_root()
+    if base is None:
+        return False
     leases_root = base / "leases"
     if not leases_root.is_dir():
         return False
@@ -245,7 +253,9 @@ def _has_other_process_chrome_lease(debug_port: int | None = None) -> bool:
                     continue
                 pid = int(data.get("pid") or -1)
                 lease_port = data.get("debug_port")
-            except (OSError, ValueError):
+                if lease_port is not None:
+                    lease_port = int(lease_port)
+            except (OSError, TypeError, ValueError):
                 continue
             if debug_port and lease_port is not None and int(lease_port) != int(debug_port):
                 continue
@@ -254,6 +264,56 @@ def _has_other_process_chrome_lease(debug_port: int | None = None) -> bool:
     except OSError:
         return False
     return False
+
+
+def register_chrome_lease(
+    profile_dir: str | os.PathLike[str],
+    debug_port: int | None,
+    *,
+    project: str = "feedcontrolbot",
+    task: str = "",
+    launched_browser: bool = False,
+) -> Path | None:
+    """Register a Chrome lease shared across projects."""
+    base = _chrome_state_root()
+    if base is None:
+        return None
+    profile_name = Path(profile_dir).expanduser().resolve().name or "shared"
+    safe_profile = re.sub(r"[^A-Za-z0-9_-]+", "_", profile_name)
+    session_id = f"fc-{uuid.uuid4().hex[:10]}"
+    leases_dir = base / "leases" / safe_profile
+    lease_path = leases_dir / f"lease-{session_id}.json"
+    payload = {
+        "session_id": session_id,
+        "pid": os.getpid(),
+        "profile": profile_name,
+        "debug_port": int(debug_port) if debug_port else None,
+        "project": project,
+        "task": task,
+        "window_id": None,
+        "target_id": "",
+        "launched_browser": bool(launched_browser),
+        "keep_open": False,
+        "created_at": round(time.time(), 3),
+    }
+    try:
+        leases_dir.mkdir(parents=True, exist_ok=True)
+        tmp = leases_dir / f".{lease_path.name}.tmp.{os.getpid()}.{time.time_ns()}"
+        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, lease_path)
+        return lease_path
+    except OSError:
+        return None
+
+
+def release_chrome_lease(lease_path: Path | None) -> None:
+    """Remove a previously registered SoftwareFactory Chrome lease file."""
+    if lease_path is None:
+        return
+    try:
+        lease_path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def open_cdp_tab(
@@ -265,7 +325,9 @@ def open_cdp_tab(
 ) -> tuple[str, str]:
     info = devtools_version_info(debug_port, timeout=min(timeout, 3.0))
     browser_ws = str((info or {}).get("webSocketDebuggerUrl") or "")
-    want_new_window = _has_other_process_chrome_lease(debug_port) if new_window is None else bool(new_window)
+    want_new_window = (
+        _has_other_process_chrome_lease(debug_port) if new_window is None else bool(new_window)
+    )
     target_id = ""
     if browser_ws:
         cdp = CDPClient(browser_ws, timeout=int(max(5, timeout)))
@@ -540,14 +602,16 @@ def terminate_browser_process(
 
     candidate_ports: list[int] = []
     for cand in (
-        debug_port,
         _extract_debug_port_from_args(proc_args),
+        debug_port,
         _devtools_active_port(profile_dir) if profile_dir else None,
     ):
         if isinstance(cand, int) and cand > 0 and cand not in candidate_ports:
             candidate_ports.append(cand)
 
-    for port in candidate_ports:
+    if candidate_ports and _has_other_process_chrome_lease(candidate_ports[0]):
+        return
+    for port in candidate_ports[:1]:
         if graceful_close_chrome_via_cdp(port):
             try:
                 browser_process.wait(timeout=graceful_timeout)
@@ -576,17 +640,7 @@ def terminate_browser_process(
             except Exception as error:
                 print(f"Failed waiting for Chrome to close via macOS AppKit: {error}")
 
-    try:
-        browser_process.terminate()
-        browser_process.wait(timeout=DEFAULT_TERMINATE_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        browser_process.kill()
-        browser_process.wait(timeout=5)
-    except Exception as error:
-        print(f"Failed to close Chrome runtime process: {error}")
-    if profile_dir:
-        _wait_for_helper_processes_exit(profile_dir, timeout=2.0)
-        clean_stale_chrome_locks(profile_dir)
+    print("Chrome did not close gracefully. Leaving it running.")
 
 
 def close_chrome_profile(
@@ -613,11 +667,17 @@ def close_chrome_profile(
         if isinstance(port, int) and port > 0 and port not in ports:
             ports.append(port)
     active_port = _devtools_active_port(profile_path)
-    if active_port and active_port not in ports:
+    if active_port and not ports:
         ports.append(active_port)
-    for port in fallback_ports:
-        if isinstance(port, int) and port > 0 and port not in ports:
-            ports.append(port)
+    # A configured fallback port alone does not establish profile ownership.
+    if len(ports) > 1 or _has_other_process_chrome_lease(ports[0] if ports else None):
+        return {
+            "ok": False,
+            "message": "Chrome profile in use or ambiguous.",
+            "method": "busy",
+            "closed": [],
+            "normalized_exit_type": False,
+        }
 
     cdp_sent = False
     for port in ports:
@@ -656,38 +716,11 @@ def close_chrome_profile(
                 "normalized_exit_type": normalized,
             }
 
-    remaining = [pid for pid in main_pids if _pid_is_alive(pid)]
-    for pid in remaining:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-
-    if _wait_for_pids_exit(remaining, DEFAULT_TERMINATE_TIMEOUT):
-        _wait_for_helper_processes_exit(profile_path, timeout=2.0)
-        clean_stale_chrome_locks(profile_path)
-        return {
-            "ok": True,
-            "message": f"Closed {len(main_pids)} Chrome main process(es) via SIGTERM.",
-            "closed": main_pids,
-            "method": "sigterm",
-            "normalized_exit_type": False,
-        }
-
-    still_alive = [pid for pid in remaining if _pid_is_alive(pid)]
-    for pid in still_alive:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-    _wait_for_pids_exit(still_alive, 5.0)
-    _wait_for_helper_processes_exit(profile_path, timeout=2.0)
-    clean_stale_chrome_locks(profile_path)
     return {
-        "ok": True,
-        "message": f"Closed {len(main_pids)} Chrome process(es) (forced {len(still_alive)}).",
-        "closed": main_pids,
-        "method": "sigkill",
+        "ok": False,
+        "message": "Chrome did not close gracefully. Leaving it running.",
+        "closed": [],
+        "method": "timeout",
         "normalized_exit_type": False,
     }
 

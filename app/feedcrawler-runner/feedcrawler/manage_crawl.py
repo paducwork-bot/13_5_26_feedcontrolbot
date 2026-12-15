@@ -719,6 +719,7 @@ def run_crawler_target(
     data_dir: Path,
     timeout_seconds: int,
     debug: bool,
+    history_file: Path | None = None,
 ) -> dict:
     profile_url = target["profile_url"]
     platform = target.get("platform") or classify_social_url(profile_url)
@@ -746,14 +747,14 @@ def run_crawler_target(
     env["TELEGRAM_SEND_MEDIA"] = "false"
     env.pop("CRAWLER_HISTORY_IDS", None)
     history_temp_path: Path | None = None
-    try:
+    if history_file is not None:
+        env["CRAWLER_HISTORY_FILE"] = str(history_file)
+    else:
         fd, raw_tmp = tempfile.mkstemp(prefix="crawler_history_", suffix=".txt")
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write("\n".join(sorted(history)))
         history_temp_path = Path(raw_tmp)
         env["CRAWLER_HISTORY_FILE"] = str(history_temp_path)
-    except OSError:
-        env["CRAWLER_HISTORY_IDS"] = "\n".join(sorted(history))
 
     if platform in {"tiktok", "douyin"} or timeout_seconds <= 0:
         hard_timeout = None
@@ -896,10 +897,14 @@ def execute_crawl_plan(
             )
         )
 
-    if worker_count <= 1:
-        for index, target in subprocess_targets:
-            records.append(
-                run_crawler_target(
+    if subprocess_targets:
+        with tempfile.TemporaryDirectory(prefix="crawler_history_") as tmp:
+            history_file = Path(tmp) / "history.txt"
+            history_file.write_text("\n".join(sorted(effective_history)), encoding="utf-8")
+
+            def run_target(pair):
+                index, target = pair
+                return run_crawler_target(
                     target,
                     effective_history,
                     index,
@@ -908,26 +913,14 @@ def execute_crawl_plan(
                     data_path,
                     timeout_seconds,
                     debug,
+                    history_file=history_file,
                 )
-            )
-    elif subprocess_targets:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
-            futures = [
-                executor.submit(
-                    run_crawler_target,
-                    target,
-                    effective_history,
-                    index,
-                    debug_ports[index],
-                    report_dir,
-                    data_path,
-                    timeout_seconds,
-                    debug,
-                )
-                for index, target in subprocess_targets
-            ]
-            for future in concurrent.futures.as_completed(futures):
-                records.append(future.result())
+
+            if worker_count <= 1:
+                records.extend(map(run_target, subprocess_targets))
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
+                    records.extend(executor.map(run_target, subprocess_targets))
 
     sorted_records = sorted(records, key=lambda item: item["index"])
     record_crawl_cadence_results(sorted_records, data_dir=data_path)

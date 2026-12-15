@@ -36,6 +36,21 @@ DEFAULT_LOW_FREQ_FALLBACK_MAX = 15
 DEFAULT_INITIAL_BACKFILL_MAX_SHORTVIDEO = 25
 DEFAULT_INITIAL_BACKFILL_MAX_LONGVIDEO = 10
 DEFAULT_VIRAL_BREAKOUT_MULTIPLIER = 3.0
+DEFAULT_PLATFORM_MIN_LIKES_FLOOR: dict[str, int] = {
+    "douyin": 10_000,
+    "tiktok": 10_000,
+    "youtube": 500,
+    "bilibili": 1_000,
+}
+DEFAULT_PLATFORM_MIN_VIEWS_FLOOR: dict[str, int] = {
+    "douyin": 0,
+    "tiktok": 0,
+    "youtube": 20_000,
+    "bilibili": 20_000,
+}
+DEFAULT_YOUTUBE_SHORTS_MAX_DURATION_SEC = 90.0
+DEFAULT_YOUTUBE_SHORTS_MIN_VIEWS_FLOOR = 50_000
+DEFAULT_YOUTUBE_SHORTS_MIN_LIKES_FLOOR = 2_000
 
 VIEWLESS_BASELINE_PLATFORMS = frozenset({"douyin"})
 LONGVIDEO_PLATFORMS = frozenset({"youtube", "bilibili"})
@@ -128,6 +143,83 @@ def baseline_caption_triage_enabled() -> bool:
 def baseline_learned_weights_enabled() -> bool:
     raw = os.environ.get("CHANNEL_BASELINE_LEARNED_WEIGHTS", "true").strip().lower()
     return raw not in {"0", "false", "no", "off"}
+
+
+def baseline_min_likes_floor_enabled() -> bool:
+    raw = os.environ.get("CHANNEL_BASELINE_MIN_LIKES_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def baseline_min_views_floor_enabled() -> bool:
+    raw = os.environ.get("CHANNEL_BASELINE_MIN_VIEWS_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def baseline_min_likes_floor(platform: str) -> int:
+    """Resolve absolute per-platform minimum likes floor for mature posts (0 disables)."""
+    if not baseline_min_likes_floor_enabled():
+        return 0
+    plat = str(platform or "").strip().lower()
+    default_floor = DEFAULT_PLATFORM_MIN_LIKES_FLOOR.get(plat, 0)
+    if not plat:
+        return default_floor
+    return _env_int(f"CHANNEL_BASELINE_MIN_LIKES_{plat.upper()}", default_floor, minimum=0)
+
+
+def baseline_min_views_floor(platform: str) -> int:
+    """Resolve absolute per-platform minimum views floor for mature posts (0 disables)."""
+    if not baseline_min_views_floor_enabled():
+        return 0
+    plat = str(platform or "").strip().lower()
+    default_floor = DEFAULT_PLATFORM_MIN_VIEWS_FLOOR.get(plat, 0)
+    if not plat:
+        return default_floor
+    return _env_int(f"CHANNEL_BASELINE_MIN_VIEWS_{plat.upper()}", default_floor, minimum=0)
+
+
+def is_youtube_short_item(item: dict[str, Any], duration_sec: float | None = None) -> bool:
+    """Return True when a YouTube item is a Short (``/shorts/`` URL or duration <= 90s)."""
+    url = str(item.get("url") or item.get("post_url") or "").strip().lower()
+    if "/shorts/" in url:
+        return True
+    dur = duration_sec if duration_sec is not None else extract_duration_sec(item)
+    return bool(dur is not None and 0.0 < dur <= DEFAULT_YOUTUBE_SHORTS_MAX_DURATION_SEC)
+
+
+def resolve_item_absolute_floors(
+    platform: str,
+    item: dict[str, Any],
+    *,
+    duration_sec: float | None = None,
+    min_likes_floor: int | None = None,
+    min_views_floor: int | None = None,
+) -> tuple[int, int]:
+    """Return ``(likes_floor, views_floor)`` for a post, applying YouTube Shorts floors."""
+    plat = str(platform or "").strip().lower()
+    likes_floor = (
+        max(0, int(min_likes_floor))
+        if min_likes_floor is not None
+        else baseline_min_likes_floor(plat)
+    )
+    views_floor = (
+        max(0, int(min_views_floor))
+        if min_views_floor is not None
+        else baseline_min_views_floor(plat)
+    )
+    if plat == "youtube" and is_youtube_short_item(item, duration_sec=duration_sec):
+        if min_likes_floor is None and likes_floor > 0:
+            likes_floor = _env_int(
+                "CHANNEL_BASELINE_MIN_LIKES_YOUTUBE_SHORTS",
+                DEFAULT_YOUTUBE_SHORTS_MIN_LIKES_FLOOR,
+                minimum=0,
+            )
+        if min_views_floor is None and views_floor > 0:
+            views_floor = _env_int(
+                "CHANNEL_BASELINE_MIN_VIEWS_YOUTUBE_SHORTS",
+                DEFAULT_YOUTUBE_SHORTS_MIN_VIEWS_FLOOR,
+                minimum=0,
+            )
+    return likes_floor, views_floor
 
 
 def baseline_viral_multiplier() -> float:
@@ -459,6 +551,8 @@ def evaluate_channel_posts(
     channel_topics: Iterable[str] | None = None,
     use_multisignal: bool | None = None,
     viral_multiplier: float | None = None,
+    min_likes_floor: int | None = None,
+    min_views_floor: int | None = None,
     learned_model: dict[str, Any] | None = None,
     data_dir: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
@@ -506,6 +600,16 @@ def evaluate_channel_posts(
     eff_viral_mult = max(
         1.5,
         float(viral_multiplier if viral_multiplier is not None else baseline_viral_multiplier()),
+    )
+    eff_min_likes_floor = (
+        max(0, int(min_likes_floor))
+        if min_likes_floor is not None
+        else baseline_min_likes_floor(plat)
+    )
+    eff_min_views_floor = (
+        max(0, int(min_views_floor))
+        if min_views_floor is not None
+        else baseline_min_views_floor(plat)
     )
     eff_model = learned_model
     if eff_model is None and eff_multisignal and baseline_learned_weights_enabled():
@@ -558,6 +662,9 @@ def evaluate_channel_posts(
     dated = [item for item in deduped if item[2] is not None]
     undated = [item for item in deduped if item[2] is None]
     dated.sort(key=lambda item: (item[2], -item[0]), reverse=True)
+    latest_post_at: str | None = (
+        _iso_utc(dated[0][2]) if dated and dated[0][2] is not None else None
+    )
     bounded = [*dated, *undated][:eff_max_videos]
 
     window_hours = eff_window_days * 24.0
@@ -680,6 +787,8 @@ def evaluate_channel_posts(
 
     qualifying: list[dict[str, Any]] = []
     below_baseline: list[dict[str, Any]] = []
+    below_likes_floor: list[dict[str, Any]] = []
+    below_views_floor: list[dict[str, Any]] = []
     ads_suspect: list[dict[str, Any]] = []
     clickbait_skipped: list[dict[str, Any]] = []
     short_low_depth_skipped: list[dict[str, Any]] = []
@@ -775,9 +884,31 @@ def evaluate_channel_posts(
         item["predownload_cutoff"] = eff_cutoff
         item["is_viral_breakout"] = is_viral
 
+        item_likes_floor, item_views_floor = resolve_item_absolute_floors(
+            plat,
+            item,
+            duration_sec=dur_val,
+            min_likes_floor=min_likes_floor,
+            min_views_floor=min_views_floor,
+        )
+        below_views_floor_hit = bool(
+            item_views_floor > 0 and vw_val is not None and vw_val < float(item_views_floor)
+        )
+        below_likes_floor_hit = bool(
+            item_likes_floor > 0 and lk_val is not None and lk_val < float(item_likes_floor)
+        )
+
         if ads_flagged:
             item["skip_reason"] = "disharmony_ads_suspect"
             ads_suspect.append(item)
+        elif below_views_floor_hit:
+            item["skip_reason"] = "below_views_floor"
+            item["min_views_floor"] = item_views_floor
+            below_views_floor.append(item)
+        elif below_likes_floor_hit:
+            item["skip_reason"] = "below_likes_floor"
+            item["min_likes_floor"] = item_likes_floor
+            below_likes_floor.append(item)
         elif is_viral:
             item["qualify_reason"] = "viral_breakout"
             viral_breakout_count += 1
@@ -837,11 +968,14 @@ def evaluate_channel_posts(
     return {
         "platform": plat,
         "evaluated_at": _iso_utc(ref_now),
+        "latest_post_at": latest_post_at,
         "metric": metric,
         "baseline_available": baseline_available,
         "baseline_median": baseline_median,
         "baseline_mean": baseline_mean,
         "min_ratio": eff_min_ratio,
+        "min_likes_floor": eff_min_likes_floor,
+        "min_views_floor": eff_min_views_floor,
         "threshold": threshold,
         "window_days": eff_window_days,
         "max_videos": eff_max_videos,
@@ -854,6 +988,8 @@ def evaluate_channel_posts(
         "used_low_freq_fallback": used_low_freq_fallback,
         "qualifying_count": len(qualifying),
         "below_baseline_count": len(below_baseline),
+        "below_likes_floor_count": len(below_likes_floor),
+        "below_views_floor_count": len(below_views_floor),
         "ads_suspect_count": len(ads_suspect),
         "clickbait_skipped_count": len(clickbait_skipped),
         "short_low_depth_count": len(short_low_depth_skipped),
@@ -865,6 +1001,8 @@ def evaluate_channel_posts(
         "learned_model_version": learned_model_version,
         "qualifying_posts": qualifying,
         "below_baseline_posts": below_baseline,
+        "below_likes_floor_posts": below_likes_floor,
+        "below_views_floor_posts": below_views_floor,
         "ads_suspect_posts": ads_suspect,
         "clickbait_posts": clickbait_skipped,
         "short_low_depth_posts": short_low_depth_skipped,
@@ -883,6 +1021,8 @@ def select_channel_quality_candidates(
     window_days: int | None = None,
     max_videos: int | None = None,
     min_ratio: float | None = None,
+    min_likes_floor: int | None = None,
+    min_views_floor: int | None = None,
     now: datetime | None = None,
     include_fallback_in_eligible: bool = False,
     apply_baseline: bool | None = None,
@@ -930,6 +1070,8 @@ def select_channel_quality_candidates(
         max_videos=max_videos,
         min_age_hours=min_post_age_hours,
         min_ratio=min_ratio,
+        min_likes_floor=min_likes_floor,
+        min_views_floor=min_views_floor,
         include_fallback_in_eligible=include_fallback_in_eligible,
         channel_tier=eff_tier,
         channel_topics=eff_topics or None,
@@ -941,6 +1083,8 @@ def select_channel_quality_candidates(
         eligible_after_quality = list(report["qualifying_posts"])
         skipped_quality = [
             *report["below_baseline_posts"],
+            *report["below_views_floor_posts"],
+            *report["below_likes_floor_posts"],
             *report["ads_suspect_posts"],
             *report["clickbait_posts"],
             *report["short_low_depth_posts"],
@@ -949,6 +1093,8 @@ def select_channel_quality_candidates(
         eligible_after_quality = [
             *report["qualifying_posts"],
             *report["below_baseline_posts"],
+            *report["below_views_floor_posts"],
+            *report["below_likes_floor_posts"],
             *report["ads_suspect_posts"],
             *report["clickbait_posts"],
             *report["short_low_depth_posts"],
@@ -1020,7 +1166,7 @@ def profile_stats_baseline_fields(report: dict[str, Any]) -> dict[str, float | i
 
 
 def load_warehouse_video_ids(data_dir: str | os.PathLike[str] | None = None) -> set[str]:
-    """Read already-warehoused video_key and post_id strings without creating a DB."""
+    """Skip playable local posts and explicit prunes, scoped to their platform."""
     from feedcrawler.warehouse import warehouse_db_path, warehouse_root
 
     db_path = warehouse_db_path(warehouse_root(data_dir=data_dir))
@@ -1031,14 +1177,29 @@ def load_warehouse_video_ids(data_dir: str | os.PathLike[str] | None = None) -> 
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)
         conn.execute("PRAGMA busy_timeout = 30000")
-        rows = conn.execute("SELECT video_key, platform, post_id FROM videos").fetchall()
-        for video_key, platform, post_id in rows:
-            if video_key:
-                ids.add(str(video_key))
-            if platform and post_id:
-                ids.add(f"{platform}:{post_id}")
-            if post_id:
-                ids.add(str(post_id))
+        rows = conn.execute(
+            """SELECT v.platform, v.post_id, v.source_status, a.relpath, a.size_bytes
+               FROM videos v LEFT JOIN assets a ON a.video_key = v.video_key
+               AND a.role IN ('video','image','live_video')
+               WHERE v.source_status NOT IN ('missing_source_media','media_missing')"""
+        )
+        incomplete = set()
+        for platform, post_id, status, rel, size in rows:
+            scoped = f"{platform}:{post_id}"
+            if status == "pruned_low_value":
+                ids.add(scoped)
+                continue
+            if not rel:
+                continue
+            try:
+                asset = db_path.parent / rel
+                if size <= 0 or asset.stat().st_size != size:
+                    incomplete.add(scoped)
+                else:
+                    ids.add(scoped)
+            except OSError:
+                incomplete.add(scoped)
+        ids.difference_update(incomplete)
     except sqlite3.Error:
         return set()
     finally:
@@ -1084,27 +1245,52 @@ def save_channel_baseline(
     prev = state.get(key) or {}
     aqs = account_quality if isinstance(account_quality, dict) else None
     topics_clean = [str(t).strip() for t in (account_topics or []) if str(t).strip()]
+    evaluated_at = report.get("evaluated_at") or _iso_utc(datetime.now(UTC))
+    has_baseline = bool(report.get("baseline_available"))
+    preserve_prev_baseline = (not has_baseline) and bool(prev.get("baseline_available"))
+    latest_post_at = report.get("latest_post_at") or prev.get("latest_post_at")
+    latest_post_observed_at = (
+        evaluated_at if report.get("latest_post_at") else prev.get("latest_post_observed_at")
+    )
     entry: dict[str, Any] = {
-        "platform": report.get("platform"),
+        "platform": report.get("platform") or prev.get("platform"),
         "profile_url": key,
-        "updated_at": report.get("evaluated_at") or _iso_utc(datetime.now(UTC)),
+        "updated_at": evaluated_at,
+        "latest_post_at": latest_post_at,
+        "latest_post_observed_at": latest_post_observed_at,
         "window_days": report.get("window_days"),
         "max_videos": report.get("max_videos"),
         "min_age_hours": report.get("min_age_hours"),
         "min_ratio": report.get("min_ratio"),
-        "effective_cutoff": report.get("effective_cutoff"),
-        "metric": report.get("metric"),
-        "baseline_available": bool(report.get("baseline_available")),
-        "baseline_median": report.get("baseline_median"),
-        "baseline_mean": report.get("baseline_mean"),
-        "threshold": report.get("threshold"),
+        "min_likes_floor": report.get("min_likes_floor"),
+        "min_views_floor": report.get("min_views_floor"),
+        "effective_cutoff": (
+            prev.get("effective_cutoff")
+            if preserve_prev_baseline
+            else report.get("effective_cutoff")
+        ),
+        "metric": prev.get("metric") if preserve_prev_baseline else report.get("metric"),
+        "baseline_available": True if preserve_prev_baseline else has_baseline,
+        "baseline_median": (
+            prev.get("baseline_median") if preserve_prev_baseline else report.get("baseline_median")
+        ),
+        "baseline_mean": (
+            prev.get("baseline_mean") if preserve_prev_baseline else report.get("baseline_mean")
+        ),
+        "threshold": (prev.get("threshold") if preserve_prev_baseline else report.get("threshold")),
         "scanned_count": report.get("scanned_count"),
         "too_fresh_count": report.get("too_fresh_count"),
         "mature_window_count": report.get("mature_window_count"),
-        "baseline_sample_count": report.get("baseline_sample_count"),
+        "baseline_sample_count": (
+            prev.get("baseline_sample_count")
+            if preserve_prev_baseline
+            else report.get("baseline_sample_count")
+        ),
         "used_low_freq_fallback": bool(report.get("used_low_freq_fallback")),
         "qualifying_count": report.get("qualifying_count"),
         "below_baseline_count": report.get("below_baseline_count"),
+        "below_likes_floor_count": report.get("below_likes_floor_count", 0),
+        "below_views_floor_count": report.get("below_views_floor_count", 0),
         "ads_suspect_count": report.get("ads_suspect_count", 0),
         "clickbait_skipped_count": report.get("clickbait_skipped_count", 0),
         "short_low_depth_count": report.get("short_low_depth_count", 0),

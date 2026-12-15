@@ -36,8 +36,11 @@ _TIMESTAMP_RE = re.compile(
     r"\s*-->\s*"
     r"(?:(?P<eh>\d{1,2}):)?(?P<em>\d{2}):(?P<es>\d{2})[.,](?P<ems>\d{1,3})"
 )
+_INLINE_TS_RE = re.compile(r"<(?:(?P<h>\d{1,2}):)?(?P<m>\d{2}):(?P<s>\d{2})[.,](?P<ms>\d{1,3})>")
 _INLINE_TAG_RE = re.compile(r"<[^>]+>")
 _SPACE_RE = re.compile(r"\s+")
+_TRAILING_PAUSE_PUNCT_RE = re.compile(r"[.!?。！？,，;；:：…]$")
+_SPEAKER_PREFIX_RE = re.compile(r"^(?:>>|[—–-])+\s*")
 
 # Unicode ranges for non-Latin scripts needing reading/phonetic guides
 _HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
@@ -215,15 +218,46 @@ def _clean_cue_line(raw_line: str) -> str:
     return _SPACE_RE.sub(" ", unescaped).strip()
 
 
+def _refine_cue_start_from_inline_tag(start: float, end: float, raw_first_line: str) -> float:
+    m = _INLINE_TS_RE.search(raw_first_line)
+    if m is None:
+        return start
+    first_inline_ts = _parse_ts(m.group("h"), m.group("m"), m.group("s"), m.group("ms"))
+    if not (start < first_inline_ts < end):
+        return start
+
+    leading_text = _clean_cue_line(raw_first_line[: m.start()])
+    max_allowed_start = end - 0.25
+    if not leading_text:
+        adjusted = max(start, first_inline_ts - 0.12)
+        if adjusted > start + 0.15 and adjusted < max_allowed_start:
+            return adjusted
+        return start
+
+    # When the leading word ends with clause/sentence punctuation, the gap before the
+    # next word is often an after-word pause rather than pre-speech silence.
+    if _TRAILING_PAUSE_PUNCT_RE.search(leading_text):
+        return start
+    if first_inline_ts - start < 0.85:
+        return start
+
+    spoken_lead = _SPEAKER_PREFIX_RE.sub("", leading_text).strip()
+    max_lead_dur = min(0.75, 0.22 + 0.045 * len(spoken_lead))
+    adjusted = first_inline_ts - max_lead_dur - 0.12
+    if adjusted > start + 0.25 and adjusted < max_allowed_start:
+        return adjusted
+    return start
+
+
 def parse_subtitle_cues(raw_text: str) -> list[SubtitleCue]:
     """Parse VTT/SRT content into deduplicated, clean, single-utterance cues.
 
     Properly collapses YouTube auto-caption rolling 2-line duplicates and 10ms
-    transition frames while preserving exact timing boundaries.
+    transition frames while tightening early cue starts using inline word timestamps.
     """
     normalized = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     blocks = re.split(r"\n{2,}", normalized.strip())
-    raw_cues: list[tuple[float, float, list[str]]] = []
+    raw_cues: list[tuple[float, float, list[str], list[str]]] = []
 
     for block in blocks:
         lines = [ln for ln in block.split("\n") if ln.strip() != ""]
@@ -257,20 +291,22 @@ def parse_subtitle_cues(raw_text: str) -> list[SubtitleCue]:
         if end <= start:
             end = start + 0.05
         text_lines: list[str] = []
+        kept_raw_lines: list[str] = []
         for raw_ln in lines[ts_idx + 1 :]:
             cleaned = _clean_cue_line(raw_ln)
             if cleaned and (not text_lines or text_lines[-1] != cleaned):
                 text_lines.append(cleaned)
+                kept_raw_lines.append(raw_ln)
         if not text_lines:
             continue
-        raw_cues.append((start, end, text_lines))
+        raw_cues.append((start, end, text_lines, kept_raw_lines))
 
     # Deduplicate rolling captions (e.g. YouTube auto-VTT repeating line 1)
     deduped: list[SubtitleCue] = []
     prev_last_line = ""
     prev_full_text = ""
 
-    for start, end, text_lines in raw_cues:
+    for start, end, text_lines, raw_lines in raw_cues:
         duration = end - start
         joined = " ".join(text_lines).strip()
 
@@ -281,21 +317,29 @@ def parse_subtitle_cues(raw_text: str) -> list[SubtitleCue]:
             continue
 
         effective_lines = text_lines
+        effective_raw_lines = raw_lines
         if len(text_lines) >= 2 and prev_last_line and text_lines[0] == prev_last_line:
             effective_lines = text_lines[1:]
+            effective_raw_lines = raw_lines[1:]
 
         cue_text = " ".join(effective_lines).strip()
         if not cue_text:
             continue
 
-        if deduped and cue_text == deduped[-1].text and start <= deduped[-1].end + 0.25:
+        refined_start = (
+            _refine_cue_start_from_inline_tag(start, end, effective_raw_lines[0])
+            if effective_raw_lines
+            else start
+        )
+
+        if deduped and cue_text == deduped[-1].text and refined_start <= deduped[-1].end + 0.25:
             deduped[-1].end = round(max(deduped[-1].end, end), 3)
         else:
             deduped.append(
                 SubtitleCue(
                     id=f"c{len(deduped)}",
-                    start=round(start, 3),
-                    end=round(max(end, start + 0.05), 3),
+                    start=round(refined_start, 3),
+                    end=round(max(end, refined_start + 0.05), 3),
                     text=cue_text,
                 )
             )
@@ -979,12 +1023,17 @@ class HybridSubtitleTranslator:
 
 
 def _chunk_cues(
-    cues: list[SubtitleCue], max_chars: int = 2400, max_items: int = 45
+    cues: list[SubtitleCue],
+    max_chars: int = 2400,
+    max_items: int = 45,
+    indices: list[int] | None = None,
 ) -> list[list[int]]:
     chunks: list[list[int]] = []
     current: list[int] = []
     current_chars = 0
-    for idx, cue in enumerate(cues):
+    target_indices = indices if indices is not None else list(range(len(cues)))
+    for idx in target_indices:
+        cue = cues[idx]
         ln_len = len(cue.text) + len(BATCH_SEPARATOR)
         if current and (current_chars + ln_len > max_chars or len(current) >= max_items):
             chunks.append(current)
@@ -1211,6 +1260,13 @@ def build_subtitle_pack_for_video(
         sample_text = "\n".join(c.text for c in cues[:40])
 
     needs_translit, translit_kind = resolve_transliteration_info(resolved_source_lang, sample_text)
+    if (
+        needs_translit
+        and base_lang(resolved_source_lang) not in NON_LATIN_LANG_KINDS
+        and not any(has_non_latin_script(c.text) for c in cues)
+    ):
+        needs_translit = False
+        translit_kind = None
 
     if not cues:
         pack = {
@@ -1226,8 +1282,25 @@ def build_subtitle_pack_for_video(
         }
         return pack, not reuse_existing
 
-    has_any_translit = any(bool(c.source_transliteration) for c in cues)
-    need_fetch_translit = needs_translit and (force or not has_any_translit)
+    if needs_translit:
+        if force:
+            missing_translit_indices = [
+                idx for idx, c in enumerate(cues) if has_non_latin_script(c.text)
+            ]
+        else:
+            missing_translit_indices = [
+                idx
+                for idx, c in enumerate(cues)
+                if has_non_latin_script(c.text) and not (c.source_transliteration or "").strip()
+            ]
+    else:
+        missing_translit_indices = []
+    need_fetch_translit = bool(missing_translit_indices)
+
+    meta_changed = reuse_existing and (
+        bool(existing_pack.get("needs_transliteration")) != needs_translit  # type: ignore[union-attr]
+        or existing_pack.get("transliteration_kind") != translit_kind  # type: ignore[union-attr]
+    )
 
     missing_targets: list[str] = []
     for tl in target_langs:
@@ -1248,6 +1321,7 @@ def build_subtitle_pack_for_video(
         and not missing_targets
         and not need_fetch_translit
         and not simplified_changed
+        and not meta_changed
     ):
         return existing_pack, False  # type: ignore[return-value]
 
@@ -1264,8 +1338,12 @@ def build_subtitle_pack_for_video(
     detected_from_api: str | None = None
 
     def _run_chunks(
-        sl: str, tl: str, want_rm: bool
+        sl: str,
+        tl: str,
+        want_rm: bool,
+        target_chunks: list[list[int]] | None = None,
     ) -> list[tuple[list[int], list[str], list[str | None], str | None]]:
+        active_chunks = target_chunks if target_chunks is not None else chunks
         if chunk_executor is not None:
             futures = [
                 (
@@ -1274,7 +1352,7 @@ def build_subtitle_pack_for_video(
                         _run_batch, [cues[i].text for i in chunk], sl, tl, want_rm
                     ),
                 )
-                for chunk in chunks
+                for chunk in active_chunks
             ]
             results: list[tuple[list[int], list[str], list[str | None], str | None]] = []
             for chunk, fut in futures:
@@ -1282,7 +1360,7 @@ def build_subtitle_pack_for_video(
                 results.append((chunk, t_out, r_out, det))
             return results
         results = []
-        for chunk in chunks:
+        for chunk in active_chunks:
             t_out, r_out, det = _run_batch([cues[i].text for i in chunk], sl, tl, want_rm)
             results.append((chunk, t_out, r_out, det))
         return results
@@ -1300,7 +1378,12 @@ def build_subtitle_pack_for_video(
                 if want_rm and r_out[pos]:
                     cues[cue_idx].source_transliteration = str(r_out[pos]).strip()
         if want_rm:
-            need_fetch_translit = False
+            missing_translit_indices = [
+                idx
+                for idx in missing_translit_indices
+                if not (cues[idx].source_transliteration or "").strip()
+            ]
+            need_fetch_translit = bool(missing_translit_indices)
         effective_provider = (
             client.last_provider if isinstance(client, HybridSubtitleTranslator) else provider_label
         )
@@ -1310,10 +1393,16 @@ def build_subtitle_pack_for_video(
             "cues": translated_lines,
         }
 
-    # If source_lang == target_lang (or missing reading backfill) and still need pinyin/romaji:
-    if need_fetch_translit:
+    # If source_lang == target_lang (or partial Pinyin backfill): fetch ONLY missing non-Latin cues
+    if need_fetch_translit and missing_translit_indices:
         probe_tl = "en" if base_lang(resolved_source_lang) != "en" else "vi"
-        for chunk, _, r_out, det in _run_chunks(sl_param, probe_tl, True):
+        rm_chunks = _chunk_cues(
+            cues,
+            max_chars=chunk_max_chars,
+            max_items=chunk_max_items,
+            indices=missing_translit_indices,
+        )
+        for chunk, _, r_out, det in _run_chunks(sl_param, probe_tl, True, target_chunks=rm_chunks):
             if det and not detected_from_api:
                 detected_from_api = normalize_lang_code(det)
             for pos, cue_idx in enumerate(chunk):
@@ -1371,6 +1460,7 @@ def translate_warehouse_subtitles(
         _sync_manifest_to_db,
         _upsert_asset_entry,
         _write_text_atomic,
+        checksum,
         connect_db,
         init_warehouse,
         load_bundle_subtitle_sources,
@@ -1407,7 +1497,7 @@ def translate_warehouse_subtitles(
                 """
                 SELECT video_key, role, relpath, sha256, size_bytes, media_type
                 FROM assets
-                WHERE role IN ('subtitle', 'subtitle_pack')
+                WHERE role IN ('subtitle', 'subtitle_pack', 'subtitle_translation')
                 ORDER BY relpath ASC
                 """
             ).fetchall()
@@ -1495,12 +1585,20 @@ def translate_warehouse_subtitles(
             cues_existing = existing_pack.get("cues") or []
             tr_existing = existing_pack.get("translations") or {}
             needs_rm_existing = bool(existing_pack.get("needs_transliteration"))
-            has_rm_existing = any(
-                bool(c.get("sourceTransliteration")) for c in cues_existing if isinstance(c, dict)
-            )
             has_non_latin_cues = any(
                 isinstance(c, dict) and has_non_latin_script(str(c.get("text") or ""))
                 for c in cues_existing
+            )
+            missing_non_latin_rm = any(
+                isinstance(c, dict)
+                and has_non_latin_script(str(c.get("text") or ""))
+                and not str(c.get("sourceTransliteration") or "").strip()
+                for c in cues_existing
+            )
+            bogus_needs_rm = (
+                needs_rm_existing
+                and not has_non_latin_cues
+                and base_lang(src_lang_existing) not in NON_LATIN_LANG_KINDS
             )
             all_targets_ready = all(
                 base_lang(tl) == base_lang(src_lang_existing)
@@ -1510,11 +1608,34 @@ def translate_warehouse_subtitles(
                 )
                 for tl in resolved_targets
             )
-            if all_targets_ready and (
-                not needs_rm_existing or has_rm_existing or not has_non_latin_cues
+            if (
+                all_targets_ready
+                and (not needs_rm_existing or not missing_non_latin_rm)
+                and not bogus_needs_rm
             ):
-                skipped_already_done += 1
-                continue
+                # A previous run may have stopped after writing JSON but before
+                # publishing its sidecars or committing the asset index.
+                expected = [pack_path] + [
+                    pack_path.parent / f"sub_translated_{lang}.vtt"
+                    for lang, translation in tr_existing.items()
+                    if isinstance(translation, dict) and translation.get("cues")
+                ]
+                indexed = {a["relpath"]: a["sha256"] for a in vk_assets}
+                manifest = _load_manifest(bundle_dir)
+                recorded = (
+                    {a["relpath"]: a.get("sha256") for a in manifest.get("assets", [])}
+                    if manifest
+                    else indexed
+                )
+                if cues_existing and all(
+                    path.is_file()
+                    and indexed.get(relpath_posix(root, path))
+                    == recorded.get(relpath_posix(root, path))
+                    == checksum(path)
+                    for path in expected
+                ):
+                    skipped_already_done += 1
+                    continue
 
         work_items.append(
             {
@@ -1596,7 +1717,7 @@ def translate_warehouse_subtitles(
                 video_language=item["video_language"],
                 sample_text=sample,
             )
-            pack, changed = build_subtitle_pack_for_video(
+            pack, _ = build_subtitle_pack_for_video(
                 video_key=vk,
                 source_relpath=item["source_relpath"],
                 source_sha256=item["source_sha256"],
@@ -1614,7 +1735,7 @@ def translate_warehouse_subtitles(
                 duration_sec=item.get("duration_sec"),
                 audio_type=item.get("audio_type"),
             )
-            if not changed or not (pack.get("cues") or []):
+            if not (pack.get("cues") or []):
                 return vk, pack, None
 
             # Write sub_pack.json + per-language WebVTT sidecars atomically
@@ -1637,6 +1758,8 @@ def translate_warehouse_subtitles(
 
             written_vtts: list[tuple[str, str, int]] = []
             for tl, tr_data in (pack.get("translations") or {}).items():
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", tl):
+                    raise ValueError("invalid_translation_language")
                 tr_cues = tr_data.get("cues") if isinstance(tr_data, dict) else None
                 if not isinstance(tr_cues, list) or not tr_cues:
                     continue

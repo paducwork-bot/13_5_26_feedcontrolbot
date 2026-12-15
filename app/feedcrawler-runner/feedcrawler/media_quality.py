@@ -21,6 +21,7 @@ from feedcrawler.config import runner_data_dir
 LOGGER = logging.getLogger(__name__)
 
 DEFAULT_MIN_VIDEO_SHORT_SIDE = 720
+DEFAULT_MAX_VIDEO_SHORT_SIDE = 1440
 ALERT_DEDUPE_WINDOW_SECONDS = 24 * 3600
 
 # Matches resolution hints inside TikTok/Douyin gear names such as:
@@ -38,6 +39,48 @@ def min_video_short_side() -> int:
     except ValueError:
         return DEFAULT_MIN_VIDEO_SHORT_SIDE
     return max(144, min(value, 4320))
+
+
+def max_video_short_side() -> int | None:
+    """Return max target video short-side resolution (``None`` means uncapped)."""
+    raw = os.environ.get("CRAWLER_MAX_VIDEO_HEIGHT", str(DEFAULT_MAX_VIDEO_SHORT_SIDE)).strip()
+    if raw.lower() in {"0", "none", "off", "unlimited"}:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return max(min_video_short_side(), DEFAULT_MAX_VIDEO_SHORT_SIDE)
+    if value <= 0:
+        return None
+    return max(min_video_short_side(), min(value, 4320))
+
+
+def _resolve_max_short_side(max_short_side: int | None) -> int | None:
+    if max_short_side is None:
+        return max_video_short_side()
+    value = int(max_short_side)
+    if value <= 0:
+        return None
+    return max(144, min(value, 4320))
+
+
+def yt_dlp_video_format_options(
+    *,
+    max_short_side: int | None = None,
+) -> tuple[str, list[str]]:
+    """Return orientation-safe ``(format, format_sort)`` preferring up to ``max_short_side``.
+
+    Uses ``yt-dlp``'s ``res:<N>`` sort token (which compares ``min(width, height)``) instead of
+    ``[height<=N]`` so vertical Shorts/portrait videos (e.g. ``1080x1920`` or ``1440x2560``) are
+    never accidentally downgraded while 4K (``2160p+``) streams are skipped whenever a lower
+    stream exists. Putting ``lang`` first keeps original audio ahead of dubbed tracks.
+    """
+    cap = _resolve_max_short_side(max_short_side)
+    res_token = f"res:{cap}" if cap is not None else "res"
+    return (
+        "bestvideo+bestaudio/best",
+        ["lang", res_token, "fps", "hdr:12", "vbr", "abr", "ext:mp4:m4a"],
+    )
 
 
 def quality_alerts_enabled() -> bool:
@@ -136,30 +179,50 @@ def _stream_sort_key(entry: dict[str, Any]) -> tuple[int, int, int, int, int, in
     )
 
 
+def _capped_stream_sort_key(
+    entry: dict[str, Any],
+    max_short_side: int | None,
+) -> tuple[int, int, int, int, int, int, int, int, int]:
+    base = _stream_sort_key(entry)
+    ss = base[0]
+    if max_short_side is None or ss == 0 or ss <= max_short_side:
+        return (1, ss, *base[1:])
+    # Place over-cap streams (e.g. 4K 2160p) behind within-cap streams, preferring the closest one
+    # only as a last-resort fallback when nothing within cap is downloadable.
+    return (0, -ss, *base[1:])
+
+
 def rank_direct_api_video_streams(
     platform: str,
     media: dict[str, Any],
     content: Any = None,
     *,
     min_short_side: int | None = None,
+    max_short_side: int | None = None,
 ) -> dict[str, Any]:
-    """Rank all clean TikTok/Douyin video streams from highest quality to lowest.
+    """Rank clean TikTok/Douyin video streams, preferring highest quality up to ``max_short_side``.
 
     Reads rich per-gear metadata (``bitrateInfo`` / ``bit_rate``) directly from
-    ``content.raw`` when available so that 1080p/2K/4K and high-bitrate streams
+    ``content.raw`` when available so that 1080p/2K (1440p) and high-bitrate streams
     are preferred over the default web-player ``playAddr`` (which is frequently
-    540p with 32 kbps audio on TikTok).
+    540p with 32 kbps audio on TikTok), while skipping over-cap 4K streams unless
+    no stream within ``max_short_side`` succeeds. Pass ``max_short_side=0`` (or set
+    ``CRAWLER_MAX_VIDEO_HEIGHT=0``) to disable the upper cap.
 
     Returns a dict with:
-      - ``ranked_streams``: list of normalized stream dicts (highest quality first)
-      - ``preferred_streams``: streams with ``short_side >= min_short_side`` (or
-        unknown resolution when no resolution metadata exists)
-      - ``fallback_streams``: streams with ``0 < short_side < min_short_side``
+      - ``ranked_streams``: list of normalized stream dicts (best within-cap first)
+      - ``preferred_streams``: streams with ``min_short_side <= short_side <= max_short_side``
+        (or unknown resolution when no resolution metadata exists)
+      - ``fallback_streams``: streams below ``min_short_side`` or above ``max_short_side``
       - ``available_max_short_side``: highest known short-side resolution across
         all clean streams (0 if unknown)
+      - ``target_max_short_side``: highest known short-side resolution within
+        ``max_short_side`` (falls back to ``available_max_short_side`` if all exceed cap)
+      - ``max_short_side_cap``: resolved upper cap in pixels (or ``None`` when uncapped)
       - ``available_gears``: compact human-readable list of discovered gears
     """
     threshold = min_video_short_side() if min_short_side is None else int(min_short_side)
+    cap = _resolve_max_short_side(max_short_side)
     plat = str(platform or "").strip().lower()
     raw = getattr(content, "raw", None)
     raw_video = raw.get("video") if isinstance(raw, dict) else None
@@ -364,7 +427,7 @@ def rank_direct_api_video_streams(
             clean_play_rank=1,
         )
 
-    candidates.sort(key=_stream_sort_key, reverse=True)
+    candidates.sort(key=lambda entry: _capped_stream_sort_key(entry, cap), reverse=True)
 
     # Deduplicate mirrors across ranked entries while preserving highest-ranked stream first
     seen_urls: set[str] = set()
@@ -377,13 +440,18 @@ def rank_direct_api_video_streams(
         ranked.append({**cand, "url": fresh_urls[0], "urls": fresh_urls})
 
     known_resolutions = [int(c["short_side"]) for c in ranked if int(c["short_side"]) > 0]
-    max_short_side = max(known_resolutions) if known_resolutions else 0
+    avail_max_short = max(known_resolutions) if known_resolutions else 0
+    within_cap_res = (
+        [ss for ss in known_resolutions if ss <= cap] if cap is not None else known_resolutions
+    )
+    target_max_short = max(within_cap_res) if within_cap_res else avail_max_short
 
     preferred: list[dict[str, Any]] = []
     fallback: list[dict[str, Any]] = []
     for entry in ranked:
         ss = int(entry["short_side"])
-        if ss >= threshold or (ss == 0 and max_short_side == 0):
+        within_cap = cap is None or ss <= cap
+        if (ss >= threshold and within_cap) or (ss == 0 and avail_max_short == 0):
             preferred.append(entry)
         else:
             fallback.append(entry)
@@ -401,7 +469,9 @@ def rank_direct_api_video_streams(
         "ranked_streams": ranked,
         "preferred_streams": preferred,
         "fallback_streams": fallback,
-        "available_max_short_side": max_short_side,
+        "available_max_short_side": avail_max_short,
+        "target_max_short_side": target_max_short,
+        "max_short_side_cap": cap,
         "available_gears": gears_summary,
     }
 

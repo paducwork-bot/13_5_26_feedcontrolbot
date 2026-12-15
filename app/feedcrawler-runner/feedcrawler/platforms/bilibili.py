@@ -98,7 +98,9 @@ def crawl_bilibili_targets(url, history_ids=None, limit=5, args=None):
         profile_url=url,
         data_dir=output_base,
     )
-    if use_baseline and baseline_report.get("baseline_available"):
+    if use_baseline and (
+        baseline_report.get("baseline_available") or baseline_report.get("latest_post_at")
+    ):
         save_channel_baseline(url, baseline_report, data_dir=output_base)
     print_ingestion_plan(
         "bilibili",

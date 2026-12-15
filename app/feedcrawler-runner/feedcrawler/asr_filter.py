@@ -680,8 +680,8 @@ def merge_vad_intervals_to_clip_timestamps(
     raw_segments: list[dict[str, float]],
     *,
     duration_sec: float,
-    pad_sec: float = 0.25,
-    merge_gap_sec: float = 2.0,
+    pad_sec: float = 0.15,
+    merge_gap_sec: float = 0.80,
 ) -> list[float]:
     """Pad, clamp, and merge speech intervals into flat `[s1, e1, s2, e2, ...]` clip timestamps."""
     merged: list[list[float]] = []
@@ -701,25 +701,23 @@ def merge_vad_intervals_to_clip_timestamps(
     return flat
 
 
-def detect_speech_clip_timestamps(
+def detect_speech_segments(
     audio_path: Path,
     *,
-    threshold: float = 0.40,
-    min_speech_ms: int = 250,
-    min_silence_ms: int = 250,
+    threshold: float = 0.38,
+    min_speech_ms: int = 150,
+    min_silence_ms: int = 220,
     min_rms_db: float = -42.0,
     min_total_speech_sec: float = 0.35,
-    pad_sec: float = 0.25,
-    merge_gap_sec: float = 2.0,
     _decoded_samples: Any | None = None,
     _decoded_duration_sec: float | None = None,
-) -> tuple[list[float] | None, dict[str, Any]]:
-    """Run Silero VAD on *audio_path* and return `(clip_timestamps, vad_meta)`.
+) -> tuple[list[dict[str, float]] | None, dict[str, Any]]:
+    """Run Silero VAD on *audio_path* and return unmerged ``[{"start", "end"}, ...]`` windows.
 
     Returns:
-      - `clips = []` when VAD confirms there is no speech (caller should skip Whisper).
-      - `clips = [s1, e1, ...]` when VAD detects speech windows for `mlx_whisper`.
-      - `clips = None` when Silero VAD / torch / ffmpeg is unavailable (graceful fallback).
+      - `segments = []` when VAD confirms there is no speech.
+      - `segments = [{"start": s, "end": e}, ...]` for detected vocal/speech intervals.
+      - `segments = None` when Silero VAD / torch / ffmpeg is unavailable (graceful fallback).
     """
     try:
         import numpy as np  # type: ignore[import-not-found]
@@ -759,7 +757,7 @@ def detect_speech_clip_timestamps(
             rms = float(np.sqrt(np.mean(samples[i0:i1] ** 2)))
             rms_db = 20.0 * math.log10(max(rms, 1e-9))
             if rms_db >= min_rms_db:
-                loud_ts.append({"start": st, "end": en})
+                loud_ts.append({"start": round(st, 3), "end": round(en, 3)})
 
         speech_sec = sum(max(0.0, s["end"] - s["start"]) for s in loud_ts)
         if speech_sec < min_total_speech_sec:
@@ -767,24 +765,343 @@ def detect_speech_clip_timestamps(
                 "vad_applied": True,
                 "audio_duration_sec": round(duration_sec, 3),
                 "vad_speech_sec": round(speech_sec, 3),
-                "vad_clip_count": 0,
+                "vad_segment_count": 0,
             }
 
-        clips = merge_vad_intervals_to_clip_timestamps(
-            loud_ts,
-            duration_sec=duration_sec,
-            pad_sec=pad_sec,
-            merge_gap_sec=merge_gap_sec,
-        )
-        return clips, {
+        return loud_ts, {
             "vad_applied": True,
             "audio_duration_sec": round(duration_sec, 3),
             "vad_speech_sec": round(speech_sec, 3),
-            "vad_clip_count": len(clips) // 2,
+            "vad_segment_count": len(loud_ts),
         }
     except Exception as exc:
         LOGGER.debug("Silero VAD fallback for %s: %s", audio_path.name, exc)
         return None, {"vad_applied": False, "reason": f"vad_error:{type(exc).__name__}"}
+
+
+def detect_speech_clip_timestamps(
+    audio_path: Path,
+    *,
+    threshold: float = 0.38,
+    min_speech_ms: int = 150,
+    min_silence_ms: int = 220,
+    min_rms_db: float = -42.0,
+    min_total_speech_sec: float = 0.35,
+    pad_sec: float = 0.15,
+    merge_gap_sec: float = 0.80,
+    _decoded_samples: Any | None = None,
+    _decoded_duration_sec: float | None = None,
+) -> tuple[list[float] | None, dict[str, Any]]:
+    """Run Silero VAD on *audio_path* and return `(clip_timestamps, vad_meta)`.
+
+    Returns:
+      - `clips = []` when VAD confirms there is no speech (caller should skip Whisper).
+      - `clips = [s1, e1, ...]` when VAD detects speech windows for `mlx_whisper`.
+      - `clips = None` when Silero VAD / torch / ffmpeg is unavailable (graceful fallback).
+    """
+    speech_segs, vad_meta = detect_speech_segments(
+        audio_path,
+        threshold=threshold,
+        min_speech_ms=min_speech_ms,
+        min_silence_ms=min_silence_ms,
+        min_rms_db=min_rms_db,
+        min_total_speech_sec=min_total_speech_sec,
+        _decoded_samples=_decoded_samples,
+        _decoded_duration_sec=_decoded_duration_sec,
+    )
+    if speech_segs is None:
+        return None, vad_meta
+    if not speech_segs:
+        return [], {**vad_meta, "vad_clip_count": 0}
+
+    duration_sec = float(vad_meta.get("audio_duration_sec") or 0.0)
+    clips = merge_vad_intervals_to_clip_timestamps(
+        speech_segs,
+        duration_sec=duration_sec,
+        pad_sec=pad_sec,
+        merge_gap_sec=merge_gap_sec,
+    )
+    return clips, {**vad_meta, "vad_clip_count": len(clips) // 2}
+
+
+_CLAUSE_END_PUNCT_RE = re.compile(r"[.!?。！？,，;；:：、…\"”’)\]]+$")
+
+
+def refine_asr_segments_with_words(
+    segments: list[dict[str, Any]],
+    *,
+    duration_sec: float | None = None,
+    pause_split_sec: float = 0.70,
+    max_cue_sec: float = 5.5,
+    hard_max_cue_sec: float = 8.0,
+    lead_in_sec: float = 0.10,
+    tail_pad_sec: float = 0.10,
+    min_cue_sec: float = 0.25,
+) -> list[dict[str, Any]]:
+    """Split Whisper segments on word-level pauses and snap start/end to real speech onset.
+
+    Eliminates Whisper's segment-level quirk where ``cue[i].start`` is pinned to ``cue[i-1].end``
+    even across multi-second pauses, and breaks overly long multi-sentence segments cleanly.
+    """
+    dur = float(duration_sec) if duration_sec is not None and duration_sec > 0 else None
+    refined: list[dict[str, Any]] = []
+    from_words_flags: list[bool] = []
+
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        raw_words = seg.get("words")
+        valid_words: list[dict[str, Any]] = []
+        if isinstance(raw_words, list):
+            for w in raw_words:
+                if not isinstance(w, dict):
+                    continue
+                w_text = str(w.get("word") or "")
+                if not w_text.strip():
+                    continue
+                try:
+                    ws = float(w.get("start"))
+                    we = float(w.get("end"))
+                except (TypeError, ValueError):
+                    continue
+                if not (math.isfinite(ws) and math.isfinite(we)):
+                    continue
+                ws = max(0.0, ws)
+                we = max(ws, we)
+                valid_words.append({"word": w_text, "start": ws, "end": we})
+
+        if not valid_words:
+            base = {k: v for k, v in seg.items() if k != "words"}
+            refined.append(base)
+            from_words_flags.append(False)
+            continue
+
+        # Partition word stream at real inter-word silence pauses or overly long spans
+        chunks: list[list[dict[str, Any]]] = []
+        current: list[dict[str, Any]] = []
+        for w in valid_words:
+            if current:
+                prev = current[-1]
+                gap = w["start"] - prev["end"]
+                chunk_span = w["end"] - current[0]["start"]
+                prev_punct = bool(_CLAUSE_END_PUNCT_RE.search(prev["word"].strip()))
+                should_split = (
+                    gap >= pause_split_sec
+                    or (chunk_span >= max_cue_sec and prev_punct and gap >= 0.08)
+                    or (chunk_span >= hard_max_cue_sec and len(current) >= 2)
+                )
+                if should_split:
+                    chunks.append(current)
+                    current = []
+            current.append(w)
+        if current:
+            chunks.append(current)
+
+        meta_fields = {
+            k: seg[k] for k in ("no_speech_prob", "avg_logprob", "compression_ratio") if k in seg
+        }
+
+        for chunk in chunks:
+            raw_text = "".join(str(w["word"]) for w in chunk)
+            text = re.sub(r"\s+", " ", raw_text).strip()
+            if not text:
+                continue
+            w0 = chunk[0]
+            first_start = w0["start"]
+            # Guard against Whisper DTW stretching a short first word across prior silence
+            if (w0["end"] - w0["start"]) > 0.90 and len(w0["word"].strip()) <= 8:
+                first_start = max(w0["start"], w0["end"] - 0.50)
+            last_end = max(chunk[-1]["end"], first_start + min_cue_sec)
+            if dur is not None:
+                first_start = min(first_start, max(0.0, dur - 0.05))
+                last_end = min(dur, max(last_end, first_start + 0.05))
+
+            refined.append(
+                {
+                    **meta_fields,
+                    "start": round(max(0.0, first_start), 3),
+                    "end": round(max(last_end, first_start + 0.05), 3),
+                    "text": text,
+                }
+            )
+            from_words_flags.append(True)
+
+    # Apply subtle pre-roll / tail padding strictly clamped against neighboring cues
+    for idx, seg in enumerate(refined):
+        if not from_words_flags[idx]:
+            continue
+        st = float(seg["start"])
+        en = float(seg["end"])
+        min_start = 0.0
+        if idx > 0:
+            prev_end = float(refined[idx - 1]["end"])
+            min_start = prev_end + 0.02 if st > prev_end + 0.02 else prev_end
+        new_start = max(min_start, st - lead_in_sec)
+
+        max_end = dur if dur is not None else float("inf")
+        if idx + 1 < len(refined):
+            next_start = float(refined[idx + 1]["start"])
+            if next_start > en + 0.02:
+                max_end = min(max_end, next_start - 0.02)
+            else:
+                max_end = min(max_end, max(en, next_start))
+        new_end = min(max_end, en + tail_pad_sec)
+        new_end = max(new_end, new_start + 0.05)
+
+        seg["start"] = round(new_start, 3)
+        seg["end"] = round(new_end, 3)
+
+    return refined
+
+
+def tighten_segments_with_vad(
+    segments: list[dict[str, Any]],
+    vad_segments: list[dict[str, float]],
+    *,
+    duration_sec: float | None = None,
+    lead_in_sec: float = 0.12,
+    tail_pad_sec: float = 0.18,
+    min_lead_trim_sec: float = 0.22,
+    min_tail_trim_sec: float = 0.45,
+    min_cue_sec: float = 0.30,
+    carryover_max_sec: float = 0.35,
+    carryover_gap_sec: float = 0.45,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Tighten cue ``start``/``end`` inward to actual Silero VAD speech onset/offset.
+
+    Strictly contracts each cue within ``[orig_start, orig_end]`` so it preserves 1-to-1 cue
+    count/order (zero translation/gloss drift), never creates overlaps, and is 100% idempotent.
+    Also detects short trailing carryover tails from the previous cue spilling across ``orig_start``
+    before a real silence gap so early-appearing cues snap accurately to the true speech onset.
+    """
+    clean_vad = sorted(
+        (
+            {"start": float(v["start"]), "end": float(v["end"])}
+            for v in vad_segments
+            if isinstance(v, dict)
+            and float(v.get("end") or 0.0) > float(v.get("start") or 0.0) + 0.02
+        ),
+        key=lambda x: x["start"],
+    )
+    stats: dict[str, Any] = {
+        "total_cues": len(segments),
+        "adjusted_cues": 0,
+        "lead_trimmed_cues": 0,
+        "tail_trimmed_cues": 0,
+        "total_lead_trimmed_sec": 0.0,
+        "total_tail_trimmed_sec": 0.0,
+        "max_lead_trimmed_sec": 0.0,
+    }
+    if not segments or not clean_vad:
+        return [dict(s) for s in segments], stats
+
+    dur = float(duration_sec) if duration_sec is not None and duration_sec > 0 else None
+    out: list[dict[str, Any]] = []
+    vad_ptr = 0
+    n_vad = len(clean_vad)
+
+    for seg in segments:
+        copy = dict(seg)
+        orig_start = max(0.0, float(seg.get("start") or 0.0))
+        orig_end = max(orig_start + 0.05, float(seg.get("end") or orig_start + 0.05))
+        if dur is not None and orig_end > dur:
+            orig_end = max(orig_start + 0.05, dur)
+
+        # Advance pointer to first VAD segment that could overlap orig_start
+        while vad_ptr < n_vad and clean_vad[vad_ptr]["end"] <= orig_start + 0.05:
+            vad_ptr += 1
+
+        overlaps: list[dict[str, float]] = []
+        k = vad_ptr
+        while k < n_vad and clean_vad[k]["start"] < orig_end - 0.05:
+            ov_start = max(clean_vad[k]["start"], orig_start)
+            ov_end = min(clean_vad[k]["end"], orig_end)
+            if ov_end - ov_start >= 0.05:
+                overlaps.append(clean_vad[k])
+            k += 1
+
+        if not overlaps:
+            out.append(copy)
+            continue
+
+        # Ignore tiny carryover speech tail from the previous cue if followed by real silence
+        first_idx = 0
+        while first_idx + 1 < len(overlaps):
+            v0 = overlaps[first_idx]
+            v1 = overlaps[first_idx + 1]
+            spill = v0["end"] - orig_start
+            gap = v1["start"] - v0["end"]
+            next_inside = min(v1["end"], orig_end) - max(v1["start"], orig_start)
+            if (
+                v0["start"] < orig_start - 0.15
+                and spill <= carryover_max_sec
+                and gap >= carryover_gap_sec
+                and next_inside >= max(0.20, spill)
+            ):
+                first_idx += 1
+            else:
+                break
+
+        # Ignore tiny spillover onset of the next cue at the very end if preceded by real silence
+        last_idx = len(overlaps) - 1
+        while last_idx - 1 >= first_idx:
+            v_last = overlaps[last_idx]
+            v_prev = overlaps[last_idx - 1]
+            spill = orig_end - v_last["start"]
+            gap = v_last["start"] - v_prev["end"]
+            prev_inside = min(v_prev["end"], orig_end) - max(v_prev["start"], orig_start)
+            if (
+                v_last["end"] > orig_end + 0.15
+                and spill <= carryover_max_sec
+                and gap >= carryover_gap_sec
+                and prev_inside >= max(0.20, spill)
+            ):
+                last_idx -= 1
+            else:
+                break
+
+        speech_start = max(orig_start, overlaps[first_idx]["start"])
+        speech_end = min(orig_end, overlaps[last_idx]["end"])
+
+        new_start = orig_start
+        lead_silence = speech_start - orig_start
+        if lead_silence >= min_lead_trim_sec:
+            cand_start = max(orig_start, speech_start - lead_in_sec)
+            max_allowed_start = min(speech_end - 0.10, orig_end - min_cue_sec)
+            if cand_start <= max_allowed_start and (cand_start - orig_start) >= 0.08:
+                new_start = round(cand_start, 3)
+
+        new_end = orig_end
+        tail_silence = orig_end - speech_end
+        if tail_silence >= min_tail_trim_sec:
+            cand_end = min(orig_end, speech_end + tail_pad_sec)
+            min_allowed_end = max(new_start + min_cue_sec, speech_end)
+            if cand_end >= min_allowed_end and (orig_end - cand_end) >= 0.15:
+                new_end = round(cand_end, 3)
+
+        lead_delta = max(0.0, new_start - orig_start)
+        tail_delta = max(0.0, orig_end - new_end)
+        if lead_delta > 0.0 or tail_delta > 0.0:
+            copy["start"] = new_start
+            copy["end"] = new_end
+            stats["adjusted_cues"] += 1
+            if lead_delta > 0.0:
+                stats["lead_trimmed_cues"] += 1
+                stats["total_lead_trimmed_sec"] = round(
+                    stats["total_lead_trimmed_sec"] + lead_delta, 3
+                )
+                stats["max_lead_trimmed_sec"] = round(
+                    max(stats["max_lead_trimmed_sec"], lead_delta), 3
+                )
+            if tail_delta > 0.0:
+                stats["tail_trimmed_cues"] += 1
+                stats["total_tail_trimmed_sec"] = round(
+                    stats["total_tail_trimmed_sec"] + tail_delta, 3
+                )
+
+        out.append(copy)
+
+    return out, stats
 
 
 def transcribe_audio_with_vad(
@@ -792,8 +1109,9 @@ def transcribe_audio_with_vad(
     model: str,
     *,
     enable_vad: bool | None = None,
+    word_timestamps: bool | None = None,
 ) -> dict[str, Any]:
-    """Run local mlx-whisper with optional Silero VAD speech gating to eliminate hallucinations."""
+    """Run local mlx-whisper with Silero VAD gating + word-level timing alignment."""
     import mlx_whisper  # type: ignore[import-not-found]
 
     use_vad = (
@@ -801,28 +1119,41 @@ def transcribe_audio_with_vad(
         if enable_vad is not None
         else os.environ.get("WHISPER_DISABLE_VAD", "").strip().lower() not in {"1", "true", "yes"}
     )
+    use_word_ts = (
+        word_timestamps
+        if word_timestamps is not None
+        else os.environ.get("WHISPER_DISABLE_WORD_TIMESTAMPS", "").strip().lower()
+        not in {"1", "true", "yes"}
+    )
 
     vad_meta: dict[str, Any] = {"vad_applied": False}
     clips: list[float] | None = None
+    speech_segs: list[dict[str, float]] | None = None
     decoded_samples: Any | None = None
+    decoded_dur: float | None = None
     if use_vad:
         try:
             decoded_samples, decoded_dur = _decode_audio_16k_mono(audio_path)
-            clips, vad_meta = detect_speech_clip_timestamps(
+            speech_segs, vad_meta = detect_speech_segments(
                 audio_path,
                 _decoded_samples=decoded_samples,
                 _decoded_duration_sec=decoded_dur,
             )
         except Exception:
             decoded_samples = None
-            clips, vad_meta = detect_speech_clip_timestamps(audio_path)
-        if clips == []:
+            decoded_dur = None
+            speech_segs, vad_meta = detect_speech_segments(audio_path)
+        if speech_segs == []:
             return {
                 "language": None,
                 "text": "",
                 "segments": [],
-                "vad": vad_meta,
+                "vad": {**vad_meta, "vad_clip_count": 0},
             }
+        if speech_segs:
+            dur_val = float(vad_meta.get("audio_duration_sec") or decoded_dur or 0.0)
+            clips = merge_vad_intervals_to_clip_timestamps(speech_segs, duration_sec=dur_val)
+            vad_meta = {**vad_meta, "vad_clip_count": len(clips) // 2}
 
     resolved_model = _resolve_local_whisper_model(model)
     kwargs: dict[str, Any] = {
@@ -834,8 +1165,54 @@ def transcribe_audio_with_vad(
 
     # Reuse the already-decoded 16kHz float32 PCM array so mlx_whisper skips a 2nd ffmpeg decode.
     audio_input: Any = decoded_samples if decoded_samples is not None else str(audio_path)
-    result = mlx_whisper.transcribe(audio_input, **kwargs)
+    word_ts_applied = False
+    if use_word_ts:
+        try:
+            result = mlx_whisper.transcribe(
+                audio_input,
+                **kwargs,
+                word_timestamps=True,
+                hallucination_silence_threshold=1.5,
+            )
+            word_ts_applied = True
+        except Exception as exc:
+            LOGGER.warning(
+                "mlx_whisper word_timestamps fallback for %s (%s): %s",
+                audio_path.name,
+                type(exc).__name__,
+                exc,
+            )
+            result = mlx_whisper.transcribe(audio_input, **kwargs)
+    else:
+        result = mlx_whisper.transcribe(audio_input, **kwargs)
+
     if isinstance(result, dict):
         result = dict(result)
+        raw_segs = result.get("segments")
+        if isinstance(raw_segs, list) and raw_segs:
+            dur_val = decoded_dur or (
+                float(vad_meta["audio_duration_sec"])
+                if vad_meta.get("audio_duration_sec")
+                else None
+            )
+            refined = (
+                refine_asr_segments_with_words(raw_segs, duration_sec=dur_val)
+                if word_ts_applied
+                else raw_segs
+            )
+            if speech_segs:
+                refined, tighten_stats = tighten_segments_with_vad(
+                    refined, speech_segs, duration_sec=dur_val
+                )
+                vad_meta = {
+                    **vad_meta,
+                    "word_timestamps_applied": word_ts_applied,
+                    "timing_tightened_cues": tighten_stats["adjusted_cues"],
+                }
+            else:
+                vad_meta = {**vad_meta, "word_timestamps_applied": word_ts_applied}
+            result["segments"] = refined
+        else:
+            vad_meta = {**vad_meta, "word_timestamps_applied": word_ts_applied}
         result["vad"] = vad_meta
     return result

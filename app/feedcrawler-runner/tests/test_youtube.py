@@ -62,7 +62,7 @@ class YouTubeCrawlerTest(unittest.TestCase):
                     self.assertIn("--format-sort", args)
                     self.assertEqual(
                         args[args.index("--format-sort") + 1],
-                        "lang,res,fps,hdr:12,vbr,abr,ext:mp4:m4a",
+                        "lang,res:1440,fps,hdr:12,vbr,abr,ext:mp4:m4a",
                     )
                 else:
                     self.assertNotIn("--format-sort", args)
@@ -105,6 +105,20 @@ class YouTubeCrawlerTest(unittest.TestCase):
                 )
         self.assertIn("--cookies", args)
         self.assertEqual(args[args.index("--cookies") + 1], str(cookie_file))
+
+    def test_downloader_args_respects_max_video_height_override(self):
+        with mock.patch.dict("os.environ", {"CRAWLER_MAX_VIDEO_HEIGHT": "1080"}):
+            args_1080 = yt._downloader_args("yt-dlp", ["yt-dlp"], URL, "/tmp", "video")
+        self.assertEqual(
+            args_1080[args_1080.index("--format-sort") + 1],
+            "lang,res:1080,fps,hdr:12,vbr,abr,ext:mp4:m4a",
+        )
+        with mock.patch.dict("os.environ", {"CRAWLER_MAX_VIDEO_HEIGHT": "0"}):
+            args_uncapped = yt._downloader_args("yt-dlp", ["yt-dlp"], URL, "/tmp", "video")
+        self.assertEqual(
+            args_uncapped[args_uncapped.index("--format-sort") + 1],
+            "lang,res,fps,hdr:12,vbr,abr,ext:mp4:m4a",
+        )
 
     def test_download_youtube_media_probes_and_notifies_below_720p(self):
         def fake_run(args, **kwargs):
@@ -415,6 +429,23 @@ class YouTubeCrawlerTest(unittest.TestCase):
                 sendable, failed = delivery.split_sendable_items(items)
                 self.assertEqual(len(sendable), int(status == "crawled"))
                 self.assertEqual(len(failed), int(status != "crawled"))
+
+    def test_fallback_borrows_one_tab_and_leaves_profile_running(self):
+        with (
+            mock.patch.object(yt, "find_youtube_downloaders", return_value=[]),
+            mock.patch.object(yt, "find_running_chrome_devtools", return_value=(9123, "mock")),
+            mock.patch.object(yt, "register_chrome_lease", return_value=None),
+            mock.patch.object(yt, "open_cdp_tab", return_value=("new-tab", "mock")),
+            mock.patch.object(yt, "CDPClient"),
+            mock.patch.object(yt, "extract_first_video_with_chrome", return_value=None),
+            mock.patch.object(yt, "close_cdp_tab") as close,
+            mock.patch.object(yt, "open_chrome") as launch,
+            mock.patch.object(yt, "terminate_browser_process") as terminate,
+        ):
+            self.assertEqual(yt.fetch_yt_metadata("https://www.youtube.com/@example"), [])
+            launch.assert_not_called()
+            terminate.assert_not_called()
+            close.assert_called_once_with(9123, "new-tab")
 
     def test_command_timeout_is_redacted(self):
         with self.assertRaisesRegex(TimeoutError, "exceeded") as error:

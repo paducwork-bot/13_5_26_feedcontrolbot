@@ -19,6 +19,7 @@ from feedcrawler.media_quality import (
     needs_quality_warning,
     notify_low_video_quality,
     probe_video_quality,
+    yt_dlp_video_format_options,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -1022,9 +1023,10 @@ def inspect_longvideo_samples(
             sample_low_quality_warning: str | None = None
             cookiefile = _sample_cookiefile(platform)
             if duration_sec is None or duration_sec <= MAX_LONGVIDEO_DOWNLOAD_SECONDS:
+                formats, format_sort = yt_dlp_video_format_options()
                 dl_opts: dict[str, Any] = {
-                    "format": "bestvideo+bestaudio/best",
-                    "format_sort": ["lang", "res", "fps", "hdr:12", "vbr", "abr", "ext:mp4:m4a"],
+                    "format": formats,
+                    "format_sort": format_sort,
                     "merge_output_format": "mp4",
                     "max_filesize": sample_max_media_bytes(),
                     "outtmpl": str(tmp_dir / "media_%(id)s.%(ext)s"),

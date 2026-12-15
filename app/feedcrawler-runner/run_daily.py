@@ -63,7 +63,9 @@ def configure_file_logging() -> logging.Logger:
 
 
 def fetch_and_write_cloud_snapshot(run_id: str, run_dir: Path, logger: logging.Logger) -> dict:
-    snapshot = sync_cloud.fetch_cloud_snapshot(run_id=run_id)
+    snapshot = sync_cloud.fetch_cloud_snapshot(
+        run_id=run_id, history_cache=DATA_DIR / "_state" / "sent_history.json"
+    )
     path = sync_cloud.write_cloud_snapshot(snapshot, run_dir)
     logger.info("Wrote cloud sync manifest: %s", path)
     return snapshot
@@ -107,7 +109,8 @@ def deliver_and_write_results(
     run_dir: Path,
     logger: logging.Logger,
 ) -> dict:
-    result = delivery.deliver_crawl_results(crawl_results, logger=logger)
+    result = delivery.deliver_crawl_results(crawl_results, logger=logger, run_dir=run_dir)
+    result["_checkpoint_dir"] = run_dir
     path = delivery.write_delivery_results(result, run_dir)
     logger.info("Wrote delivery results manifest: %s", path)
     return result
@@ -147,7 +150,9 @@ def report_healthy_crawl_checks(
     logger: logging.Logger,
 ) -> dict:
     try:
-        summary = sync_cloud.report_crawl_accessibility_checks(crawl_results, run_id=run_id)
+        summary = sync_cloud.report_crawl_accessibility_checks(
+            crawl_results, run_id=run_id, data_dir=DATA_DIR
+        )
         logger.info(
             "Reported %s accessible daily crawl check(s) (%s failed, %s skipped)",
             summary["reported"],
@@ -361,6 +366,8 @@ def run_morning_weak_account_review(logger: logging.Logger) -> dict | None:
             account_pools.api_request,
             data_dir=DATA_DIR,
             notify=True,
+            # Cleanup needs the crawl lock too and is handled in the preceding phase.
+            reconcile_cleanup=False,
         )
         logger.info(
             "Morning weak account review sync completed: candidates=%s matched=%s queued=%s "
@@ -416,6 +423,8 @@ def run_morning_sqlite_backup(logger: logging.Logger) -> dict | None:
         from feedcrawler.warehouse_reconcile import backup_sqlite_databases
 
         summary = backup_sqlite_databases(data_dir=DATA_DIR, keep_last=keep_last)
+        if summary.get("missing"):
+            logger.warning("Incomplete backup, missing databases: %s", summary["missing"])
         logger.info(
             "Morning SQLite backup completed: %s db(s), retained=%s",
             len(summary.get("databases") or []),
@@ -449,11 +458,14 @@ def _release_ml_accelerator_caches() -> None:
 
 def daily_crawl() -> dict:
     logger = configure_file_logging()
-    with runner_lock() as acquired:
+    with runner_lock(
+        wait_seconds=_env_int("DAILY_LOCK_WAIT_SECONDS", 0, maximum=86400)
+    ) as acquired:
         if not acquired:
             logger.info("Another runner process holds the lock; skipping daily crawl.")
             return {"skipped": "lock_busy"}
 
+        recovered = delivery.recover_pending_deliveries(DATA_DIR)
         run_id = sync_cloud.create_run_id()
         run_dir = sync_cloud.run_dir_for(run_id, DATA_DIR)
 
@@ -469,7 +481,7 @@ def daily_crawl() -> dict:
             crawl_plan = build_and_write_crawl_plan(cloud_snapshot, run_dir, logger)
             crawl_results = execute_and_write_crawl_results(
                 crawl_plan,
-                cloud_snapshot["history_ids"],
+                sorted(set(cloud_snapshot["history_ids"]) | recovered),
                 run_dir,
                 logger,
             )
@@ -479,10 +491,29 @@ def daily_crawl() -> dict:
             urgent_find_new = drain_urgent_find_new(logger)
             morning_pools = run_morning_account_pools(logger)
             morning_metrics = run_morning_metrics_refresh(logger)
+            if not _env_bool("DAILY_RUN_ACCOUNT_POOLS", True) and _env_bool(
+                "DAILY_RUN_WEAK_ACCOUNT_REVIEW", True
+            ):
+                from feedcrawler.weak_accounts import (
+                    reconcile_archived_weak_account_videos,
+                    weak_account_review_enabled,
+                )
+
+                if weak_account_review_enabled():
+                    try:
+                        account_pools.run_pool_maintenance(
+                            reconcile_archived_weak_account_videos,
+                            account_pools.api_request,
+                            data_dir=DATA_DIR,
+                        )
+                    except Exception as exc:
+                        logger.warning("Archived cleanup skipped (%s)", type(exc).__name__)
 
     # Release the Chrome/crawl lock before long-running offline ML stages so instant /find_new
     # polling is never starved during ASR/LLM/lyrics processing.
-    with runner_lock(DEFAULT_ML_LOCK_PATH, env_held_var="FEEDCONTROL_ML_LOCK_HELD") as ml_acquired:
+    with runner_lock(
+        DEFAULT_ML_LOCK_PATH, env_held_var="FEEDCONTROL_ML_LOCK_HELD", wait_seconds=30
+    ) as ml_acquired:
         if not ml_acquired:
             logger.info("Another ML enrichment process holds the ML lock; skipping ML stages.")
             morning_enrich = {"skipped": "ml_lock_busy"}

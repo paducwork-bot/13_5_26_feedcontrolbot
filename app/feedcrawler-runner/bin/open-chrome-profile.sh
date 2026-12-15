@@ -66,7 +66,7 @@ if SF_DETECTED="$(find_sf_root 2>/dev/null)"; then
       done <<< "$route_env"
     fi
   fi
-  ROUTED_PROFILE_DIR="${ROUTED_PROFILE_DIR:-$SF_DETECTED/shared/chrome-profiles/feedcontrolbot}"
+  ROUTED_PROFILE_DIR="${ROUTED_PROFILE_DIR:-$SF_DETECTED/shared/chrome-profiles/shared}"
 fi
 
 PROFILE_DIR="${CHROME_PROFILE_DIR:-${ROUTED_PROFILE_DIR:-$RUNNER_DIR/.chrome-feedcontrol-profile}}"

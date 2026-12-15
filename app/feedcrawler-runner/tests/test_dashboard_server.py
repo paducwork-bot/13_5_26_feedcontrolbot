@@ -4,6 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 def load_dashboard_module():
@@ -19,6 +20,41 @@ dashboard = load_dashboard_module()
 
 
 class DashboardServerTest(unittest.TestCase):
+    def test_delivery_metrics_use_observed_watch_denominator_and_warn_on_missing_explore(self):
+        from tools.dashboard_views import _render_delivery_metrics
+
+        self.assertEqual(_render_delivery_metrics({}), "")
+        data = {
+            "total": {"shown": 50, "watched": 40, "skips": 10},
+            "cloze": {"submitted": 6, "skipped": 2},
+        }
+        html = _render_delivery_metrics(data)
+        self.assertIn("25.0%", html)
+        self.assertIn("Không có lượt khám phá", html)
+        self.assertIn("4 đã làm · 2 bỏ qua", html)
+        data["slots"] = {"explore": {"shown": 1}}
+        self.assertNotIn("Không có lượt khám phá", _render_delivery_metrics(data))
+
+    def test_viewer_html_skips_unused_work_and_cache_stays_bounded(self):
+        with (
+            mock.patch.object(dashboard, "collect_local_runs") as runs,
+            mock.patch.object(dashboard, "collect_warehouse_profile") as warehouse,
+            mock.patch.object(dashboard, "fetch_discovery_profile") as discovery,
+            mock.patch.object(dashboard, "fetch_viewer_profile_state", return_value={}),
+            mock.patch.object(dashboard, "fetch_cloud_summary", return_value={"ok": True}),
+            mock.patch.object(dashboard, "chrome_profile_summary", return_value={"running": False}),
+            mock.patch.object(dashboard, "fetch_learning_shadow_state", return_value={}),
+        ):
+            state = dashboard.dashboard_state(active_tab="viewer", full_state=False)
+            self.assertIn("html", dashboard.render_dashboard(state))
+            runs.assert_not_called()
+            warehouse.assert_not_called()
+            discovery.assert_not_called()
+        with mock.patch.object(dashboard, "_TTL_CACHE", {}):
+            for i in range(50):
+                dashboard._cache_set(str(i), i)
+            self.assertEqual(len(dashboard._TTL_CACHE), 32)
+
     def test_collect_local_runs_counts_sent_failed_and_run_rows(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             data_dir = Path(temp_dir)
@@ -226,11 +262,63 @@ class DashboardServerTest(unittest.TestCase):
                 ],
                 "inspect": {},
             },
+            "learning_shadow": {
+                "available": True,
+                "profilerVersion": "linguistics.v1",
+                "totalIndexed": 2,
+                "activeLanguage": "en",
+                "durationFilter": "all",
+                "learningProfiles": [
+                    {
+                        "code": "en",
+                        "cert": "IELTS",
+                        "level": "6.5",
+                        "isPreferred": True,
+                        "skills": {
+                            "listening": "average",
+                            "speaking": "average",
+                            "reading": "strong",
+                            "writing": "weak",
+                        },
+                        "notes": "Focus writing",
+                    }
+                ],
+                "topMatches": [
+                    {
+                        "rank": 1,
+                        "videoKey": "youtube:demo",
+                        "title": "Demo B2 Explainer",
+                        "creator": "creator",
+                        "platform": "youtube",
+                        "durationSec": 240,
+                        "durationTier": "long",
+                        "language": "en",
+                        "bandCode": "B2",
+                        "speechRateSpm": 152,
+                        "speechRateUnit": "WPM",
+                        "profilerConfidence": 0.92,
+                        "clozeEligible": True,
+                        "archetypeHint": "pure_study",
+                        "learningUtility": 0.84,
+                        "levelFit": 0.91,
+                        "reviewOverlap": 0.62,
+                        "skillFit": 0.75,
+                        "matchedTerms": [{"term": "algorithm", "count": 3}],
+                        "matchedPatterns": [],
+                        "skillHintsVi": ["Giàu từ nối"],
+                    }
+                ],
+                "supplyMatrix": [],
+                "supplyGapsVi": [],
+                "latencyMs": 3.2,
+            },
         }
         rendered = dashboard.render_dashboard(base_state, csp_nonce="nonce-abc123")
         self.assertNotIn("onsubmit=", rendered)
         self.assertIn("data-confirm=", rendered)
         self.assertIn('<script nonce="nonce-abc123">', rendered)
+        self.assertIn("Shadow Learning Inspector", rendered)
+        self.assertIn("Demo B2 Explainer", rendered)
 
         with tempfile.TemporaryDirectory() as temp_dir:
             data_dir = Path(temp_dir)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 from datetime import UTC, datetime
@@ -189,6 +190,13 @@ def reconcile_telegram_replicas(
     }
 
 
+def rub_reco_db_path(root: Path) -> Path:
+    override = os.environ.get("RUB_RECO_DB", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return root.parent / "rub-web" / "rub_reco.sqlite3"
+
+
 def backup_sqlite_databases(
     *,
     data_dir: str | Path | None = None,
@@ -200,29 +208,32 @@ def backup_sqlite_databases(
     resolved_data_dir = runner_data_dir(data_dir)
     root = warehouse_root(warehouse_dir=warehouse_dir, data_dir=resolved_data_dir)
     if not warehouse_db_path(root).is_file():
-        root = init_warehouse(warehouse_dir=warehouse_dir, data_dir=resolved_data_dir)
+        raise FileNotFoundError("warehouse_db_missing")
     target_root = (
         Path(backup_dir).expanduser().resolve()
         if backup_dir
         else (resolved_data_dir / "backups" / "sqlite").resolve()
     )
     target_root.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    # Always include fractions. Reusing a pruned whole-second name can make
+    # the newest snapshot sort before an older one from the same second.
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
     snapshot_dir = target_root / stamp
     tmp_snapshot_dir = target_root / f".{stamp}.{os.getpid()}.tmp"
-    if tmp_snapshot_dir.exists():
-        shutil.rmtree(tmp_snapshot_dir, ignore_errors=True)
-    tmp_snapshot_dir.mkdir(parents=True, exist_ok=True)
+    tmp_snapshot_dir.mkdir()
 
+    reco_path = rub_reco_db_path(root)
+    missing = []
     candidates = [
         ("warehouse.sqlite3", warehouse_db_path(root)),
-        ("rub_reco.sqlite3", resolved_data_dir / "rub-web" / "rub_reco.sqlite3"),
+        ("rub_reco.sqlite3", reco_path),
     ]
     backed_up: list[dict[str, Any]] = []
 
     try:
         for label, src_path in candidates:
             if not src_path.is_file():
+                missing.append(label)
                 continue
             dst_path = tmp_snapshot_dir / label
             src_conn = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True, timeout=30.0)
@@ -251,13 +262,12 @@ def backup_sqlite_databases(
             "created_at": utc_now_iso(),
             "snapshot_dir": str(snapshot_dir),
             "databases": backed_up,
+            "missing": missing,
         }
         (tmp_snapshot_dir / "manifest.json").write_text(
             json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
-        if snapshot_dir.exists():
-            shutil.rmtree(snapshot_dir, ignore_errors=True)
         tmp_snapshot_dir.rename(snapshot_dir)
     except Exception:
         shutil.rmtree(tmp_snapshot_dir, ignore_errors=True)
@@ -265,17 +275,32 @@ def backup_sqlite_databases(
 
     pruned: list[str] = []
     keep = max(1, int(keep_last))
-    existing_snapshots = sorted(
-        [p for p in target_root.iterdir() if p.is_dir() and (p / "manifest.json").is_file()]
-    )
-    if len(existing_snapshots) > keep:
-        for old_dir in existing_snapshots[:-keep]:
-            shutil.rmtree(old_dir, ignore_errors=True)
-            pruned.append(old_dir.name)
+    # Partial backups must never evict the last complete recovery set.
+    existing_snapshots = []
+    for candidate in target_root.iterdir():
+        if (
+            candidate.is_symlink()
+            or not candidate.is_dir()
+            or not re.fullmatch(r"\d{8}T\d{6}(?:\.\d{6})?Z", candidate.name)
+        ):
+            continue
+        try:
+            meta = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(meta, dict) and bool(meta.get("missing")) == bool(missing):
+            existing_snapshots.append(candidate)
+    existing_snapshots.sort(key=lambda folder: folder.name.rstrip("Z"))
+    for old_dir in existing_snapshots[:-keep]:
+        if old_dir == snapshot_dir:
+            continue
+        shutil.rmtree(old_dir)
+        pruned.append(old_dir.name)
 
     return {
         "snapshot_dir": str(snapshot_dir),
         "databases": backed_up,
         "pruned_snapshots": pruned,
-        "retained_snapshots": min(len(existing_snapshots), keep),
+        "missing": missing,
+        "retained_snapshots": len(existing_snapshots) - len(pruned),
     }
