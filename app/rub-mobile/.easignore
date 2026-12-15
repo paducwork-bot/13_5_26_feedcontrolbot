@@ -1,0 +1,17 @@
+node_modules/
+.expo/
+dist/
+web-build/
+ios/
+android/
+.env
+.env.*
+!.env.example
+*.ipa
+*.apk
+*.aab
+*.p8
+*.pem
+*.p12
+*.mobileprovision
+.DS_Store

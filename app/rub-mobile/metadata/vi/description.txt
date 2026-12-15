@@ -1,0 +1,8 @@
+Rub by OnlyDict biến thói quen lướt video mỗi ngày thành hành trình đắm chìm ngoại ngữ thông minh.
+
+TÍNH NĂNG CHÍNH
+- Luồng video thích ứng theo trình độ: Gợi ý video ngắn và tab luyện nghe dài khớp với mục tiêu IELTS, CEFR, HSK và trọng tâm 4 kỹ năng (Nghe, Nói, Đọc, Viết).
+- Phụ đề 3 lớp tương tác: Hiển thị song song nguyên văn, phiên âm/pinyin và bản dịch tiếng Việt; chạm trực tiếp vào từng từ để tra nghĩa theo đúng ngữ cảnh.
+- Bài tập Cloze theo ngữ cảnh video: Ôn tập từ vựng ngay trong lúc xem bằng câu đố điền từ rút ra từ chính câu thoại bạn vừa nghe.
+- Đồng bộ hệ sinh thái OnlyDict: Đăng nhập bằng tài khoản OnlyDict để đồng bộ danh sách từ vựng SRS, lịch sử tra từ và hồ sơ học tập trên mọi thiết bị.
+- Tôn trọng quyền riêng tư: Không quảng cáo theo dõi bên thứ ba, hỗ trợ xóa toàn bộ dữ liệu tài khoản ngay trong ứng dụng bất kỳ lúc nào.

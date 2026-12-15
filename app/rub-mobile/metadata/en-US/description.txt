@@ -1,0 +1,8 @@
+Rub by OnlyDict turns daily video watching into adaptive language immersion.
+
+KEY FEATURES
+- Adaptive Video Immersion: Vertical short clips and dedicated long-form listening sessions matched to your proficiency level (IELTS, CEFR, HSK) and 4-skill focus (Listening, Speaking, Reading, Writing).
+- 3-Layer Interactive Subtitles: View original script, reading/pinyin, and Vietnamese translation side by side, and tap any word for instant contextual dictionary lookup.
+- Contextual Video Cloze: Reinforce vocabulary directly inside your video feed with short fill-in-the-blank practice grounded in spoken lines you just heard.
+- OnlyDict Ecosystem Sync: Sign in with your OnlyDict account to synchronize your vocabulary SRS review list, lookup history, and learning profile across devices.
+- Privacy First: Zero third-party advertising or cross-app tracking, with full in-app account data deletion anytime.
