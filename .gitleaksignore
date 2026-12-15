@@ -1,0 +1,9 @@
+# Verified false positives from historical commit 4fdc9d45 (2026-11-25).
+# Upstream Apache-2.0 SHA-256 checksums for files whose names contain "tokens"/"keys":
+4fdc9d45c6fb56d0abd11f7355bbce2db1ad2b24:app/feedcrawler-runner/feedcrawler/_vendor/dtk/PROVENANCE.json:generic-api-key:40
+4fdc9d45c6fb56d0abd11f7355bbce2db1ad2b24:app/feedcrawler-runner/feedcrawler/_vendor/dtk/PROVENANCE.json:generic-api-key:42
+# Synthetic TikTok test fixture UrlKey strings (v12044gd0000synthetic-normal-01_*):
+4fdc9d45c6fb56d0abd11f7355bbce2db1ad2b24:app/feedcrawler-runner/tests/fixtures/direct_api/tiktok/video_normal.json:generic-api-key:38
+4fdc9d45c6fb56d0abd11f7355bbce2db1ad2b24:app/feedcrawler-runner/tests/fixtures/direct_api/tiktok/video_normal.json:generic-api-key:56
+4fdc9d45c6fb56d0abd11f7355bbce2db1ad2b24:app/feedcrawler-runner/tests/fixtures/direct_api/tiktok/user_posts_page1.json:generic-api-key:40
+4fdc9d45c6fb56d0abd11f7355bbce2db1ad2b24:app/feedcrawler-runner/tests/fixtures/direct_api/tiktok/user_posts_page1.json:generic-api-key:58
