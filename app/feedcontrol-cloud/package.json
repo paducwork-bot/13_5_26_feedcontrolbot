@@ -18,7 +18,7 @@
     "d1:migrate:remote": "wrangler d1 migrations apply feedcontrolbot --remote"
   },
   "dependencies": {
-    "hono": "^4.7.0"
+    "hono": "^5.0.3"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260518.0",

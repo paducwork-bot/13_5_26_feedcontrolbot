@@ -442,6 +442,16 @@ test("archiving a weak account stops crawl & checks, preserves history/taste, bl
     assert.equal(doneCleanup.data.warehouse_cleanup_status, "done");
     assert.equal(doneCleanup.data.deleted_videos_count, 12);
 
+    for (const status of ["done", "failed"]) {
+      const retry = await apiReq(env, "POST", "/api/catalog/weak-accounts/cleanup/complete", {
+        review_id: pendingCleanup.data.items[0].review_id,
+        status,
+        deleted_videos: 0,
+      });
+      assert.equal(retry.data.warehouse_cleanup_status, "done");
+      assert.equal(retry.data.deleted_videos_count, 12);
+    }
+
     const pendingAfterCleanup = await apiReq(
       env,
       "GET",
@@ -625,4 +635,206 @@ test("archiveWeakAccountReview CAS race does not delete kept account links", asy
 
   const remainingLink = sql.prepare("SELECT id FROM Links WHERE profile_url = ?").get(profileUrl);
   assert.ok(remainingLink, "Kept account link must not be deleted by losing archive race");
+});
+
+test("archive rolls back the decision and never exposes cleanup on projection failure", async () => {
+  const { env, sql } = setup();
+  const url = "https://www.tiktok.com/@rollback";
+  sql.prepare("INSERT INTO Links VALUES (?, ?, ?)").run("link1", url, "Education and languages");
+  sql
+    .prepare(
+      `INSERT INTO Weak_Account_Reviews
+    (review_id,profile_url,platform,aqs_score,tier,confidence)
+    VALUES ('r1',?,'tiktok',30,'D','high')`,
+    )
+    .run(url);
+  sql.exec(`CREATE TRIGGER abort_delete BEFORE DELETE ON Links
+    BEGIN SELECT RAISE(ABORT,'simulated outage'); END;`);
+  await assert.rejects(archiveWeakAccountReview(env, "r1", "1"), /simulated outage/);
+  assert.equal(sql.prepare("SELECT status FROM Weak_Account_Reviews").get().status, "pending");
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM Account_Lifecycle_Events").get().n, 0);
+  assert.equal(
+    (await apiReq(env, "GET", "/api/catalog/weak-accounts/cleanup/pending")).data.items.length,
+    0,
+  );
+  sql.exec("DROP TRIGGER abort_delete");
+  assert.equal((await archiveWeakAccountReview(env, "r1", "1")).ok, true);
+  sql
+    .prepare("INSERT INTO Links VALUES (?, ?, ?)")
+    .run("link2", url.toUpperCase() + "/", "Education and languages");
+  assert.equal(
+    (await apiReq(env, "GET", "/api/catalog/weak-accounts/cleanup/pending")).data.items.length,
+    0,
+  );
+});
+
+test("history handles time zones and conflicting delivery outcomes", async () => {
+  const { env, sql } = setup();
+  const sent = { video_id: "youtube:fixed", telegram_message_ids: [77] };
+  const failed = { video_id: sent.video_id, error: "late failure" };
+  await apiReq(env, "POST", "/api/sync", { sent: [sent], failed: [failed] });
+  await apiReq(env, "POST", "/api/sync", { failed: [failed] });
+  const status = sql.prepare("SELECT * FROM Delivery_Status").get();
+  assert.equal(status.status, "sent");
+  assert.equal(status.telegram_message_ids, "[77]");
+  sql.exec("UPDATE Sent_History SET timestamp='2026-12-14 06:00:00'");
+  const res = await apiReq(env, "GET", "/api/history?since=2026-12-14T13:00:00%2B07:00");
+  assert.deepEqual(res.data, [sent.video_id]);
+  assert.equal((await apiReq(env, "GET", "/api/history/summary")).data.count, 1);
+  assert.equal((await apiReq(env, "GET", "/api/history?since=2026-02-30")).status, 400);
+});
+
+test("review preserves case-sensitive IDs and rejects handle-only or ambiguous matches", async () => {
+  const { env, sql } = setup();
+  const link = sql.prepare("INSERT INTO Links VALUES (?, ?, ?)");
+  const url = "https://www.youtube.com/channel/UCabc";
+  link.run("youtube", url, "Education and languages");
+  link.run("other", "https://www.tiktok.com/@ocean", "Education and languages");
+  const candidate = { platform: "youtube", handle: "ocean", aqs_score: 30, tier: "D" };
+  const sync = async (candidates) =>
+    (await apiReq(env, "POST", "/api/catalog/weak-accounts/sync", { candidates, notify: false }))
+      .data;
+  assert.equal(
+    (
+      await sync([
+        { ...candidate, profile_url: url.toLowerCase() },
+        { ...candidate, platform: "tiktok" },
+      ])
+    ).matched_active,
+    0,
+  );
+  assert.equal((await sync([{ ...candidate, profile_url: url }])).matched_active, 1);
+  link.run("alias", url + "/", "Education and languages");
+  assert.equal((await sync([{ ...candidate, profile_url: url }])).matched_active, 0);
+});
+
+test("archiving an inactive-only good channel stops crawl/check while preserving warehouse videos", async () => {
+  const { env, sql } = setup();
+  const tg = mockTelegram();
+  try {
+    await seedApprovedAccount(env, "weak_bad", "acc_weak_bad");
+    await seedApprovedAccount(env, "good_dormant", "acc_good_dormant");
+
+    const syncRes = await apiReq(env, "POST", "/api/catalog/weak-accounts/sync", {
+      candidates: [
+        {
+          profile_url: "https://www.tiktok.com/@good_dormant",
+          platform: "tiktok",
+          handle: "good_dormant",
+          display_name: "Good Dormant",
+          aqs_score: 74.8,
+          tier: "A",
+          confidence: "high",
+          warehouse_videos: 5,
+          followers: 120000,
+          med_likes: 21000,
+          flags: ["inactive_channel"],
+          evidence: {
+            audit_version: "weak_audit.v3",
+            preserve_warehouse_videos: true,
+            mean_content_score: 75.4,
+            ab_rate: 0.8,
+            mean_edit_score: 74.0,
+            latest_post_at: "2026-09-10T00:00:00Z",
+            days_since_last_post: 96,
+            inactivity_source: "baseline_scan",
+          },
+        },
+        {
+          profile_url: "https://www.tiktok.com/@weak_bad",
+          platform: "tiktok",
+          handle: "weak_bad",
+          display_name: "Weak Bad",
+          aqs_score: 38.0,
+          tier: "D",
+          confidence: "high",
+          warehouse_videos: 4,
+          flags: ["poor_content_quality", "weak_edit_production"],
+          evidence: {
+            audit_version: "weak_audit.v3",
+            preserve_warehouse_videos: false,
+            mean_content_score: 40.0,
+            ab_rate: 0.0,
+            mean_edit_score: 39.0,
+          },
+        },
+      ],
+      notify: true,
+    });
+    assert.equal(syncRes.status, 200);
+    assert.equal(syncRes.data.notified_count, 2);
+
+    // Weak-quality channel sorts #1, inactive-only good channel sorts #2 with distinct UI copy
+    const sentMsg = tg.calls.find((c) => c.method === "sendMessage");
+    assert.ok(sentMsg);
+    assert.ok(
+      sentMsg.payload.text.indexOf("Weak Bad") < sentMsg.payload.text.indexOf("Good Dormant"),
+    );
+    assert.ok(sentMsg.payload.text.includes("Ngừng hoạt động (96 ngày)"));
+    assert.ok(sentMsg.payload.text.includes("Lâu không đăng bài mới"));
+    assert.ok(sentMsg.payload.text.includes("giữ nguyên 5 video trong kho"));
+    const kb = sentMsg.payload.reply_markup.inline_keyboard;
+    assert.ok(kb[0][0].text.includes("Lưu trữ #1"));
+    assert.ok(kb[1][0].text.includes("Dừng theo dõi #2"));
+
+    // Admin archives inactive-only channel #2
+    await webhook(env, {
+      callback_query: {
+        id: "cb_arc_dormant",
+        data: kb[1][0].callback_data,
+        from: { id: 1 },
+        message: { message_id: sentMsg.message_id, chat: { id: 1, type: "private" } },
+      },
+    });
+
+    // Stopped from crawling/checking, marked archived, lifecycle event='archived_inactive'
+    assert.equal(
+      sql
+        .prepare("SELECT COUNT(*) AS n FROM Links WHERE profile_url=?")
+        .get("https://www.tiktok.com/@good_dormant").n,
+      0,
+    );
+    assert.equal(
+      sql
+        .prepare("SELECT monitoring_status FROM Accounts WHERE account_key=?")
+        .get("tiktok:acc_good_dormant").monitoring_status,
+      "archived",
+    );
+    assert.equal(
+      sql
+        .prepare(
+          "SELECT action FROM Account_Lifecycle_Events WHERE profile_url=? ORDER BY created_at DESC LIMIT 1",
+        )
+        .get("https://www.tiktok.com/@good_dormant").action,
+      "archived_inactive",
+    );
+
+    // Warehouse videos MUST be preserved: warehouse_cleanup_status='none', NOT in /cleanup/pending
+    const revRow = sql
+      .prepare(
+        "SELECT status, warehouse_cleanup_status FROM Weak_Account_Reviews WHERE profile_url=?",
+      )
+      .get("https://www.tiktok.com/@good_dormant");
+    assert.equal(revRow.status, "archived");
+    assert.equal(revRow.warehouse_cleanup_status, "none");
+
+    const pendingCleanup = await apiReq(env, "GET", "/api/catalog/weak-accounts/cleanup/pending");
+    assert.equal(pendingCleanup.status, 200);
+    assert.equal(pendingCleanup.data.items.length, 0);
+
+    // Archived history view shows "giữ video kho"
+    await webhook(env, {
+      message: {
+        message_id: 901,
+        chat: { id: 1, type: "private" },
+        from: { id: 1 },
+        text: "/weak_accounts archived",
+      },
+    });
+    const archListMsg = tg.calls.filter((c) => c.method === "sendMessage").at(-1);
+    assert.ok(archListMsg.payload.text.includes("@good_dormant"));
+    assert.ok(archListMsg.payload.text.includes("giữ video kho"));
+  } finally {
+    tg.restore();
+  }
 });

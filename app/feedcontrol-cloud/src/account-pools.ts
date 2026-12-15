@@ -2736,7 +2736,7 @@ poolApi.post("/assessments", async (c) => {
   });
 });
 poolApi.post("/reviews/statuses", async (c) => {
-  const body = await c.req.json().catch(() => ({}));
+  const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>));
   const rawIds: unknown[] = Array.isArray(body?.review_ids) ? body.review_ids : [];
   const reviewIds: string[] = Array.from(
     new Set(
@@ -2828,7 +2828,7 @@ poolApi.post("/notify", async (c) => {
   return c.json({ processed: rows.results.length });
 });
 poolApi.post("/intake", async (c) => {
-  const p = await c.req.json();
+  const p = await c.req.json<Record<string, any>>();
   const parsed = sourceUrl(p.url);
   const duplicate = await inspectIntakeDuplicate(c.env, parsed, { force: Boolean(p.force) });
   if (duplicate) return c.json({ duplicate: true, ...duplicate });
@@ -2881,7 +2881,7 @@ poolApi.post("/jobs/claim", async (c) => {
   return c.json(row);
 });
 poolApi.post("/jobs/:id/finish", async (c) => {
-  const p = await c.req.json();
+  const p = await c.req.json<Record<string, any>>();
   if (!["completed", "failed"].includes(p.status)) throw new Error("Invalid job status");
   const errorCode = p.error_code ? text(p.error_code, 100) : null;
   const row = await c.env.DB.prepare(
@@ -2972,7 +2972,7 @@ poolApi.get("/discovery", async (c) => {
 });
 poolApi.post("/discovery/:id", async (c) => {
   if (!discoveryEnabled(c.env)) return c.json({ error: "discovery_disabled" }, 403);
-  const p = await c.req.json();
+  const p = await c.req.json<Record<string, any>>();
   const policy = await c.env.DB.prepare(
     "SELECT * FROM Discovery_Policies WHERE policy_id=? AND enabled=1",
   )
@@ -3038,7 +3038,7 @@ poolApi.get("/checks/due", async (c) =>
   ),
 );
 poolApi.post("/checks", async (c) => {
-  const p = await c.req.json();
+  const p = await c.req.json<Record<string, any>>();
   const url = sourceUrl(p.profile_url).url;
   if (!["accessible", "not_found", "access_error"].includes(p.access_status))
     throw new Error("Invalid access status");

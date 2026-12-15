@@ -863,7 +863,7 @@ function syncTelegramMessageIds(value: unknown) {
 
 function deliveryStatusStatement(env: Bindings, item: SyncItem, status: "sent" | "failed") {
   return env.DB.prepare(
-    "INSERT INTO Delivery_Status (video_id, profile_url, topic_name, thread_id, platform, post_url, status, telegram_message_ids, error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(video_id) DO UPDATE SET profile_url = excluded.profile_url, topic_name = excluded.topic_name, thread_id = excluded.thread_id, platform = excluded.platform, post_url = excluded.post_url, status = excluded.status, telegram_message_ids = excluded.telegram_message_ids, error = excluded.error, updated_at = CURRENT_TIMESTAMP",
+    "INSERT INTO Delivery_Status (video_id, profile_url, topic_name, thread_id, platform, post_url, status, telegram_message_ids, error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(video_id) DO UPDATE SET profile_url = excluded.profile_url, topic_name = excluded.topic_name, thread_id = excluded.thread_id, platform = excluded.platform, post_url = excluded.post_url, status = excluded.status, telegram_message_ids = excluded.telegram_message_ids, error = excluded.error, updated_at = CURRENT_TIMESTAMP WHERE excluded.status = 'sent' OR Delivery_Status.status <> 'sent'",
   ).bind(
     item.video_id || "",
     syncValue(item.profile_url),
@@ -1277,6 +1277,15 @@ app.get("/api/targets", async (c) => {
   );
 });
 
+app.get("/api/history/summary", async (c) => {
+  if (!(await assertInternalAuth(c.req.raw, c.env))) return jsonError("unauthorized", 401);
+  return c.json(
+    await c.env.DB.prepare(
+      "SELECT COUNT(*) AS count, MAX(timestamp) AS latest FROM Sent_History",
+    ).first(),
+  );
+});
+
 app.get("/api/history", async (c) => {
   if (!(await assertInternalAuth(c.req.raw, c.env))) return jsonError("unauthorized", 401);
   const rawLimit = c.req.query("limit");
@@ -1287,12 +1296,23 @@ app.get("/api/history", async (c) => {
   const binds: unknown[] = [];
   if (since) {
     clauses.push("timestamp >= ?");
-    binds.push(since);
+    const iso = since.replace(" ", "T");
+    const match =
+      /^(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$/.exec(iso);
+    if (!match) return jsonError("invalid_since", 400);
+    const day = new Date(match[1] + "T00:00:00Z");
+    const date = new Date(
+      iso.length === 10 ? day.getTime() : /Z$|[+-]\d{2}:\d{2}$/.test(iso) ? iso : iso + "Z",
+    );
+    if (!Number.isFinite(date.getTime()) || day.toISOString().slice(0, 10) !== match[1]) {
+      return jsonError("invalid_since", 400);
+    }
+    binds.push(date.toISOString().slice(0, 19).replace("T", " "));
   }
 
   let sql = "SELECT video_id FROM Sent_History";
   if (clauses.length) sql += ` WHERE ${clauses.join(" AND ")}`;
-  sql += " ORDER BY timestamp DESC";
+  sql += " ORDER BY timestamp DESC, video_id ASC";
 
   if (rawLimit !== undefined && rawLimit !== "") {
     const parsedLimit = Number.parseInt(rawLimit, 10);
@@ -1328,7 +1348,9 @@ app.post("/api/sync", async (c) => {
     return jsonError("sync_payload_too_large", 413);
   }
   const sent = rawSent.filter((item) => item && typeof item.video_id === "string" && item.video_id);
+  const successful = new Set(sent.map((item) => item.video_id));
   const failed = rawFailed
+    .filter((item) => !successful.has(item?.video_id))
     .filter((item) => item && typeof item.video_id === "string" && item.video_id)
     .map((item) => ({
       ...item,

@@ -98,6 +98,7 @@ const FLAG_LABELS_VI: Record<string, string> = {
   hard_sell: "Bán hàng dày",
   scattered_topics: "Loãng chủ đề",
   low_depth_scroll: "Ít tương tác sâu",
+  inactive_channel: "Lâu không đăng bài mới",
 };
 
 const shortId = () => crypto.randomUUID().replace(/-/g, "").slice(0, 16);
@@ -121,18 +122,13 @@ function normalizeUrlKey(raw: string | null | undefined): string {
       .toLowerCase()
       .replace(/^www\./, "")
       .replace(/^m\./, "");
-    const path = u.pathname.replace(/\/+$/, "").toLowerCase();
-    return `${host}${path}`;
+    const path = u.pathname.replace(/\/+$/, "");
+    // Only @handles are case-insensitive. Channel IDs and Douyin IDs are opaque.
+    const foldHandle = (host === "youtube.com" || host === "tiktok.com") && path.startsWith("/@");
+    return host + (foldHandle ? path.toLowerCase() : path);
   } catch {
-    return trimmed.toLowerCase().replace(/\/+$/, "");
+    return "";
   }
-}
-
-function cleanHandle(raw: string | null | undefined): string {
-  return String(raw || "")
-    .trim()
-    .replace(/^@+/, "")
-    .toLowerCase();
 }
 
 function inferPlatformFromUrl(raw: string | null | undefined): WeakAccountPlatform | null {
@@ -140,20 +136,6 @@ function inferPlatformFromUrl(raw: string | null | undefined): WeakAccountPlatfo
   return detected && ALLOWED_PLATFORMS.has(detected as WeakAccountPlatform)
     ? (detected as WeakAccountPlatform)
     : null;
-}
-
-function extractHandleFromUrl(raw: string | null | undefined): string {
-  const text = String(raw || "").trim();
-  if (!text) return "";
-  const atMatch = /\/@([^/?#]+)/i.exec(text);
-  if (atMatch?.[1]) return cleanHandle(decodeURIComponent(atMatch[1]));
-  const dyMatch = /\/user\/([^/?#]+)/i.exec(text);
-  if (dyMatch?.[1]) return cleanHandle(dyMatch[1]);
-  const ytChanMatch = /\/channel\/([^/?#]+)/i.exec(text);
-  if (ytChanMatch?.[1]) return cleanHandle(ytChanMatch[1]);
-  const biliMatch = /space\.bilibili\.com\/(\d+)/i.exec(text);
-  if (biliMatch?.[1]) return cleanHandle(biliMatch[1]);
-  return "";
 }
 
 function formatCompact(value: number | null | undefined): string {
@@ -176,6 +158,30 @@ function formatUtcPlus7(iso: string | null | undefined): string {
   const hh = String(shifted.getUTCHours()).padStart(2, "0");
   const mi = String(shifted.getUTCMinutes()).padStart(2, "0");
   return `${dd}/${mm} ${hh}:${mi}`;
+}
+
+function formatDateVi(iso: string | null | undefined): string {
+  if (!iso) return "-";
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(iso.trim())
+    ? `${iso.trim().replace(" ", "T")}Z`
+    : iso;
+  const ms = Date.parse(normalized);
+  if (!Number.isFinite(ms)) return iso;
+  const shifted = new Date(ms + 7 * 3600 * 1000);
+  const dd = String(shifted.getUTCDate()).padStart(2, "0");
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const yyyy = shifted.getUTCFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+export function shouldPreserveWarehouseVideos(
+  row: Pick<WeakAccountReviewRow, "flags_json" | "evidence_json">,
+): boolean {
+  const flags = parseJsonSafe<string[]>(row.flags_json, []);
+  const hasOnlyInactiveFlag = flags.length > 0 && flags.every((fl) => fl === "inactive_channel");
+  if (hasOnlyInactiveFlag) return true;
+  const ev = parseJsonSafe<Record<string, any>>(row.evidence_json, {});
+  return ev.preserve_warehouse_videos === true && !flags.some((fl) => fl !== "inactive_channel");
 }
 
 function formatFlagsVi(flags: string[]): string {
@@ -282,9 +288,9 @@ export function renderWeakAccountBatchCard(
 
   if (!items.length) {
     const lines = [
-      `${prefix}✅ Hiện không có tài khoản yếu nào đang chờ xét duyệt.`,
+      `${prefix}✅ Hiện không có tài khoản yếu hoặc lâu không hoạt động nào đang chờ xét duyệt.`,
       `• Đã lưu trữ: ${counts.archived} kênh | Đang giữ (snooze ${WEAK_ACCOUNT_SNOOZE_DAYS} ngày): ${counts.kept} kênh`,
-      "• Tiêu chí quét: chất lượng nội dung kém hẳn, topic lệch tông, cách edit/format lệch hoặc yếu, hoặc lượng video flop quá nhiều (không phạt kênh chỉ chênh lệch bài viral/flop bình thường).",
+      "• Tiêu chí quét: tài khoản yếu (Điểm rà soát < 50/100, nội dung/edit kém hẳn hoặc flop nặng) hoặc lâu không đăng bài mới (>= 60 ngày).",
     ];
     const buttons: TelegramInlineButton[][] = [];
     const navRow: TelegramInlineButton[] = [];
@@ -305,9 +311,9 @@ export function renderWeakAccountBatchCard(
   }
 
   const lines: string[] = [
-    `${prefix}⚠️ Xét duyệt tài khoản yếu → Lưu trữ (${items.length} kênh)`,
+    `${prefix}⚠️ Rà soát tài khoản yếu / lâu không hoạt động → Lưu trữ (${items.length} kênh)`,
     `• Hàng chờ: ${counts.pending} chờ duyệt | ${counts.archived} đã lưu trữ | ${counts.kept} đang giữ`,
-    "• Lưu trữ = dừng crawl & dừng check + xóa video đã tải trong kho (chỉ giữ lại thông tin & đánh giá kênh).",
+    "• Lưu trữ: dừng crawl & dừng check (kênh yếu → xóa video đã tải trong kho; kênh chỉ lâu không đăng bài → giữ video trong kho).",
     "",
   ];
 
@@ -325,6 +331,11 @@ export function renderWeakAccountBatchCard(
           : item.profile_url;
     const flags = parseJsonSafe<string[]>(item.flags_json, []);
     const ev = parseJsonSafe<Record<string, any>>(item.evidence_json, {});
+    const preserveVideos = shouldPreserveWarehouseVideos(item);
+    const daysInactive =
+      typeof ev.days_since_last_post === "number" && Number.isFinite(ev.days_since_last_post)
+        ? Math.round(ev.days_since_last_post)
+        : null;
 
     const qualityBits: string[] = [];
     if (typeof ev.mean_content_score === "number" && Number.isFinite(ev.mean_content_score)) {
@@ -360,13 +371,25 @@ export function renderWeakAccountBatchCard(
       driftBits.push(`~${formatCompact(item.med_likes)} like/bài`);
     }
 
+    const headingLine = preserveVideos
+      ? `#${rank} [${platLabel}] ${nameLabel} — Ngừng hoạt động${daysInactive != null ? ` (${daysInactive} ngày)` : ""} · AQS ${item.aqs_score.toFixed(1)}/100`
+      : `#${rank} [${platLabel}] ${nameLabel} — Điểm rà soát: ${item.aqs_score.toFixed(1)}/100`;
+
+    lines.push(headingLine, `• Kênh: ${item.profile_url}`);
+    if (daysInactive != null && flags.includes("inactive_channel")) {
+      const dateSuffix = ev.latest_post_at ? `${formatDateVi(ev.latest_post_at)} · ` : "";
+      lines.push(`• Hoạt động: Bài mới nhất ${dateSuffix}cách đây ${daysInactive} ngày`);
+    }
     lines.push(
-      `#${rank} [${platLabel}] ${nameLabel} — Điểm rà soát: ${item.aqs_score.toFixed(1)}/100`,
-      `• Kênh: ${item.profile_url}`,
       `• Nội dung & Edit: ${qualityBits.join(" | ")}`,
       ...(driftBits.length ? [`• Đồng nhất & Flop: ${driftBits.join(" | ")}`] : []),
       `• Vấn đề: ${formatFlagsVi(flags)}`,
     );
+    if (preserveVideos && item.status === "pending") {
+      lines.push(
+        `• Lưu trữ: Chỉ dừng crawl & check, giữ nguyên ${item.warehouse_videos} video trong kho`,
+      );
+    }
 
     if (item.status === "archived") {
       if (item.warehouse_cleanup_status === "done") {
@@ -374,6 +397,8 @@ export function renderWeakAccountBatchCard(
         lines.push(
           `• Kết quả: 🗄️ Đã lưu trữ & xóa ${delCount} video trong kho (giữ thông tin kênh)`,
         );
+      } else if (item.warehouse_cleanup_status === "none" && preserveVideos) {
+        lines.push("• Kết quả: ⏸️ Đã lưu trữ (dừng crawl & check, giữ nguyên video trong kho)");
       } else {
         lines.push(
           "• Kết quả: 🗄️ Đã lưu trữ (dừng check & sẽ tự xóa video trong kho, giữ thông tin kênh)",
@@ -386,7 +411,7 @@ export function renderWeakAccountBatchCard(
     } else {
       buttons.push([
         {
-          text: `🗄️ Lưu trữ #${rank}`,
+          text: preserveVideos ? `⏸️ Dừng theo dõi #${rank}` : `🗄️ Lưu trữ #${rank}`,
           callback_data: `weak:arc:${item.review_id}`,
         },
         {
@@ -463,7 +488,9 @@ function renderWeakAccountHistoryView(
             ? ` · đã xóa ${Number(row.deleted_videos_count || 0)} video`
             : row.warehouse_cleanup_status === "pending"
               ? " · chờ xóa video"
-              : ""
+              : row.warehouse_cleanup_status === "none" && shouldPreserveWarehouseVideos(row)
+                ? " · giữ video kho"
+                : ""
           : "";
       lines.push(
         `${idx + 1}. [${plat}] ${label} (${row.aqs_score.toFixed(1)}/100 · ${timeTag}${cleanupTag})`,
@@ -515,6 +542,7 @@ async function selectPendingBatch(
      WHERE ${clauses.join(" AND ")}
      ORDER BY
        CASE WHEN notification_status != 'sent' THEN 0 ELSE 1 END ASC,
+       CASE WHEN flags_json = '["inactive_channel"]' THEN 1 ELSE 0 END ASC,
        aqs_score ASC,
        created_at ASC
      LIMIT ?`;
@@ -591,18 +619,21 @@ export async function archiveWeakAccountReview(
     return { ok: false, status: row.status, row };
   }
 
-  // Resolve matching account_key across Accounts and Catalog_Routes so archive is thorough.
+  // Platform-native IDs in profile paths can be case sensitive.
   const accountRow = await env.DB.prepare(
-    `SELECT account_key FROM Accounts
-     WHERE (? IS NOT NULL AND account_key = ?)
-        OR LOWER(profile_url) = LOWER(?)
-     LIMIT 1`,
+    "SELECT account_key FROM Accounts WHERE profile_url = ? LIMIT 1",
   )
-    .bind(row.account_key, row.account_key, row.profile_url)
+    .bind(row.profile_url)
     .first<{ account_key: string }>();
-  const resolvedAccountKey = accountRow?.account_key || row.account_key || null;
+  if (row.account_key && accountRow && row.account_key !== accountRow.account_key) {
+    return { ok: false, status: "conflict", row };
+  }
+  const resolvedAccountKey = row.account_key || accountRow?.account_key || null;
 
   const decidedAt = nowIso();
+  const preserveVideos = shouldPreserveWarehouseVideos(row);
+  const lifecycleAction = preserveVideos ? "archived_inactive" : "archived_weak";
+  const cleanupStatus: WarehouseCleanupStatus = preserveVideos ? "none" : "pending";
   const evidencePayload = JSON.stringify({
     review_id: row.review_id,
     reviewer_id: reviewerId,
@@ -611,74 +642,66 @@ export async function archiveWeakAccountReview(
     confidence: row.confidence,
     p2_consistency: row.p2_consistency,
     warehouse_videos: row.warehouse_videos,
+    preserve_warehouse_videos: preserveVideos,
     flags: parseJsonSafe<string[]>(row.flags_json, []),
     reason_summary: row.reason_summary,
   });
 
-  // Step 1: Atomically claim pending -> archived before executing destructive archive side-effects.
-  const casRes = await env.DB.prepare(
-    `UPDATE Weak_Account_Reviews
-     SET status = 'archived',
-         reviewer_id = ?,
-         decision_at = ?,
-         snooze_until = NULL,
-         warehouse_cleanup_status = 'pending',
-         deleted_videos_count = 0,
-         cleanup_completed_at = NULL,
-         updated_at = CURRENT_TIMESTAMP
-     WHERE review_id = ? AND status = 'pending'`,
-  )
-    .bind(reviewerId, decidedAt, row.review_id)
-    .run();
-
-  if (!casRes.meta?.changes) {
-    const latest = await env.DB.prepare("SELECT * FROM Weak_Account_Reviews WHERE review_id = ?")
-      .bind(reviewId)
-      .first<WeakAccountReviewRow>();
-    return { ok: false, status: latest?.status || "conflict", row: latest || row };
-  }
-
-  // Step 2: Project archive removal atomically in one batch.
-  const stmts: D1PreparedStatement[] = [
+  // D1 batches are transactional. A unique event guards every side effect if a
+  // concurrent decision won between the initial read and this batch.
+  const eventId = crypto.randomUUID();
+  const won = "EXISTS (SELECT 1 FROM Account_Lifecycle_Events WHERE event_id = ?)";
+  const results = await env.DB.batch([
     env.DB.prepare(
-      "INSERT INTO Account_Lifecycle_Events(event_id, profile_url, action, evidence) VALUES(?, ?, 'archived_weak', ?)",
-    ).bind(crypto.randomUUID(), row.profile_url, evidencePayload),
-  ];
-
-  if (resolvedAccountKey) {
-    stmts.push(
-      env.DB.prepare(
-        "DELETE FROM Links WHERE profile_url = ? OR id IN (SELECT link_id FROM Catalog_Routes WHERE account_key = ?)",
-      ).bind(row.profile_url, resolvedAccountKey),
-      env.DB.prepare("DELETE FROM Catalog_Routes WHERE profile_url = ? OR account_key = ?").bind(
-        row.profile_url,
-        resolvedAccountKey,
-      ),
-      env.DB.prepare(
-        "DELETE FROM Pool_Memberships WHERE account_key = ? OR account_key IN (SELECT account_key FROM Accounts WHERE LOWER(profile_url) = LOWER(?))",
-      ).bind(resolvedAccountKey, row.profile_url),
-      env.DB.prepare(
-        "UPDATE Accounts SET monitoring_status = 'archived', updated_at = CURRENT_TIMESTAMP WHERE account_key = ? OR LOWER(profile_url) = LOWER(?)",
-      ).bind(resolvedAccountKey, row.profile_url),
-    );
-  } else {
-    stmts.push(
-      env.DB.prepare("DELETE FROM Links WHERE profile_url = ?").bind(row.profile_url),
-      env.DB.prepare("DELETE FROM Catalog_Routes WHERE profile_url = ?").bind(row.profile_url),
-      env.DB.prepare(
-        "DELETE FROM Pool_Memberships WHERE account_key IN (SELECT account_key FROM Accounts WHERE LOWER(profile_url) = LOWER(?))",
-      ).bind(row.profile_url),
-      env.DB.prepare(
-        "UPDATE Accounts SET monitoring_status = 'archived', updated_at = CURRENT_TIMESTAMP WHERE LOWER(profile_url) = LOWER(?)",
-      ).bind(row.profile_url),
-    );
-  }
-
-  await env.DB.batch(stmts);
+      `INSERT INTO Account_Lifecycle_Events(event_id, profile_url, action, evidence)
+       SELECT ?, profile_url, ?, ? FROM Weak_Account_Reviews
+       WHERE review_id = ? AND status = 'pending' AND profile_url = ?
+         AND account_key IS ? AND updated_at = ?
+         AND NOT EXISTS (SELECT 1 FROM Accounts a
+           WHERE a.account_key = Weak_Account_Reviews.account_key
+             AND a.profile_url IS NOT NULL AND a.profile_url <> Weak_Account_Reviews.profile_url)
+         AND NOT EXISTS (SELECT 1 FROM Catalog_Routes cr
+           WHERE cr.profile_url = Weak_Account_Reviews.profile_url
+             AND cr.account_key IS NOT ?)`,
+    ).bind(
+      eventId,
+      lifecycleAction,
+      evidencePayload,
+      reviewId,
+      row.profile_url,
+      row.account_key,
+      row.updated_at,
+      resolvedAccountKey,
+    ),
+    env.DB.prepare(
+      `DELETE FROM Links WHERE (profile_url = ? OR id IN
+         (SELECT link_id FROM Catalog_Routes WHERE account_key = ?)) AND ${won}`,
+    ).bind(row.profile_url, resolvedAccountKey, eventId),
+    env.DB.prepare(
+      `DELETE FROM Catalog_Routes WHERE (profile_url = ? OR account_key = ?) AND ${won}`,
+    ).bind(row.profile_url, resolvedAccountKey, eventId),
+    env.DB.prepare(`DELETE FROM Pool_Memberships WHERE account_key = ? AND ${won}`).bind(
+      resolvedAccountKey,
+      eventId,
+    ),
+    env.DB.prepare(
+      `UPDATE Accounts SET monitoring_status = 'archived', updated_at = CURRENT_TIMESTAMP
+       WHERE account_key = ? AND ${won}`,
+    ).bind(resolvedAccountKey, eventId),
+    env.DB.prepare(
+      `UPDATE Weak_Account_Reviews SET status = 'archived', reviewer_id = ?, decision_at = ?,
+         snooze_until = NULL, warehouse_cleanup_status = ?, deleted_videos_count = 0,
+         cleanup_completed_at = NULL, updated_at = CURRENT_TIMESTAMP
+       WHERE review_id = ? AND status = 'pending' AND ${won}`,
+    ).bind(reviewerId, decidedAt, cleanupStatus, reviewId, eventId),
+  ]);
 
   const updated = await env.DB.prepare("SELECT * FROM Weak_Account_Reviews WHERE review_id = ?")
     .bind(reviewId)
     .first<WeakAccountReviewRow>();
+  if (!results[0]?.meta?.changes) {
+    return { ok: false, status: updated?.status || "conflict", row: updated || row };
+  }
   return { ok: true, status: "archived", row: updated || { ...row, status: "archived" } };
 }
 
@@ -788,7 +811,10 @@ async function refreshWeakBatchMessage(
     await env.DB.prepare(
       `SELECT * FROM Weak_Account_Reviews
        WHERE telegram_message_id = ?
-       ORDER BY aqs_score ASC, created_at ASC`,
+       ORDER BY
+         CASE WHEN flags_json = '["inactive_channel"]' THEN 1 ELSE 0 END ASC,
+         aqs_score ASC,
+         created_at ASC`,
     )
       .bind(messageId)
       .all<WeakAccountReviewRow>()
@@ -822,10 +848,13 @@ export async function handleWeakAccountCallback(env: WeakAccountEnv, query: any)
     const reviewId = data.slice("weak:arc:".length).trim();
     const res = await archiveWeakAccountReview(env, reviewId, fromId);
     if (res.ok) {
+      const preserved = res.row ? shouldPreserveWarehouseVideos(res.row) : false;
       await answerCallback(
         env,
         query.id,
-        "Đã cho vào lưu trữ (dừng check & sẽ tự xóa video trong kho).",
+        preserved
+          ? "Đã lưu trữ (dừng crawl & check, giữ nguyên video trong kho)."
+          : "Đã cho vào lưu trữ (dừng check & sẽ tự xóa video trong kho).",
       );
     } else if (res.status === "archived") {
       await answerCallback(env, query.id, "Tài khoản này đã được lưu trữ rồi.");
@@ -951,6 +980,8 @@ weakAccountsApi.get("/cleanup/pending", async (c) => {
               warehouse_cleanup_status, decision_at
        FROM Weak_Account_Reviews
        WHERE status = 'archived' AND warehouse_cleanup_status IN ('pending', 'failed')
+         AND NOT EXISTS (SELECT 1 FROM Links WHERE profile_url = Weak_Account_Reviews.profile_url)
+         AND NOT EXISTS (SELECT 1 FROM Catalog_Routes WHERE account_key = Weak_Account_Reviews.account_key)
        ORDER BY COALESCE(decision_at, updated_at) ASC
        LIMIT ?`,
     )
@@ -966,7 +997,16 @@ weakAccountsApi.get("/cleanup/pending", async (c) => {
         decision_at: string | null;
       }>()
   ).results;
-  return c.json({ ok: true, items: rows });
+  if (!rows.length) return c.json({ ok: true, items: [] });
+  const active = await c.env.DB.prepare("SELECT profile_url FROM Links").all<{
+    profile_url: string;
+  }>();
+  const activeUrls = new Set(active.results.map((link) => normalizeUrlKey(link.profile_url)));
+  const items = rows.filter((row) => {
+    const key = normalizeUrlKey(row.profile_url);
+    return key && !activeUrls.has(key);
+  });
+  return c.json({ ok: true, items });
 });
 
 weakAccountsApi.post("/cleanup/complete", async (c) => {
@@ -992,35 +1032,55 @@ weakAccountsApi.post("/cleanup/complete", async (c) => {
   }
 
   const completedAt = nextStatus === "done" ? nowIso() : null;
-  const stmts: D1PreparedStatement[] = [
-    c.env.DB.prepare(
-      `UPDATE Weak_Account_Reviews
-       SET warehouse_cleanup_status = ?,
-           deleted_videos_count = CASE WHEN ? = 'done' THEN ? ELSE deleted_videos_count END,
-           cleanup_completed_at = COALESCE(?, cleanup_completed_at),
-           updated_at = CURRENT_TIMESTAMP
-       WHERE review_id = ? AND status = 'archived'`,
-    ).bind(nextStatus, nextStatus, deletedVideos, completedAt, reviewId),
-  ];
-
+  // The client can time out after commit. Never downgrade a completed job or
+  // emit a second purge event if it retries with a different count.
+  const stmts: D1PreparedStatement[] = [];
   if (nextStatus === "done") {
     stmts.push(
       c.env.DB.prepare(
-        "INSERT INTO Account_Lifecycle_Events(event_id, profile_url, action, evidence) VALUES(?, ?, 'archived_weak_videos_purged', ?)",
+        `INSERT INTO Account_Lifecycle_Events(event_id, profile_url, action, evidence)
+         SELECT ?, profile_url, 'archived_weak_videos_purged', ? FROM Weak_Account_Reviews
+         WHERE review_id = ? AND status = 'archived'
+           AND warehouse_cleanup_status IN ('pending', 'failed')`,
       ).bind(
         crypto.randomUUID(),
-        existing.profile_url,
         JSON.stringify({
           review_id: reviewId,
           deleted_videos: deletedVideos,
           freed_bytes: freedBytes,
           error: errorText,
         }),
+        reviewId,
       ),
     );
   }
-
-  await c.env.DB.batch(stmts);
+  stmts.push(
+    c.env.DB.prepare(
+      `UPDATE Weak_Account_Reviews
+       SET warehouse_cleanup_status = ?,
+           deleted_videos_count = CASE WHEN ? = 'done' THEN ? ELSE deleted_videos_count END,
+           cleanup_completed_at = COALESCE(?, cleanup_completed_at),
+           updated_at = CURRENT_TIMESTAMP
+       WHERE review_id = ? AND status = 'archived'
+         AND warehouse_cleanup_status IN ('pending', 'failed')`,
+    ).bind(nextStatus, nextStatus, deletedVideos, completedAt, reviewId),
+  );
+  const applied = await c.env.DB.batch(stmts);
+  if (!applied[applied.length - 1]?.meta?.changes) {
+    const current = await c.env.DB.prepare(
+      "SELECT warehouse_cleanup_status, deleted_videos_count FROM Weak_Account_Reviews WHERE review_id = ? AND status = 'archived'",
+    )
+      .bind(reviewId)
+      .first<{ warehouse_cleanup_status: string; deleted_videos_count: number }>();
+    if (current?.warehouse_cleanup_status !== "done")
+      return c.json({ ok: false, error: "cleanup_conflict" }, 409);
+    return c.json({
+      ok: true,
+      review_id: reviewId,
+      warehouse_cleanup_status: "done",
+      deleted_videos_count: current.deleted_videos_count,
+    });
+  }
   return c.json({
     ok: true,
     review_id: reviewId,
@@ -1060,18 +1120,18 @@ weakAccountsApi.post("/sync", async (c) => {
   ]);
 
   const accountByKey = new Map<string, (typeof accountsRes.results)[number]>();
-  const accountByLowerUrl = new Map<string, (typeof accountsRes.results)[number]>();
+  const accountByUrl = new Map<string, (typeof accountsRes.results)[number]>();
   for (const acc of accountsRes.results) {
     accountByKey.set(acc.account_key, acc);
     if (acc.profile_url) {
-      accountByLowerUrl.set(acc.profile_url.toLowerCase(), acc);
+      accountByUrl.set(acc.profile_url, acc);
     }
   }
 
   const activeLinkRows: ActiveLinkRecord[] = linksRes.results.map((lr) => {
     const acc =
       (lr.route_account_key ? accountByKey.get(lr.route_account_key) : undefined) ||
-      accountByLowerUrl.get(lr.link_url.toLowerCase()) ||
+      accountByUrl.get(lr.link_url) ||
       null;
     return {
       link_url: lr.link_url,
@@ -1084,26 +1144,10 @@ weakAccountsApi.post("/sync", async (c) => {
     };
   });
 
-  const byExactLowerUrl = new Map<string, ActiveLinkRecord>();
-  const byNormUrl = new Map<string, ActiveLinkRecord>();
-  const byPlatHandle = new Map<string, ActiveLinkRecord>();
-
+  const byNormUrl = new Map<string, ActiveLinkRecord | null>();
   for (const row of activeLinkRows) {
-    byExactLowerUrl.set(row.link_url.toLowerCase(), row);
     const norm = normalizeUrlKey(row.link_url);
-    if (norm && !byNormUrl.has(norm)) byNormUrl.set(norm, row);
-    const plat =
-      (row.account_platform && ALLOWED_PLATFORMS.has(row.account_platform as WeakAccountPlatform)
-        ? (row.account_platform as WeakAccountPlatform)
-        : null) || inferPlatformFromUrl(row.link_url);
-    if (plat) {
-      const accHandle = cleanHandle(row.account_handle);
-      if (accHandle) byPlatHandle.set(`${plat}:${accHandle}`, row);
-      const urlHandle = extractHandleFromUrl(row.link_url);
-      if (urlHandle && !byPlatHandle.has(`${plat}:${urlHandle}`)) {
-        byPlatHandle.set(`${plat}:${urlHandle}`, row);
-      }
-    }
+    if (norm) byNormUrl.set(norm, byNormUrl.has(norm) ? null : row);
   }
 
   type NormalizedCandidate = {
@@ -1138,15 +1182,8 @@ weakAccountsApi.post("/sync", async (c) => {
       : inferPlatformFromUrl(rawUrl);
     if (!plat) continue;
 
-    let activeLink =
-      (rawUrl && byExactLowerUrl.get(rawUrl.toLowerCase())) ||
-      (rawUrl && byNormUrl.get(normalizeUrlKey(rawUrl))) ||
-      undefined;
-    if (!activeLink) {
-      const h = cleanHandle(item.handle) || extractHandleFromUrl(rawUrl);
-      if (h) activeLink = byPlatHandle.get(`${plat}:${h}`);
-    }
-    if (!activeLink) {
+    const activeLink = byNormUrl.get(normalizeUrlKey(rawUrl));
+    if (!activeLink || plat !== inferPlatformFromUrl(activeLink.link_url)) {
       unmatchedInactive += 1;
       continue;
     }
