@@ -1,0 +1,43 @@
+1. APP PURPOSE & ONLYDICT ECOSYSTEM LOGIN (GUIDELINE 4.8)
+Rub (com.onlydict.rub, https://rub.onlydict.com) is the adaptive short-video and long-form language-immersion companion app in the OnlyDict ecosystem (com.onlydict.mobile, https://onlydict.com), published under the same Apple Developer Team (4UPAH85MDG).
+
+Problem it solves: Language learners struggle to connect dictionary study and spaced-repetition vocabulary with real spoken video input matched to their proficiency level.
+Value it provides: Rub pairs curated short and long-form language videos with 3-layer interactive subtitles (original script, transliteration/pinyin, translation), instant context lookup, adaptive proficiency/4-skill matching, and Contextual Video Cloze micro-exercises synced directly to the user's OnlyDict vocabulary and learning profile.
+
+Guideline 4.8 note: Rub exclusively uses our first-party OnlyDict ecosystem account system ("Tiếp tục với OnlyDict" / Continue with OnlyDict) to synchronize each learner's vocabulary notebook, proficiency level, and viewing history across devices — analogous to first-party companion sign-in flows. Users who do not have the OnlyDict iOS app installed can sign in or create an OnlyDict account directly inside the in-app web authentication sheet at https://onlydict.com (which also offers Sign in with Apple).
+
+2. ACCESS INSTRUCTIONS AND TEST CREDENTIALS
+Reviewer credentials note: Enter our active, non-2FA OnlyDict demo reviewer email and password in App Store Connect's dedicated "App Review Information -> Sign-In Information" fields before clicking Submit. Keep the demo account active with pre-populated sample English/Chinese vocabulary for at least 14 days.
+
+Steps to test core features:
+1) Launch Rub -> tap "Tiếp tục với OnlyDict (onlydict.com)" -> sign in with the demo reviewer credentials entered in Sign-In Information.
+2) Feed tab (Đề xuất): swipe vertically through language videos, tap any word in the 3-layer subtitle overlay to view instant context lookup, and open the "Luyện nghe dài" (long-form listening) filter.
+3) Contextual Video Cloze: answer or skip an in-feed Cloze exercise card synced to the learner's vocabulary profile.
+4) Profile tab (Hồ sơ cá nhân):
+   - Inspect and edit Language Proficiency & 4-Skill Focus (e.g., IELTS / HSK + Listening/Speaking/Reading/Writing focus) and tap "Làm mới" to verify 2-way OnlyDict sync.
+   - Scroll to "Quyền riêng tư & Quản lý dữ liệu tài khoản" (Privacy & Account Data Management) to view Privacy Policy (/privacy), Terms of Use (/terms), Support (/support), and OnlyDict account settings (https://onlydict.com/settings).
+5) In-app permanent Account & Data Deletion (Guideline 5.1.1(v)):
+   - In Profile -> "Quyền riêng tư & Quản lý dữ liệu tài khoản" -> tap "Xóa dữ liệu & Tài khoản" -> type DELETE -> tap "Xác nhận xóa vĩnh viễn".
+   - This immediately calls DELETE /api/account, permanently deletes all Rub viewing history, saved/liked items, subtitle/playback preferences, exercise submissions, learning profiles, and OnlyDict link records, clears the session cookie, and logs the user out.
+   - Please test permanent deletion on a disposable account or let us know if the demo account is deleted so we can recreate it.
+
+3. EXTERNAL SERVICES
+- Rub Backend API (https://rub.onlydict.com): adaptive video feed, HLS video streaming, 3-layer subtitles, Cloze grading, and learner session management.
+- OnlyDict Ecosystem Backend (https://onlydict.com): first-party Better Auth session verification, vocabulary SRS sync, and learning profile synchronization.
+- Local/Server Dictionary & Subtitle Translation Services (server-side proxy via Rub backend): context word lookup and subtitle translation.
+
+4. PRIVACY, TRACKING & REGIONAL AVAILABILITY
+- Zero third-party advertising or cross-app tracking (NSPrivacyTracking = false).
+- No in-app purchases or external checkout links are presented in Rub iOS v1.0.
+- Distributed worldwide excluding China mainland.
+- Public compliance URLs:
+  - Privacy Policy: https://rub.onlydict.com/privacy
+  - Terms of Use: https://rub.onlydict.com/terms
+  - Support: https://rub.onlydict.com/support
+  - Apple App Site Association: https://rub.onlydict.com/.well-known/apple-app-site-association
+
+5. SCREEN RECORDING CHECKLIST (ATTACH BEFORE SUBMITTING PUBLIC APP STORE REVIEW)
+- Launching Rub and signing in with the OnlyDict demo reviewer account
+- Watching a video with 3-layer subtitles and tapping a subtitle word for lookup
+- Opening Profile -> Language & 4-Skill settings and OnlyDict sync status
+- Demonstrating Privacy/Terms/Support links and in-app Account & Data Deletion (typing DELETE) on a disposable account

@@ -12,6 +12,7 @@ export function CarouselSlideView({
   volume = 1,
   loopLive,
   onReady,
+  onPlayableReady,
   onIntrinsicSize,
   onLiveProgress,
   onLiveEnded,
@@ -26,6 +27,7 @@ export function CarouselSlideView({
   volume?: number;
   loopLive: boolean;
   onReady?: () => void;
+  onPlayableReady?: () => void;
   onIntrinsicSize?: (width: number, height: number) => void;
   onLiveProgress?: (ratio: number) => void;
   onLiveEnded?: () => void;
@@ -45,8 +47,9 @@ export function CarouselSlideView({
     if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
       onIntrinsicSize?.(img.naturalWidth, img.naturalHeight);
       onReady?.();
+      onPlayableReady?.();
     }
-  }, [isCurrent, onIntrinsicSize, onReady, slide.imageUrl]);
+  }, [isCurrent, onIntrinsicSize, onPlayableReady, onReady, slide.imageUrl]);
 
   useEffect(() => {
     setLiveReady(false);
@@ -126,10 +129,16 @@ export function CarouselSlideView({
               if (isCurrent && img.naturalWidth > 0 && img.naturalHeight > 0) {
                 onIntrinsicSize?.(img.naturalWidth, img.naturalHeight);
               }
-              if (isCurrent) onReady?.();
+              if (isCurrent) {
+                onReady?.();
+                onPlayableReady?.();
+              }
             }}
             onError={() => {
-              if (isCurrent) onReady?.();
+              if (isCurrent) {
+                onReady?.();
+                onPlayableReady?.();
+              }
             }}
           />
         )}
@@ -153,11 +162,17 @@ export function CarouselSlideView({
             }}
             onCanPlay={() => {
               setLiveReady(true);
-              if (isCurrent) onReady?.();
+              if (isCurrent) {
+                onReady?.();
+                onPlayableReady?.();
+              }
             }}
             onPlaying={() => {
               setLiveReady(true);
-              if (isCurrent) onReady?.();
+              if (isCurrent) {
+                onReady?.();
+                onPlayableReady?.();
+              }
             }}
             onTimeUpdate={(event) => {
               if (!isCurrent || !shouldPlayVideo) return;
@@ -174,7 +189,10 @@ export function CarouselSlideView({
             }}
             onError={() => {
               setLiveError(true);
-              if (isCurrent) onReady?.();
+              if (isCurrent) {
+                onReady?.();
+                onPlayableReady?.();
+              }
             }}
           />
         )}

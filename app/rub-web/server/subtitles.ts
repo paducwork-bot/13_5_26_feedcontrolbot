@@ -31,8 +31,11 @@ const REQUEST_TIMEOUT_MS = 9000;
 
 const TIMESTAMP_RE =
   /^\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{1,3})/;
+const INLINE_TS_RE = /<(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{1,3})>/;
 const INLINE_TAG_RE = /<[^>]+>/g;
 const SPACE_RE = /\s+/g;
+const TRAILING_PAUSE_PUNCT_RE = /[.!?。！？,，;；:：…]$/;
+const SPEAKER_PREFIX_RE = /^(?:>>|[—–-])+\s*/;
 
 const HAN_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g;
 const KANA_RE = /[\u3040-\u30ff\u31f0-\u31ff]/g;
@@ -109,6 +112,36 @@ function parseTimestamp(
   );
 }
 
+function refineCueStartFromInlineTag(start: number, end: number, rawFirstLine: string): number {
+  const m = rawFirstLine.match(INLINE_TS_RE);
+  if (!m || m.index === undefined) return start;
+  const firstInlineTs = parseTimestamp(m[1], m[2]!, m[3]!, m[4]!);
+  if (!(firstInlineTs > start && firstInlineTs < end)) return start;
+
+  const leadingText = cleanCueLine(rawFirstLine.slice(0, m.index));
+  const maxAllowedStart = end - 0.25;
+  if (!leadingText) {
+    const adjusted = Math.max(start, firstInlineTs - 0.12);
+    if (adjusted > start + 0.15 && adjusted < maxAllowedStart) {
+      return adjusted;
+    }
+    return start;
+  }
+
+  // When the leading word ends with clause/sentence punctuation, the gap before the
+  // next word is often an after-word pause rather than pre-speech silence.
+  if (TRAILING_PAUSE_PUNCT_RE.test(leadingText)) return start;
+  if (firstInlineTs - start < 0.85) return start;
+
+  const spokenLead = leadingText.replace(SPEAKER_PREFIX_RE, "").trim();
+  const maxLeadDur = Math.min(0.75, 0.22 + 0.045 * spokenLead.length);
+  const adjusted = firstInlineTs - maxLeadDur - 0.12;
+  if (adjusted > start + 0.25 && adjusted < maxAllowedStart) {
+    return adjusted;
+  }
+  return start;
+}
+
 export function parseSubtitleCues(rawText: string): SubtitleCue[] {
   const normalized = rawText
     .replace(/^\uFEFF/, "")
@@ -118,7 +151,7 @@ export function parseSubtitleCues(rawText: string): SubtitleCue[] {
   if (!normalized) return [];
 
   const blocks = normalized.split(/\n{2,}/);
-  const rawCues: Array<{ start: number; end: number; lines: string[] }> = [];
+  const rawCues: Array<{ start: number; end: number; lines: string[]; rawLines: string[] }> = [];
 
   for (const block of blocks) {
     const lines = block
@@ -156,14 +189,16 @@ export function parseSubtitleCues(rawText: string): SubtitleCue[] {
     if (end <= start) end = start + 0.05;
 
     const textLines: string[] = [];
+    const keptRawLines: string[] = [];
     for (const rawLine of lines.slice(tsIdx + 1)) {
       const cleaned = cleanCueLine(rawLine);
       if (cleaned && textLines[textLines.length - 1] !== cleaned) {
         textLines.push(cleaned);
+        keptRawLines.push(rawLine);
       }
     }
     if (textLines.length > 0) {
-      rawCues.push({ start, end, lines: textLines });
+      rawCues.push({ start, end, lines: textLines, rawLines: keptRawLines });
     }
   }
 
@@ -184,21 +219,27 @@ export function parseSubtitleCues(rawText: string): SubtitleCue[] {
     }
 
     let effectiveLines = item.lines;
+    let effectiveRawLines = item.rawLines;
     if (item.lines.length >= 2 && prevLastLine && item.lines[0] === prevLastLine) {
       effectiveLines = item.lines.slice(1);
+      effectiveRawLines = item.rawLines.slice(1);
     }
 
     const text = effectiveLines.join(" ").trim();
     if (!text) continue;
 
+    const refinedStart = effectiveRawLines[0]
+      ? refineCueStartFromInlineTag(item.start, item.end, effectiveRawLines[0])
+      : item.start;
+
     const prev = deduped[deduped.length - 1];
-    if (prev && prev.text === text && item.start <= prev.end + 0.25) {
+    if (prev && prev.text === text && refinedStart <= prev.end + 0.25) {
       prev.end = Number(Math.max(prev.end, item.end).toFixed(3));
     } else {
       deduped.push({
         id: `c${deduped.length}`,
-        start: Number(item.start.toFixed(3)),
-        end: Number(Math.max(item.end, item.start + 0.05).toFixed(3)),
+        start: Number(refinedStart.toFixed(3)),
+        end: Number(Math.max(item.end, refinedStart + 0.05).toFixed(3)),
         text,
       });
     }
@@ -533,14 +574,23 @@ export function buildTimelineFromPack(params: {
     audioType,
   });
 
+  const sourceBase = getBaseLanguageCode(sourceLanguage);
+  const hasAnyNonLatinCue = cues.some((c) => NONLATIN_ANY_RE.test(c.text));
+  const effectiveNeedsTransliteration =
+    Boolean(pack.needs_transliteration) &&
+    (sourceBase in NON_LATIN_LANG_KINDS || hasAnyNonLatinCue);
+  const effectiveTransliterationKind = effectiveNeedsTransliteration
+    ? (pack.transliteration_kind ?? NON_LATIN_LANG_KINDS[sourceBase] ?? "transliteration")
+    : null;
+
   return {
     videoKey,
     trackIndex,
     sourceLanguage,
     sourceLabel: sourceLabel || getVideoSubtitleLanguageLabel(sourceLanguage),
     targetLanguage: targetLang,
-    needsTransliteration: Boolean(pack.needs_transliteration),
-    transliterationKind: pack.transliteration_kind ?? null,
+    needsTransliteration: effectiveNeedsTransliteration,
+    transliterationKind: effectiveTransliterationKind,
     availableTranslations,
     hasPretranslated,
     cues,
@@ -1977,11 +2027,15 @@ export async function translateLinesStream(params: {
       targetLang.trim().replace(/_/g, "-").toLowerCase(),
     );
 
-  const normalizedItems = params.items.map((item) => ({
-    index: item.index,
-    text: (simplifySource ? toSimplifiedChinese(item.text) : item.text).trim(),
-    needTranslit: item.needTransliteration ?? includeTransliteration,
-  }));
+  const normalizedItems = params.items.map((item) => {
+    const text = (simplifySource ? toSimplifiedChinese(item.text) : item.text).trim();
+    const requestedTranslit = item.needTransliteration ?? includeTransliteration;
+    return {
+      index: item.index,
+      text,
+      needTranslit: Boolean(requestedTranslit) && NONLATIN_ANY_RE.test(text),
+    };
+  });
 
   // 1. Batch-check SQLite cache first and flush cached lines immediately (0ms)
   const lineKeys = normalizedItems.map((it) =>

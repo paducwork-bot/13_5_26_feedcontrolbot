@@ -1,6 +1,10 @@
-# Rub Warehouse Web (`rub.mexxai.com`)
+# Rub Warehouse Web (`rub.onlydict.com`)
 
-Vertical snap-scroll video feed built on Hackvideo's UI design, streaming directly from the local FeedControl Video Warehouse (`app/feedcrawler-runner/data/warehouse/`) with native HTML5 `<video>` + **HLS Adaptive Bitrate (`hls.js` / Safari native HLS)** backed by an Apple Silicon VideoToolbox (`h264_videotoolbox` + `aac_at`) 2-tier (`540p` fast-start + `1080p` HD) on-demand/background transcoder strictly capped at **`40 GiB` LRU** (`RUB_ABR_CACHE_MAX_GB`, stored outside the read-only warehouse in `DATA_DIR/rub-web/abr-cache` without ever touching original files), plus an in-player quality toggle (`Tự động (ABR)` / `1080p` / `540p` / `Bản gốc 100%`), incremental non-blocking catalog caching, 64 MiB server head-block RAM cache + bufferbloat-free HTTP `206` byte-range streaming (`2–3 MiB` initial / `4–6 MiB` steady, `If-Range`, `?v=` immutable caching), single-RTT `/api/bootstrap`, Brotli/Gzip API compression, a lightweight sequential head-only Service Worker (`public/rub-media-sw.js` v7 — warms HLS `master.m3u8` + first `540p` 2s segment or MP4 first 3–5s of `active+2..+4` into 24 MiB RAM LRU one-by-one while leaving ongoing streams 100% native), WebVTT subtitles, poster frames, AI assessment details, and `rub-reco-v2`.
+Rub streams the local Video Warehouse through a vertical HTML5 video feed. The server prepares shared `rub-reco-v3.0` catalog features at startup and scores the full candidate set for each viewer. The built HTML starts a single `/api/bootstrap` request and preloads FeedScreen while React downloads.
+
+- **Playback.** Automatic quality uses native HLS when available. Other devices and manual quality selection use `hls.js` with native fallback. The player retains original MP4 playback, WebVTT subtitles, poster frames and assessment details.
+- **Preloading.** In Auto, a settled feed can start the next HLS player with 3 seconds buffered at normal speed when the browser reports a 4G-equivalent link of at least 8 Mbps, enough data to play, and Save-Data off. The wider five-video queue keeps its existing buffer checks. `public/rub-media-sw.js` v10 uses RAM and the disk Cache API.
+- **Delivery.** VideoToolbox generates 540p, 1080p, and 1440p (for `>=1280p` sources) HLS under `DATA_DIR/rub-web/abr-cache` (40 GiB LRU by default, configurable via `RUB_ABR_CACHE_MAX_GB`; orphaned/superseded `v1` entries are pruned on startup). Original files stay read-only. The server supports a 64 MiB head cache, HTTP 206 ranges with `If-Range`, versioned media and Brotli/Gzip APIs.
 
 No third-party YouTube, TikTok, or Douyin embed iframes are used; media never flows through the Cloudflare Worker or D1.
 
@@ -15,7 +19,7 @@ npm run build
 npm start
 ```
 
-Local address: `http://127.0.0.1:3220` (public Cloudflare Tunnel hostname: `https://rub.mexxai.com`).
+Local address: `http://127.0.0.1:3220` (public Cloudflare Tunnel hostname: `https://rub.onlydict.com`).
 Inspect viewer profiles and formula score breakdowns on the local FeedControl Control Center (`http://127.0.0.1:8787`).
 
 ## Access Protection & Multi-Account Passkeys
@@ -36,3 +40,10 @@ See canonical Project OS docs:
 - [Safety](../../project-os/safety.md)
 - [Rub-Web recommendation & dashboard spec](../../project-os/specs/active/rub-web-recommendation-v1.md)
 - [Content Warehouse spec](../../project-os/specs/active/content-warehouse-v1.md)
+
+
+## Delivery and profile sync
+
+HLS URLs include the first 12 characters of the media SHA-256 in the directory path. Relative segments inherit that version.
+Rub-Web records local language removals in `viewer_profiles.removed_languages_json` on the next profile save. Skills, notes and removals are local to Rub-Web.
+Keep `ONLYDICT_IDEMPOTENT_REVIEWS` unset until the connected OnlyDict receiver enforces event idempotency. Setting it to `1` allows retries of uncertain new-format writes during authenticated sync. Legacy events stay excluded.

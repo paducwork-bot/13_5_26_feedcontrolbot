@@ -19,6 +19,7 @@ import {
 } from "../server/subtitle-filter.js";
 import {
   alignSubtitleCuesBatch,
+  buildTimelineFromPack,
   detectScriptLanguage,
   findBestTranslationSpan,
   lookupSubtitleToken,
@@ -41,6 +42,13 @@ import {
   getVideoSubtitleLanguageLabel,
   resolveVideoTargetLanguage,
 } from "../shared/contracts.js";
+import {
+  computeSubtitleDragPosition,
+  exceededLongPressSlop,
+  resolvePendingDragIntent,
+  resolveSubtitleLineBackground,
+  shouldHideMobileVideoCaption,
+} from "../src/lib/subtitle-position.js";
 import {
   findActiveCueIndex,
   findCueWordGloss,
@@ -73,6 +81,30 @@ describe("subtitle parsing, script detection, and tokenization", () => {
     expect(cues).toHaveLength(2);
     expect(cues[0]?.text).toBe("Sam Altman said");
     expect(cues[1]?.text).toBe(">> hello world");
+  });
+
+  it("tightens early YouTube rolling WebVTT starts using inline word tags without clipping punctuated words", () => {
+    const vtt = [
+      "WEBVTT",
+      "Kind: captions",
+      "Language: en",
+      "",
+      "00:00:03.000 --> 00:00:07.500 align:start position:0%",
+      "<00:00:05.400><c>Hello</c><00:00:05.900><c> world</c>",
+      "",
+      "00:00:48.720 --> 00:00:50.210 align:start position:0%",
+      "do <00:00:50.168><c>next?”</c>",
+      "",
+      "00:03:13.890 --> 00:03:15.680 align:start position:0%",
+      "information.<00:03:14.992><c> It's</c><00:03:15.192><c> just</c>",
+    ].join("\n");
+
+    const cues = parseSubtitleCues(vtt);
+    expect(cues).toHaveLength(3);
+    expect(cues[0]?.start).toBeCloseTo(5.28, 2);
+    expect(cues[1]?.start).toBeGreaterThan(49.5);
+    expect(cues[1]?.start).toBeLessThan(49.95);
+    expect(cues[2]?.start).toBeCloseTo(193.89, 2);
   });
 
   it("identifies non-Latin scripts and reading kinds accurately", () => {
@@ -132,6 +164,189 @@ describe("subtitle parsing, script detection, and tokenization", () => {
     expect(
       resolveVideoTargetLanguage({ nativeLanguage: "vi", videoTargetLanguage: "auto" }),
     ).toBe("vi");
+  });
+
+  it("hides mobile video caption only when custom subtitles are actively visible and computes 1:1 press-and-hold drag positions", () => {
+    expect(
+      shouldHideMobileVideoCaption({
+        isSlidePost: false,
+        subtitleCount: 2,
+        enableVideoLearning: true,
+        showOriginal: true,
+        showPronunciation: false,
+        showTranslation: true,
+      }),
+    ).toBe(true);
+
+    // Subtitles toggled off -> video caption remains visible
+    expect(
+      shouldHideMobileVideoCaption({
+        isSlidePost: false,
+        subtitleCount: 2,
+        enableVideoLearning: false,
+        showOriginal: true,
+        showPronunciation: true,
+        showTranslation: true,
+      }),
+    ).toBe(false);
+
+    // No subtitle tracks or photo carousel -> video caption remains visible
+    expect(
+      shouldHideMobileVideoCaption({
+        isSlidePost: false,
+        subtitleCount: 0,
+        enableVideoLearning: true,
+        showOriginal: true,
+        showPronunciation: true,
+        showTranslation: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldHideMobileVideoCaption({
+        isSlidePost: true,
+        subtitleCount: 1,
+        enableVideoLearning: true,
+        showOriginal: true,
+        showPronunciation: true,
+        showTranslation: true,
+      }),
+    ).toBe(false);
+
+    // All three display rows disabled -> nothing rendered, keep video caption visible
+    expect(
+      shouldHideMobileVideoCaption({
+        isSlidePost: false,
+        subtitleCount: 1,
+        enableVideoLearning: true,
+        showOriginal: false,
+        showPronunciation: false,
+        showTranslation: false,
+      }),
+    ).toBe(false);
+
+    // Long-press slop detection
+    expect(exceededLongPressSlop({ startX: 100, startY: 500, clientX: 104, clientY: 505 })).toBe(
+      false,
+    );
+    expect(exceededLongPressSlop({ startX: 100, startY: 500, clientX: 100, clientY: 512 })).toBe(
+      true,
+    );
+
+    // Normal portrait vertical drag tracks 1:1 with posScale and clamps to [0, 100]
+    expect(
+      computeSubtitleDragPosition({
+        startPos: 20,
+        startClientX: 180,
+        startClientY: 600,
+        clientX: 180,
+        clientY: 600 - 160, // drag up 160px out of 0.64 * 500 = 320px -> +50%
+        containerWidth: 390,
+        containerHeight: 500,
+        posScale: 0.64,
+      }),
+    ).toBe(70);
+    expect(
+      computeSubtitleDragPosition({
+        startPos: 20,
+        startClientX: 180,
+        startClientY: 600,
+        clientX: 180,
+        clientY: 950,
+        containerWidth: 390,
+        containerHeight: 500,
+        posScale: 0.64,
+      }),
+    ).toBe(0);
+    expect(
+      computeSubtitleDragPosition({
+        startPos: 80,
+        startClientX: 180,
+        startClientY: 600,
+        clientX: 180,
+        clientY: 200,
+        containerWidth: 390,
+        containerHeight: 500,
+        posScale: 0.64,
+      }),
+    ).toBe(100);
+
+    // CSS 90deg rotated landscape fullscreen on portrait phone maps visual "up" to +clientX
+    expect(
+      computeSubtitleDragPosition({
+        startPos: 25,
+        startClientX: 120,
+        startClientY: 400,
+        clientX: 120 + 108, // +108px out of 0.54 * 400 = 216px -> +50%
+        clientY: 400,
+        containerWidth: 400,
+        containerHeight: 844,
+        posScale: 0.54,
+        rotated90: true,
+      }),
+    ).toBe(75);
+
+    // Smoky gray translucent backdrop vs transparent outline-only mode
+    expect(resolveSubtitleLineBackground(0)).toBe("transparent");
+    expect(resolveSubtitleLineBackground(0.01)).toBe("transparent");
+    expect(resolveSubtitleLineBackground(0.72)).toBe("rgba(38, 42, 50, 0.4)");
+    expect(resolveSubtitleLineBackground(1)).toBe("rgba(38, 42, 50, 0.56)");
+
+    // Pending drag intent: touch vertical drag arms immediately; desktop horizontal swipe cancels
+    expect(
+      resolvePendingDragIntent({
+        startX: 180,
+        startY: 500,
+        clientX: 182,
+        clientY: 504,
+        mode: "touch",
+      }),
+    ).toBe("wait");
+    expect(
+      resolvePendingDragIntent({
+        startX: 180,
+        startY: 500,
+        clientX: 184,
+        clientY: 486,
+        mode: "touch",
+      }),
+    ).toBe("arm");
+    expect(
+      resolvePendingDragIntent({
+        startX: 180,
+        startY: 500,
+        clientX: 205,
+        clientY: 502,
+        mode: "touch",
+      }),
+    ).toBe("cancel");
+    expect(
+      resolvePendingDragIntent({
+        startX: 180,
+        startY: 500,
+        clientX: 200,
+        clientY: 503,
+        mode: "pointer",
+      }),
+    ).toBe("cancel");
+    expect(
+      resolvePendingDragIntent({
+        startX: 180,
+        startY: 500,
+        clientX: 182,
+        clientY: 485,
+        mode: "pointer",
+      }),
+    ).toBe("arm");
+    expect(
+      resolvePendingDragIntent({
+        startX: 180,
+        startY: 500,
+        clientX: 196,
+        clientY: 502,
+        mode: "touch",
+        rotated90: true,
+      }),
+    ).toBe("arm");
   });
 });
 
@@ -1481,6 +1696,122 @@ describe("subtitle timeline, settings persistence, translate & lookup API routes
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("clears bogus needsTransliteration on pure-Latin packs and skips transliteration for pure-Latin items in translateLinesStream", async () => {
+    const enTimeline = buildTimelineFromPack({
+      pack: {
+        schema_version: "onlydict.subtitle_pack.v1",
+        video_key: "tiktok:1",
+        source_language: "en",
+        needs_transliteration: true,
+        transliteration_kind: "transliteration",
+        cues: [{ id: "c0", start: 0, end: 2, text: "Do you like buying shoes?" }],
+        translations: { vi: { cues: ["Bạn có thích mua giày không?"] } },
+      },
+      videoKey: "tiktok:1",
+      trackIndex: 0,
+      sourceLabel: "English",
+      targetLang: "vi",
+    });
+    expect(enTimeline.needsTransliteration).toBe(false);
+    expect(enTimeline.transliterationKind).toBeNull();
+
+    const mixedTimeline = buildTimelineFromPack({
+      pack: {
+        schema_version: "onlydict.subtitle_pack.v1",
+        video_key: "douyin:2",
+        source_language: "zh",
+        needs_transliteration: true,
+        transliteration_kind: "pinyin",
+        cues: [
+          { id: "c0", start: 0, end: 2, text: "ADC" },
+          { id: "c1", start: 2, end: 4, text: "你好", sourceTransliteration: "Nǐ hǎo" },
+        ],
+        translations: { vi: { cues: ["ADC", "Xin chào"] } },
+      },
+      videoKey: "douyin:2",
+      trackIndex: 0,
+      sourceLabel: "中文",
+      targetLang: "vi",
+    });
+    expect(mixedTimeline.needsTransliteration).toBe(true);
+    expect(mixedTimeline.transliterationKind).toBe("pinyin");
+
+    // Server-side translateLinesStream must strip needTransliteration for pure-Latin cues even if requested
+    const origFetch = globalThis.fetch;
+    const origEnv = {
+      LLM_API_KEY: process.env.LLM_API_KEY,
+      LLM_BASE_URL: process.env.LLM_BASE_URL,
+      LLM_MODEL: process.env.LLM_MODEL,
+      LLM_AGY_FAILOVER: process.env.LLM_AGY_FAILOVER,
+    };
+    const recoStore = new RecoStore(":memory:");
+    const cache = recoStore.getSubtitleCacheAdapter();
+    try {
+      resetSubtitleFallbackCooldownsForTest();
+      process.env.LLM_API_KEY = "test-key";
+      process.env.LLM_BASE_URL = "https://mock-llm.local/v1";
+      process.env.LLM_MODEL = "mock-stream-model";
+      process.env.LLM_AGY_FAILOVER = "0";
+
+      let capturedBody = "";
+      let fetchCalls = 0;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("translate.googleapis.com")) {
+          return new Response("rate limited", { status: 429 });
+        }
+        fetchCalls += 1;
+        capturedBody = String(init?.body ?? "");
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '{"i":0,"t":"ADC"}\n{"i":1,"t":"Xin chào","r":"Nǐ hǎo"}\n' } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      await translateLinesStream({
+        items: [
+          { index: 0, text: "ADC", needTransliteration: true },
+          { index: 1, text: "你好", needTransliteration: true },
+        ],
+        sourceLang: "zh",
+        targetLang: "vi",
+        includeTransliteration: true,
+        cache,
+        onItem: () => {},
+      });
+
+      const payload = JSON.parse(JSON.parse(capturedBody).messages[1].content);
+      expect(payload.items).toEqual([
+        { i: 0, s: "ADC" },
+        { i: 1, s: "你好", r: true },
+      ]);
+
+      // Re-requesting cached "ADC" with needTransliteration:true must hit cache (0 LLM calls)
+      const secondEvents: Array<{ cached: boolean }> = [];
+      await translateLinesStream({
+        items: [{ index: 0, text: "ADC", needTransliteration: true }],
+        sourceLang: "zh",
+        targetLang: "vi",
+        includeTransliteration: true,
+        cache,
+        onItem: (ev) => secondEvents.push({ cached: ev.cached }),
+      });
+      expect(fetchCalls).toBe(1);
+      expect(secondEvents).toEqual([{ cached: true }]);
+    } finally {
+      globalThis.fetch = origFetch;
+      for (const [k, v] of Object.entries(origEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      resetSubtitleFallbackCooldownsForTest();
+      recoStore.close();
     }
   });
 });

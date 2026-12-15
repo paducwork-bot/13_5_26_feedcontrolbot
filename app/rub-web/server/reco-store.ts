@@ -1,12 +1,26 @@
+import crypto from "node:crypto";
+import type { FeedDecision } from "./reco-decisions.js";
+import type { computeWatchReward } from "./reco.js";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  type ClozeExerciseCard,
   type CognitiveTier,
+  DEFAULT_LANGUAGE_SKILLS,
   DEFAULT_PLAYBACK_PREFERENCES,
   DEFAULT_PROFILE_TASTE_PREFS,
+  type ExerciseAttemptResponse,
+  type ExerciseKind,
+  type ExerciseSurface,
+  type FocusLanguage,
   type Gender,
   genderSchema,
+  type LearningLanguageCode,
+  learningLanguageCodeSchema,
+  type LearningMode,
+  type OnlyDictExamRecord,
+  type OnlyDictReviewVocabItem,
   type PlaybackPreferences,
   type PlaybackPreferencesPatch,
   playbackPreferencesSchema,
@@ -14,10 +28,26 @@ import {
   profileTastePrefsSchema,
   type ProfileUpdateRequest,
   type TimeBucket,
+  type UserLearningLanguageProfile,
+  userLearningLanguageProfileSchema,
   type ViewerEventType,
   type WatchMicroSignals,
   watchSignalsSchema,
 } from "../shared/contracts.js";
+import {
+  computeExerciseImpact,
+  computeWatchFocusDelta,
+  DEFAULT_EXERCISE_INTENSITY,
+  DEFAULT_MID_VIDEO_MUTE_MS,
+  DEFAULT_SOFT_ANCHOR_TTL_SEC,
+  evaluateEffectiveFocus,
+  FOCUS_DELTA_MAX,
+  FOCUS_DELTA_MIN,
+  type FocusZone,
+  MODE_ANCHOR_SCORES,
+  resolveFocusZone,
+  type StoredFocusState,
+} from "./focus-state.js";
 import {
   DEFAULT_TIMEZONE,
   normalizeTimezone,
@@ -33,10 +63,164 @@ import {
 import type { SubtitleTranslationCacheAdapter } from "./subtitles.js";
 
 export const DEFAULT_USER_ID = "owner";
+export const ONLYDICT_PROVIDER = "onlydict";
 const DEFAULT_DISPLAY_NAME = "Anh Đức (Chính)";
 const DEFAULT_DESCRIPTION = "Hồ sơ xem mặc định trên rub-web (đồng bộ điện thoại & Mac)";
 const LONG_TERM_HALF_LIFE_DAYS = 14;
 const MAX_EVENTS_PER_USER = 5000;
+
+export function deriveUnlinkedOnlyDictUserId(subjectId: string): string {
+  const hash = crypto
+    .createHash("sha256")
+    .update(`onlydict:${subjectId.trim()}`, "utf8")
+    .digest("hex")
+    .slice(0, 24);
+  return `od_${hash}`;
+}
+
+export interface ExternalIdentityLink {
+  provider: string;
+  subjectId: string;
+  canonicalUserId: string;
+  externalEmail: string | null;
+  externalName: string | null;
+  linkedAt: string;
+}
+
+export interface LearnerSyncCacheRecord {
+  canonicalUserId: string;
+  provider: string;
+  subjectId: string;
+  externalEmail: string | null;
+  externalName: string | null;
+  tier: string | null;
+  tierLabel: string | null;
+  nativeLanguage: string;
+  preferredLanguage: string;
+  learningLanguages: string[];
+  onlydictProfiles: Array<{
+    code: string;
+    cert: string;
+    level: string;
+    isPreferred: boolean;
+  }>;
+  reviewVocab: OnlyDictReviewVocabItem[];
+  vocabStats: Record<string, number>;
+  lookupSummary: Record<string, unknown>;
+  streakDays: number;
+  recentActivityCount: number;
+  examRecords: OnlyDictExamRecord[];
+  syncedAt: string;
+  syncError: string | null;
+}
+
+export interface OnlyDictOutboxEvent {
+  eventId: string;
+  onlydictSubjectId: string;
+  canonicalUserId: string;
+  kind: string;
+  exerciseVersion: number;
+  payloadJson: string;
+  status: "pending" | "delivered" | "failed";
+  attempts: number;
+  nextRetryAt: string;
+  lastError: string | null;
+  createdAt: string;
+  deliveredAt: string | null;
+}
+
+export interface ViewerExerciseState {
+  userId: string;
+  consecutiveSkips: number;
+  cooldownRemainingVideos: number;
+  cooldownUntil: string | null;
+  videosSinceLastExercise: number;
+  totalCompleted: number;
+  totalCorrect: number;
+  totalSkipped: number;
+  updatedAt: string;
+}
+
+export interface ViewerSurfaceExerciseState {
+  userId: string;
+  surface: ExerciseSurface;
+  language: FocusLanguage;
+  consecutiveSkips: number;
+  cooldownRemainingVideos: number;
+  cooldownUntil: string | null;
+  videosSinceLast: number;
+  totalCompleted: number;
+  totalCorrect: number;
+  totalSkipped: number;
+  updatedAt: string;
+}
+
+export interface RecordWatchEventResult {
+  idempotentReplay: boolean;
+  reward: number;
+  focusScore: number;
+  focusZone: FocusZone;
+  focusLanguage: FocusLanguage | null;
+  exerciseIntensity: number;
+}
+
+export interface StoredExerciseInstance {
+  instanceId: string;
+  userId: string;
+  exerciseVersion: number;
+  kind: ExerciseKind;
+  surface: ExerciseSurface;
+  groupId: string | null;
+  stepIndex: number;
+  stepTotal: number;
+  triggerAtSec: number | null;
+  language: "en" | "zh";
+  bandCode: string;
+  sourceVideoKey: string;
+  cueIndex: number;
+  targetWord: string;
+  onlydictWordId: string | null;
+  onlydictWordStatus: string | null;
+  correctOptionId: string;
+  fullSentence: string;
+  translationVi: string | null;
+  card: ClozeExerciseCard;
+  expiresAt: string;
+  usedAt: string | null;
+  createdAt: string;
+}
+
+export type GradeExerciseAtomicResult =
+  | {
+      ok: true;
+      response: ExerciseAttemptResponse;
+      outboxEvent: OnlyDictOutboxEvent | null;
+      onlydictWordId: string | null;
+      onlydictWordStatus: string | null;
+    }
+  | {
+      ok: false;
+      statusCode: 404 | 409 | 410;
+      code:
+        | "EXERCISE_NOT_FOUND"
+        | "SUBMISSION_CONFLICT"
+        | "VERSION_MISMATCH"
+        | "EXERCISE_EXPIRED"
+        | "INSTANCE_ALREADY_CONSUMED";
+      message: string;
+    };
+
+export type LinkExternalIdentityResult =
+  | {
+      ok: true;
+      link: ExternalIdentityLink;
+      alreadyLinkedToSame: boolean;
+    }
+  | {
+      ok: false;
+      code: "ALREADY_LINKED" | "PROFILE_NOT_EMPTY";
+      message: string;
+    };
 
 export type FeatureAxis =
   | "creator"
@@ -76,6 +260,7 @@ export interface ViewerProfileSummary {
   gender: Gender;
   timezone: string;
   tastePrefs: ProfileTastePrefs;
+  learningProfiles: UserLearningLanguageProfile[];
   createdAt: string;
   updatedAt: string;
   isActiveDefault: boolean;
@@ -102,7 +287,11 @@ export interface StoredInteraction {
   updatedAt: string;
 }
 
+type WatchOutcome = Pick<ReturnType<typeof computeWatchReward>,
+  "signalKind" | "isQuickSkip" | "attentionScore" | "learningIntent">;
+
 export interface StoredEvent {
+  outcome?: WatchOutcome;
   id: number;
   userId: string;
   sessionId: string | null;
@@ -115,6 +304,17 @@ export interface StoredEvent {
   reward: number;
   signals: WatchMicroSignals | null;
   createdAt: string;
+}
+
+export interface StoredExerciseSubmissionSummary {
+  submissionId: string;
+  instanceId: string;
+  skipped: boolean;
+  correct: boolean;
+  responseMs: number;
+  createdAt: string;
+  language?: "en" | "zh" | null;
+  surface?: ExerciseSurface | null;
 }
 
 export interface StoredAffinity {
@@ -176,27 +376,78 @@ function parseTastePrefsJson(raw: unknown): ProfileTastePrefs {
   }
 }
 
-function parseWatchSignalsJson(raw: unknown): WatchMicroSignals | null {
+export function normalizeLearningProfiles(
+  raw: readonly UserLearningLanguageProfile[],
+): UserLearningLanguageProfile[] {
+  const seen = new Set<string>();
+  const out: UserLearningLanguageProfile[] = [];
+  for (const item of raw) {
+    const parsed = userLearningLanguageProfileSchema.safeParse(item);
+    if (!parsed.success) continue;
+    if (seen.has(parsed.data.code)) continue;
+    seen.add(parsed.data.code);
+    out.push(parsed.data);
+  }
+  if (out.length > 0 && !out.some((p) => p.isPreferred)) {
+    out[0] = { ...out[0]!, isPreferred: true };
+  } else {
+    let foundPref = false;
+    for (let i = 0; i < out.length; i += 1) {
+      if (out[i]!.isPreferred) {
+        if (!foundPref) {
+          foundPref = true;
+        } else {
+          out[i] = { ...out[i]!, isPreferred: false };
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function parseLearningProfilesJson(raw: unknown): UserLearningLanguageProfile[] {
   if (typeof raw !== "string" || !raw.trim()) {
-    return null;
+    return [];
   }
   try {
-    const parsed = watchSignalsSchema.safeParse(JSON.parse(raw));
-    if (!parsed.success) return null;
-    return Object.keys(parsed.data).length > 0 ? parsed.data : null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return normalizeLearningProfiles(parsed as UserLearningLanguageProfile[]);
   } catch {
-    return null;
+    return [];
   }
 }
 
-function serializeWatchSignals(signals?: WatchMicroSignals | null): string | null {
-  if (!signals) return null;
+function parseWatchSignalsJson(raw: unknown): Pick<StoredEvent, "signals" | "outcome"> {
+  if (typeof raw === "string" && raw) {
+    try {
+      const data = JSON.parse(raw);
+      const parsed = watchSignalsSchema.safeParse(data);
+      if (parsed.success) {
+        return {
+          signals: Object.keys(parsed.data).length ? parsed.data : null,
+          outcome: typeof data.outcome?.isQuickSkip === "boolean" ? data.outcome : undefined,
+        };
+      }
+    } catch {
+      // A malformed historical event should not prevent ranking.
+    }
+  }
+  return { signals: null };
+}
+
+function serializeWatchSignals(signals?: WatchMicroSignals, outcome?: WatchOutcome, decisionId?: string) {
   const cleaned: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(signals)) {
+  for (const [key, value] of Object.entries(signals ?? {})) {
     if (value === undefined || value === false || value === 0) continue;
     cleaned[key] = value;
   }
-  return Object.keys(cleaned).length > 0 ? JSON.stringify(cleaned) : null;
+  if (outcome) {
+    const { signalKind, isQuickSkip, attentionScore, learningIntent } = outcome;
+    cleaned.outcome = { signalKind, isQuickSkip, attentionScore, learningIntent };
+  }
+  if (decisionId) cleaned.decisionId = decisionId;
+  return Object.keys(cleaned).length ? JSON.stringify(cleaned) : null;
 }
 
 export class RecoStore {
@@ -238,6 +489,7 @@ export class RecoStore {
         gender TEXT NOT NULL DEFAULT 'unspecified',
         timezone TEXT NOT NULL DEFAULT 'Asia/Ho_Chi_Minh',
         taste_prefs_json TEXT NOT NULL DEFAULT '{}',
+        learning_profiles_json TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -288,6 +540,18 @@ export class RecoStore {
         ON viewer_events(user_id, id DESC);
       CREATE INDEX IF NOT EXISTS idx_viewer_events_dedupe
         ON viewer_events(user_id, video_key, event_type, id DESC);
+
+      CREATE TABLE IF NOT EXISTS viewer_impressions (
+        id INTEGER PRIMARY KEY,
+        decision_id TEXT NOT NULL UNIQUE,
+        user_id TEXT NOT NULL REFERENCES viewer_profiles(user_id) ON DELETE CASCADE,
+        video_key TEXT NOT NULL,
+        context_json TEXT NOT NULL,
+        shown_at TEXT NOT NULL,
+        first_watch_id INTEGER REFERENCES viewer_events(id) ON DELETE SET NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_impressions_viewer ON viewer_impressions(user_id, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_impressions_watch ON viewer_impressions(first_watch_id);
 
       CREATE TABLE IF NOT EXISTS viewer_feature_affinities (
         user_id TEXT NOT NULL,
@@ -341,10 +605,163 @@ export class RecoStore {
       );
       CREATE INDEX IF NOT EXISTS idx_subtitle_cache_created_at
         ON subtitle_translation_cache(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS external_identity_links (
+        provider TEXT NOT NULL,
+        subject_id TEXT NOT NULL,
+        canonical_user_id TEXT NOT NULL,
+        external_email TEXT,
+        external_name TEXT,
+        linked_at TEXT NOT NULL,
+        PRIMARY KEY (provider, subject_id),
+        UNIQUE (provider, canonical_user_id),
+        FOREIGN KEY (canonical_user_id) REFERENCES viewer_profiles(user_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS learner_sync_cache (
+        canonical_user_id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL DEFAULT 'onlydict',
+        subject_id TEXT NOT NULL,
+        external_email TEXT,
+        external_name TEXT,
+        tier TEXT,
+        tier_label TEXT,
+        native_language TEXT NOT NULL DEFAULT 'vi',
+        preferred_language TEXT NOT NULL DEFAULT 'en',
+        learning_languages_json TEXT NOT NULL DEFAULT '[]',
+        onlydict_profiles_json TEXT NOT NULL DEFAULT '[]',
+        review_vocab_json TEXT NOT NULL DEFAULT '[]',
+        vocab_stats_json TEXT NOT NULL DEFAULT '{}',
+        lookup_summary_json TEXT NOT NULL DEFAULT '{}',
+        streak_days INTEGER NOT NULL DEFAULT 0,
+        recent_activity_count INTEGER NOT NULL DEFAULT 0,
+        exam_records_json TEXT NOT NULL DEFAULT '[]',
+        synced_at TEXT NOT NULL,
+        sync_error TEXT,
+        FOREIGN KEY (canonical_user_id) REFERENCES viewer_profiles(user_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS onlydict_sync_outbox (
+        event_id TEXT PRIMARY KEY,
+        onlydict_subject_id TEXT NOT NULL,
+        canonical_user_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        exercise_version INTEGER NOT NULL DEFAULT 1,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_at TEXT NOT NULL,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        delivered_at TEXT,
+        FOREIGN KEY (canonical_user_id) REFERENCES viewer_profiles(user_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_onlydict_outbox_status_retry
+        ON onlydict_sync_outbox(status, next_retry_at);
+
+      CREATE TABLE IF NOT EXISTS viewer_exercise_instances (
+        instance_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        exercise_version INTEGER NOT NULL DEFAULT 1,
+        kind TEXT NOT NULL DEFAULT 'cloze',
+        language TEXT NOT NULL,
+        band_code TEXT NOT NULL,
+        source_video_key TEXT NOT NULL,
+        cue_index INTEGER NOT NULL,
+        target_word TEXT NOT NULL,
+        onlydict_word_id TEXT,
+        onlydict_word_status TEXT,
+        correct_option_id TEXT NOT NULL,
+        full_sentence TEXT NOT NULL,
+        translation_vi TEXT,
+        card_json TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES viewer_profiles(user_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_exercise_instances_user_created
+        ON viewer_exercise_instances(user_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS viewer_exercise_submissions (
+        submission_id TEXT PRIMARY KEY,
+        instance_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        selected_option_id TEXT,
+        skipped INTEGER NOT NULL DEFAULT 0,
+        correct INTEGER NOT NULL DEFAULT 0,
+        response_ms INTEGER NOT NULL DEFAULT 0,
+        response_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (instance_id) REFERENCES viewer_exercise_instances(instance_id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES viewer_profiles(user_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_exercise_submissions_instance
+        ON viewer_exercise_submissions(instance_id);
+
+      CREATE TABLE IF NOT EXISTS viewer_exercise_state (
+        user_id TEXT PRIMARY KEY,
+        consecutive_skips INTEGER NOT NULL DEFAULT 0,
+        cooldown_remaining_videos INTEGER NOT NULL DEFAULT 0,
+        cooldown_until TEXT,
+        videos_since_last_exercise INTEGER NOT NULL DEFAULT 0,
+        total_completed INTEGER NOT NULL DEFAULT 0,
+        total_correct INTEGER NOT NULL DEFAULT 0,
+        total_skipped INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES viewer_profiles(user_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS viewer_focus_state (
+        user_id TEXT PRIMARY KEY,
+        confirmed_score REAL NOT NULL DEFAULT 50,
+        resolved_zone TEXT NOT NULL DEFAULT 'balanced',
+        exercise_intensity REAL NOT NULL DEFAULT 0.65,
+        focus_language TEXT,
+        soft_anchor_score REAL,
+        soft_anchor_started_at TEXT,
+        soft_anchor_ttl_sec INTEGER NOT NULL DEFAULT 900,
+        soft_anchor_expires_at TEXT,
+        mid_video_muted_until TEXT,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES viewer_profiles(user_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS viewer_watch_event_dedupe (
+        user_id TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        video_key TEXT NOT NULL,
+        reward REAL NOT NULL,
+        focus_score REAL NOT NULL,
+        focus_zone TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, event_id),
+        FOREIGN KEY (user_id) REFERENCES viewer_profiles(user_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_watch_dedupe_created
+        ON viewer_watch_event_dedupe(user_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS viewer_exercise_surface_state (
+        user_id TEXT NOT NULL,
+        surface TEXT NOT NULL,
+        language TEXT NOT NULL,
+        consecutive_skips INTEGER NOT NULL DEFAULT 0,
+        cooldown_remaining_videos INTEGER NOT NULL DEFAULT 0,
+        cooldown_until TEXT,
+        videos_since_last INTEGER NOT NULL DEFAULT 0,
+        total_completed INTEGER NOT NULL DEFAULT 0,
+        total_correct INTEGER NOT NULL DEFAULT 0,
+        total_skipped INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, surface, language),
+        FOREIGN KEY (user_id) REFERENCES viewer_profiles(user_id) ON DELETE CASCADE
+      );
     `);
 
     this.migrateProfileColumns();
     this.migrateEventColumns();
+    this.migrateExerciseInstanceColumns();
 
     const now = new Date().toISOString();
     this.db
@@ -385,6 +802,14 @@ export class RecoStore {
         `ALTER TABLE viewer_profiles ADD COLUMN taste_prefs_json TEXT NOT NULL DEFAULT '{}'`,
       );
     }
+    if (!existing.has("removed_languages_json")) {
+      this.db.exec("ALTER TABLE viewer_profiles ADD COLUMN removed_languages_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!existing.has("learning_profiles_json")) {
+      this.db.exec(
+        `ALTER TABLE viewer_profiles ADD COLUMN learning_profiles_json TEXT NOT NULL DEFAULT '[]'`,
+      );
+    }
   }
 
   private migrateEventColumns(): void {
@@ -394,6 +819,37 @@ export class RecoStore {
     const existing = new Set(cols.map((c) => c.name));
     if (!existing.has("signals_json")) {
       this.db.exec(`ALTER TABLE viewer_events ADD COLUMN signals_json TEXT`);
+    }
+  }
+
+  private migrateExerciseInstanceColumns(): void {
+    const cols = this.db
+      .prepare(`PRAGMA table_info(viewer_exercise_instances)`)
+      .all() as unknown as Array<{ name: string }>;
+    const existing = new Set(cols.map((c) => c.name));
+    if (!existing.has("surface")) {
+      this.db.exec(
+        `ALTER TABLE viewer_exercise_instances ADD COLUMN surface TEXT NOT NULL DEFAULT 'post_video_recall'`,
+      );
+    }
+    if (!existing.has("group_id")) {
+      this.db.exec(`ALTER TABLE viewer_exercise_instances ADD COLUMN group_id TEXT`);
+    }
+    if (!existing.has("step_index")) {
+      this.db.exec(
+        `ALTER TABLE viewer_exercise_instances ADD COLUMN step_index INTEGER NOT NULL DEFAULT 1`,
+      );
+    }
+    if (!existing.has("step_total")) {
+      this.db.exec(
+        `ALTER TABLE viewer_exercise_instances ADD COLUMN step_total INTEGER NOT NULL DEFAULT 1`,
+      );
+    }
+    if (!existing.has("trigger_at_sec")) {
+      this.db.exec(`ALTER TABLE viewer_exercise_instances ADD COLUMN trigger_at_sec REAL`);
+    }
+    if (!existing.has("answer_payload_json")) {
+      this.db.exec(`ALTER TABLE viewer_exercise_instances ADD COLUMN answer_payload_json TEXT`);
     }
   }
 
@@ -413,6 +869,7 @@ export class RecoStore {
          p.gender,
          p.timezone,
          p.taste_prefs_json,
+         p.learning_profiles_json,
          p.created_at,
          p.updated_at,
          COALESCE(i.watched_videos, 0) AS watched_videos,
@@ -531,6 +988,12 @@ export class RecoStore {
     return this.getProfile(userId)!;
   }
 
+  private removedLanguages(userId: string): Set<string> {
+    const row = this.db.prepare("SELECT removed_languages_json FROM viewer_profiles WHERE user_id = ?")
+      .get(userId) as { removed_languages_json: string } | undefined;
+    return new Set<string>(JSON.parse(row?.removed_languages_json ?? "[]"));
+  }
+
   updateProfileMetadata(userId: string, patch: ProfileUpdateRequest): ViewerProfileSummary {
     const current = this.ensureProfile(userId);
     const nextDisplayName =
@@ -554,12 +1017,29 @@ export class RecoStore {
     const nextGender = patch.gender !== undefined ? parseGenderValue(patch.gender) : current.gender;
     const nextTimezone =
       patch.timezone !== undefined ? normalizeTimezone(patch.timezone) : current.timezone;
+    const now = new Date().toISOString();
     const nextTastePrefs =
       patch.tastePrefs !== undefined
-        ? profileTastePrefsSchema.parse({ ...current.tastePrefs, ...patch.tastePrefs })
+        ? profileTastePrefsSchema.parse({
+            ...current.tastePrefs,
+            ...patch.tastePrefs,
+            ...(patch.tastePrefs.learningMode !== undefined &&
+            patch.tastePrefs.learningModeNudgedAt === undefined
+              ? { learningModeNudgedAt: now }
+              : {}),
+          })
         : current.tastePrefs;
+    const nextLearningProfiles =
+      patch.learningProfiles !== undefined
+        ? normalizeLearningProfiles(patch.learningProfiles)
+        : current.learningProfiles;
 
-    const now = new Date().toISOString();
+    const removed = this.removedLanguages(userId);
+    if (patch.learningProfiles !== undefined) {
+      for (const profile of current.learningProfiles) removed.add(profile.code);
+      for (const profile of nextLearningProfiles) removed.delete(profile.code);
+    }
+
     this.db
       .prepare(
         `UPDATE viewer_profiles
@@ -569,6 +1049,8 @@ export class RecoStore {
              gender = ?,
              timezone = ?,
              taste_prefs_json = ?,
+             learning_profiles_json = ?,
+             removed_languages_json = ?,
              updated_at = ?
          WHERE user_id = ?`,
       )
@@ -579,9 +1061,21 @@ export class RecoStore {
         nextGender,
         nextTimezone,
         JSON.stringify(nextTastePrefs),
+        JSON.stringify(nextLearningProfiles),
+        JSON.stringify([...removed]),
         now,
         userId,
       );
+    if (patch.tastePrefs?.learningMode !== undefined) {
+      const nudgeTs = patch.tastePrefs.learningModeNudgedAt
+        ? Date.parse(patch.tastePrefs.learningModeNudgedAt)
+        : NaN;
+      this.setFocusAnchor({
+        userId,
+        mode: nextTastePrefs.learningMode,
+        nowMs: Number.isFinite(nudgeTs) ? nudgeTs : Date.now(),
+      });
+    }
     return this.getProfile(userId)!;
   }
 
@@ -607,13 +1101,91 @@ export class RecoStore {
     this.db.exec("BEGIN");
     try {
       this.db.prepare(`DELETE FROM viewer_interactions WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_impressions WHERE user_id = ?`).run(userId);
       this.db.prepare(`DELETE FROM viewer_events WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_watch_event_dedupe WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_focus_state WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_exercise_surface_state WHERE user_id = ?`).run(userId);
       this.db.prepare(`DELETE FROM viewer_feature_affinities WHERE user_id = ?`).run(userId);
       this.db.prepare(`DELETE FROM viewer_time_affinities WHERE user_id = ?`).run(userId);
       this.db
         .prepare(`UPDATE viewer_profiles SET updated_at = ? WHERE user_id = ?`)
         .run(now, userId);
       this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /**
+   * Apple App Store Guideline 5.1.1(v): Permanently deletes all Rub-Web personal data
+   * owned by `userId` in a single atomic transaction (history, interactions, affinities,
+   * subtitle/playback settings, exercises, OnlyDict sync cache/outbox, and external link).
+   * Non-default profiles (including OnlyDict SSO `od_*` profiles) are deleted outright;
+   * the built-in `owner` profile row is scrubbed of personal demographics & learning profiles.
+   */
+  deleteUserAccountData(userId: string): {
+    deletedProfileRow: boolean;
+    unlinkedOnlyDict: boolean;
+  } {
+    const now = new Date().toISOString();
+    const active = this.getActiveDefaultUserId();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const unlinkRes = this.db
+        .prepare(`DELETE FROM external_identity_links WHERE canonical_user_id = ?`)
+        .run(userId);
+      const unlinkedOnlyDict = Number(unlinkRes.changes ?? 0) > 0;
+
+      this.db.prepare(`DELETE FROM viewer_exercise_submissions WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_exercise_instances WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_exercise_surface_state WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_exercise_state WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_watch_event_dedupe WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_focus_state WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM onlydict_sync_outbox WHERE canonical_user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM learner_sync_cache WHERE canonical_user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_subtitle_settings WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_playback_preferences WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_interactions WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_impressions WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_events WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_watch_event_dedupe WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_focus_state WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_exercise_surface_state WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_feature_affinities WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM viewer_time_affinities WHERE user_id = ?`).run(userId);
+
+      let deletedProfileRow = false;
+      if (userId !== DEFAULT_USER_ID) {
+        const delRes = this.db
+          .prepare(`DELETE FROM viewer_profiles WHERE user_id = ?`)
+          .run(userId);
+        deletedProfileRow = Number(delRes.changes ?? 0) > 0;
+        this.knownProfileIds.delete(userId);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE viewer_profiles
+             SET birth_date = NULL,
+                 gender = 'unspecified',
+                 taste_prefs_json = '{}',
+                 learning_profiles_json = '[]', removed_languages_json = '[]',
+                 updated_at = ?
+             WHERE user_id = ?`,
+          )
+          .run(now, userId);
+      }
+
+      this.db.exec("COMMIT");
+
+      if (deletedProfileRow && active === userId) {
+        this.cachedActiveDefaultUserId = null;
+        this.setActiveDefaultUserId(DEFAULT_USER_ID);
+      }
+
+      return { deletedProfileRow, unlinkedOnlyDict };
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;
@@ -632,6 +1204,7 @@ export class RecoStore {
            p.gender,
            p.timezone,
            p.taste_prefs_json,
+           p.learning_profiles_json,
            p.created_at,
            p.updated_at,
            COALESCE(i.watched_videos, 0) AS watched_videos,
@@ -669,6 +1242,7 @@ export class RecoStore {
       gender: string | null;
       timezone: string | null;
       taste_prefs_json: string | null;
+      learning_profiles_json: string | null;
       created_at: string;
       updated_at: string;
       watched_videos: number;
@@ -687,6 +1261,7 @@ export class RecoStore {
       gender: parseGenderValue(row.gender),
       timezone: normalizeTimezone(row.timezone),
       tastePrefs: parseTastePrefsJson(row.taste_prefs_json),
+      learningProfiles: parseLearningProfilesJson(row.learning_profiles_json),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       isActiveDefault: row.user_id === activeId,
@@ -710,6 +1285,7 @@ export class RecoStore {
           gender: string | null;
           timezone: string | null;
           taste_prefs_json: string | null;
+          learning_profiles_json: string | null;
           created_at: string;
           updated_at: string;
           watched_videos: number;
@@ -730,6 +1306,7 @@ export class RecoStore {
       gender: parseGenderValue(row.gender),
       timezone: normalizeTimezone(row.timezone),
       tastePrefs: parseTastePrefsJson(row.taste_prefs_json),
+      learningProfiles: parseLearningProfilesJson(row.learning_profiles_json),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       isActiveDefault: row.user_id === activeId,
@@ -935,9 +1512,40 @@ export class RecoStore {
       watchRatio: Number(row.watch_ratio ?? 0),
       replays: Number(row.replays ?? 0),
       reward: Number(row.reward ?? 0),
-      signals: parseWatchSignalsJson(row.signals_json),
+      ...parseWatchSignalsJson(row.signals_json),
       createdAt: row.created_at,
     }));
+  }
+
+  private countRecentQuickSkips(userId: string, nowMs: number, windowMs = 2 * 60_000): number {
+    const rows = this.db
+      .prepare(
+        `SELECT reward, watch_ratio, signals_json, created_at
+         FROM viewer_events
+         WHERE user_id = ? AND event_type = 'watch'
+         ORDER BY id DESC
+         LIMIT 6`,
+      )
+      .all(userId) as Array<{
+      reward: number;
+      watch_ratio: number;
+      signals_json: string | null;
+      created_at: string;
+    }>;
+    let count = 0;
+    for (const row of rows) {
+      const ts = Date.parse(row.created_at);
+      if (!Number.isFinite(ts) || nowMs - ts > windowMs) break;
+      const { signals: sig, outcome } = parseWatchSignalsJson(row.signals_json);
+      if (sig?.exitDirection === "prev" && (sig.dwellSec ?? 0) < 2.2) continue;
+      if (outcome?.isQuickSkip ??
+          (Number(row.reward) <= -0.35 || (Number(row.watch_ratio) < 0.25 && Number(row.reward) < 0))) {
+        count += 1;
+      } else {
+        break;
+      }
+    }
+    return count;
   }
 
   private applyAffinityUpdates(
@@ -948,6 +1556,11 @@ export class RecoStore {
     nowIso: string,
     nowMs: number,
     axisMultipliers?: Partial<Record<FeatureAxis, number>>,
+    options?: {
+      longTermScale?: number;
+      isQuickSkip?: boolean;
+      recentBurstSkips?: number;
+    },
   ): void {
     const selectStmt = this.db.prepare(
       `SELECT score, exposure_count, positive_count, negative_count, updated_at
@@ -965,6 +1578,10 @@ export class RecoStore {
          negative_count = excluded.negative_count,
          updated_at = excluded.updated_at`,
     );
+
+    const baseLongTermScale = clamp(options?.longTermScale ?? 1, 0, 1.2);
+    const isQuickSkip = Boolean(options?.isQuickSkip);
+    const recentBurstSkips = Math.max(0, options?.recentBurstSkips ?? 0);
 
     const seenPairs = new Set<string>();
     for (const feat of features) {
@@ -984,14 +1601,42 @@ export class RecoStore {
 
       const oldScore = existing ? decayScore(Number(existing.score), existing.updated_at, nowMs) : 0;
       const prevExposure = Number(existing?.exposure_count ?? 0);
+      const prevPos = Number(existing?.positive_count ?? 0);
+      const prevNeg = Number(existing?.negative_count ?? 0);
       const earlyBoost = prevExposure < 2 ? 1.35 : prevExposure < 5 ? 1.15 : 1.0;
       const baseLr = AXIS_LEARNING_RATES[feat.axis] ?? 0.14;
       const mult = axisMultipliers?.[feat.axis] ?? 1;
       const lr = clamp(baseLr * earlyBoost * mult, 0.05, 0.52);
-      const nextScore = clamp(oldScore + lr * (reward - 0.45 * oldScore), -1.5, 1.5);
+
+      // Two-speed asymmetric long-term update:
+      // A quick skip usually signals "not right now" (context/mood mismatch), NOT permanent taste rejection.
+      // Protect established taste & swipe bursts; only reduce long-term affinity when rejection persists across sessions.
+      let effectiveScale = baseLongTermScale;
+      if (reward < 0 && isQuickSkip) {
+        effectiveScale = Math.min(effectiveScale, 0.28);
+        const isEstablishedTaste =
+          oldScore >= 0.15 || (prevPos >= 2 && prevPos >= prevNeg);
+        const lastUpdatedMs = existing ? Date.parse(existing.updated_at) : NaN;
+        const hoursSinceLast = Number.isFinite(lastUpdatedMs)
+          ? Math.max(0, (nowMs - lastUpdatedMs) / 3_600_000)
+          : 0;
+        const isCrossSessionPersistentRejection =
+          prevNeg >= 2 && prevNeg > prevPos && hoursSinceLast >= 4;
+
+        if (recentBurstSkips >= 2 && !isCrossSessionPersistentRejection) {
+          effectiveScale = Math.min(effectiveScale, 0.08);
+        } else if (isEstablishedTaste && !isCrossSessionPersistentRejection) {
+          effectiveScale = Math.min(effectiveScale, 0.12);
+        } else if (isCrossSessionPersistentRejection) {
+          effectiveScale = Math.max(effectiveScale, 0.6);
+        }
+      }
+
+      const rawStep = lr * (reward - 0.45 * oldScore);
+      const nextScore = clamp(oldScore + rawStep * effectiveScale, -1.5, 1.5);
       const nextExposure = prevExposure + (countExposure ? 1 : 0);
-      const nextPos = Number(existing?.positive_count ?? 0) + (reward >= 0.2 ? 1 : 0);
-      const nextNeg = Number(existing?.negative_count ?? 0) + (reward <= -0.25 ? 1 : 0);
+      const nextPos = prevPos + (reward >= 0.2 ? 1 : 0);
+      const nextNeg = prevNeg + (reward <= -0.25 ? 1 : 0);
 
       upsertStmt.run(
         userId,
@@ -1107,7 +1752,422 @@ export class RecoStore {
       .run(userId, userId, MAX_EVENTS_PER_USER);
   }
 
+  recordImpression(decision: FeedDecision, firstWatchId: number | bigint | null = null) {
+    const { id, userId, videoKey, ...context } = decision;
+    const inserted = this.db.prepare(
+      `INSERT INTO viewer_impressions(decision_id,user_id,video_key,context_json,shown_at,first_watch_id)
+       VALUES (?,?,?,?,?,?) ON CONFLICT(decision_id) DO NOTHING`,
+    ).run(id, userId, videoKey, JSON.stringify(context), new Date().toISOString(), firstWatchId);
+    if (!inserted.changes && firstWatchId !== null) {
+      this.db.prepare(
+        `UPDATE viewer_impressions SET first_watch_id = ?
+         WHERE decision_id = ? AND user_id = ? AND video_key = ? AND first_watch_id IS NULL`,
+      ).run(firstWatchId, id, userId, videoKey);
+    }
+    if (inserted.changes) {
+      this.db.prepare(
+        `DELETE FROM viewer_impressions WHERE user_id = ? AND id <= (
+          SELECT id FROM viewer_impressions WHERE user_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?
+        )`,
+      ).run(userId, userId, MAX_EVENTS_PER_USER);
+    }
+  }
+
+  getDeliveryMetrics(userId: string) {
+    const rows = this.db.prepare(
+      `SELECT i.context_json, e.signals_json, e.duration_sec
+       FROM viewer_impressions i LEFT JOIN viewer_events e
+         ON e.id = i.first_watch_id AND e.user_id = i.user_id
+       WHERE i.user_id = ? ORDER BY i.id DESC LIMIT 200`,
+    ).all(userId) as unknown as Array<{
+      context_json: string; signals_json: string | null; duration_sec: number | null;
+    }>;
+    const counts = () => ({ shown: 0, watched: 0, skips: 0, complete: 0, study: 0 });
+    const total = counts();
+    const slots = { exploit: counts(), explore: counts(), relief: counts(), fresh: counts() };
+    const modes = { chill: counts(), balanced: counts(), focus: counts() };
+    const durations = { short: counts(), medium: counts(), long: counts(), unknown: counts() };
+    for (const row of rows) {
+      const context = JSON.parse(row.context_json) as FeedDecision;
+      const { outcome } = parseWatchSignalsJson(row.signals_json);
+      const seconds = row.duration_sec;
+      const duration = !seconds ? "unknown" : seconds < 60 ? "short" : seconds < 180 ? "medium" : "long";
+      const groups = [total, slots[context.slot], modes[context.activeMode]];
+      if (outcome) groups.push(durations[duration]);
+      for (const group of groups) {
+        if (!group) continue;
+        group.shown++;
+        if (!outcome) continue;
+        group.watched++;
+        if (outcome.isQuickSkip) group.skips++;
+        if (outcome.signalKind === "clean_complete") group.complete++;
+        if (outcome.learningIntent) group.study++;
+      }
+    }
+    const exercises = this.getRecentExerciseSubmissions(userId, 30);
+    return {
+      total, slots, modes, durations,
+      cloze: { submitted: exercises.length, skipped: exercises.filter((e) => e.skipped).length },
+    };
+  }
+
+  resolveDefaultFocusLanguage(profile: ViewerProfileSummary): FocusLanguage | null {
+    const preferred = profile.learningProfiles.find(
+      (p) => p.isPreferred && (p.code === "en" || p.code === "zh"),
+    );
+    if (preferred) return preferred.code as FocusLanguage;
+    const firstSupported = profile.learningProfiles.find(
+      (p) => p.code === "en" || p.code === "zh",
+    );
+    return firstSupported ? (firstSupported.code as FocusLanguage) : null;
+  }
+
+  /** Strictly read-only query for viewer_focus_state (NEVER mutates storage). */
+  getFocusState(userId: string): StoredFocusState | null {
+    const row = this.db
+      .prepare(`SELECT * FROM viewer_focus_state WHERE user_id = ?`)
+      .get(userId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const rawZone = String(row.resolved_zone ?? "balanced");
+    const resolvedZone: FocusZone =
+      rawZone === "chill" || rawZone === "focus" || rawZone === "balanced"
+        ? rawZone
+        : "balanced";
+    const rawLang = typeof row.focus_language === "string" ? row.focus_language.trim().toLowerCase() : "";
+    const focusLanguage: FocusLanguage | null =
+      rawLang === "en" || rawLang === "zh" ? rawLang : null;
+    return {
+      userId: String(row.user_id),
+      confirmedScore: Number(row.confirmed_score ?? 50),
+      resolvedZone,
+      exerciseIntensity: Number(row.exercise_intensity ?? DEFAULT_EXERCISE_INTENSITY),
+      focusLanguage,
+      softAnchorScore:
+        row.soft_anchor_score === null || row.soft_anchor_score === undefined
+          ? null
+          : Number(row.soft_anchor_score),
+      softAnchorStartedAt:
+        typeof row.soft_anchor_started_at === "string" ? row.soft_anchor_started_at : null,
+      softAnchorTtlSec: Math.max(
+        60,
+        Number(row.soft_anchor_ttl_sec ?? DEFAULT_SOFT_ANCHOR_TTL_SEC),
+      ),
+      softAnchorExpiresAt:
+        typeof row.soft_anchor_expires_at === "string" ? row.soft_anchor_expires_at : null,
+      midVideoMutedUntil:
+        typeof row.mid_video_muted_until === "string" ? row.mid_video_muted_until : null,
+      updatedAt: String(row.updated_at ?? new Date().toISOString()),
+    };
+  }
+
+  private upsertFocusStateInTransaction(state: StoredFocusState): void {
+    this.db
+      .prepare(
+        `INSERT INTO viewer_focus_state (
+           user_id, confirmed_score, resolved_zone, exercise_intensity, focus_language,
+           soft_anchor_score, soft_anchor_started_at, soft_anchor_ttl_sec, soft_anchor_expires_at,
+           mid_video_muted_until, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           confirmed_score = excluded.confirmed_score,
+           resolved_zone = excluded.resolved_zone,
+           exercise_intensity = excluded.exercise_intensity,
+           focus_language = excluded.focus_language,
+           soft_anchor_score = excluded.soft_anchor_score,
+           soft_anchor_started_at = excluded.soft_anchor_started_at,
+           soft_anchor_ttl_sec = excluded.soft_anchor_ttl_sec,
+           soft_anchor_expires_at = excluded.soft_anchor_expires_at,
+           mid_video_muted_until = excluded.mid_video_muted_until,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        state.userId,
+        Number(clamp(state.confirmedScore, 0, 100).toFixed(1)),
+        state.resolvedZone,
+        Number(clamp(state.exerciseIntensity, 0, 1).toFixed(3)),
+        state.focusLanguage,
+        state.softAnchorScore === null ? null : Number(clamp(state.softAnchorScore, 0, 100).toFixed(1)),
+        state.softAnchorStartedAt,
+        Math.max(60, Math.trunc(state.softAnchorTtlSec || DEFAULT_SOFT_ANCHOR_TTL_SEC)),
+        state.softAnchorExpiresAt,
+        state.midVideoMutedUntil,
+        state.updatedAt,
+      );
+  }
+
+  /**
+   * Must be called inside an active BEGIN IMMEDIATE transaction.
+   * Evaluates decayed (preScore, preZone) BEFORE applying bounded delta, then resolves postZone
+   * exclusively via resolveFocusZone(postScore, preZone).
+   */
+  private applyFocusDeltaInTransaction(params: {
+    profile: ViewerProfileSummary;
+    focusDelta: number;
+    intensityDelta?: number;
+    midVideoMutedUntil?: string | null | undefined;
+    nowMs: number;
+    nowIso: string;
+  }): {
+    score: number;
+    zone: FocusZone;
+    exerciseIntensity: number;
+    focusLanguage: FocusLanguage | null;
+    midVideoMuted: boolean;
+  } {
+    const dbState = this.getFocusState(params.profile.userId);
+    const defaultLang = this.resolveDefaultFocusLanguage(params.profile);
+    const learningActive = params.profile.learningProfiles.some(
+      (p) => p.code === "en" || p.code === "zh",
+    );
+    const pre = evaluateEffectiveFocus(dbState, {
+      nowMs: params.nowMs,
+      timezone: params.profile.timezone,
+      learnVsFunSlider: params.profile.tastePrefs.learnVsFun,
+      learningActive,
+      defaultFocusLanguage: defaultLang,
+    });
+
+    const boundedDelta = clamp(params.focusDelta, FOCUS_DELTA_MIN, FOCUS_DELTA_MAX);
+    const postScore = Number(clamp(pre.score + boundedDelta, 0, 100).toFixed(1));
+    const postZone = resolveFocusZone(postScore, pre.zone);
+    const postIntensity = Number(
+      clamp(pre.exerciseIntensity + (params.intensityDelta ?? 0), 0, 1).toFixed(3),
+    );
+    const activeAnchor =
+      dbState &&
+      dbState.softAnchorScore !== null &&
+      dbState.softAnchorExpiresAt &&
+      Date.parse(dbState.softAnchorExpiresAt) > params.nowMs;
+    const nextMutedUntil =
+      params.midVideoMutedUntil !== undefined
+        ? params.midVideoMutedUntil
+        : pre.midVideoMutedUntil;
+    const focusLanguage = dbState?.focusLanguage ?? defaultLang;
+
+    // When real behavioral delta arrives, advance the softAnchor with postScore so live actions
+    // are never rubber-banded backwards while preserving idle linear anchor decay w(t).
+    const nextAnchorScore = activeAnchor
+      ? boundedDelta !== 0
+        ? postScore
+        : dbState!.softAnchorScore
+      : null;
+
+    this.upsertFocusStateInTransaction({
+      userId: params.profile.userId,
+      confirmedScore: postScore,
+      resolvedZone: postZone,
+      exerciseIntensity: postIntensity,
+      focusLanguage,
+      softAnchorScore: nextAnchorScore,
+      softAnchorStartedAt: activeAnchor ? dbState!.softAnchorStartedAt : null,
+      softAnchorTtlSec: activeAnchor ? dbState!.softAnchorTtlSec : DEFAULT_SOFT_ANCHOR_TTL_SEC,
+      softAnchorExpiresAt: activeAnchor ? dbState!.softAnchorExpiresAt : null,
+      midVideoMutedUntil: nextMutedUntil,
+      updatedAt: params.nowIso,
+    });
+
+    return {
+      score: postScore,
+      zone: postZone,
+      exerciseIntensity: postIntensity,
+      focusLanguage,
+      midVideoMuted: Boolean(nextMutedUntil && Date.parse(nextMutedUntil) > params.nowMs),
+    };
+  }
+
+  /**
+   * Explicitly updates user Focus controls (mode preset, 0-100 target score, focusLanguage, or mid-video mute)
+   * atomically inside one BEGIN IMMEDIATE transaction. Takes effect immediately and decays smoothly via softAnchor.
+   */
+  setFocusAnchor(params: {
+    userId: string;
+    mode?: LearningMode;
+    targetScore?: number;
+    focusLanguage?: FocusLanguage;
+    muteMidVideoForSession?: boolean;
+    resetAnchor?: boolean;
+    ttlSec?: number;
+    nowMs?: number;
+  }): StoredFocusState {
+    const profile = this.ensureProfile(params.userId);
+    const nowMs = params.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const defaultLang = this.resolveDefaultFocusLanguage(profile);
+    const learningActive = profile.learningProfiles.some(
+      (p) => p.code === "en" || p.code === "zh",
+    );
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const dbState = this.getFocusState(params.userId);
+      const pre = evaluateEffectiveFocus(dbState, {
+        nowMs,
+        timezone: profile.timezone,
+        learnVsFunSlider: profile.tastePrefs.learnVsFun,
+        learningActive,
+        defaultFocusLanguage: defaultLang,
+      });
+
+      const resolvedTargetScore =
+        params.targetScore !== undefined
+          ? Number(clamp(params.targetScore, 0, 100).toFixed(1))
+          : params.mode !== undefined
+            ? MODE_ANCHOR_SCORES[params.mode]
+            : null;
+
+      let nextScore = pre.score;
+      let nextZone = pre.zone;
+      let nextAnchorScore =
+        dbState &&
+        dbState.softAnchorScore !== null &&
+        dbState.softAnchorExpiresAt &&
+        Date.parse(dbState.softAnchorExpiresAt) > nowMs
+          ? dbState.softAnchorScore
+          : null;
+      let nextAnchorStart = nextAnchorScore !== null ? dbState?.softAnchorStartedAt ?? null : null;
+      let nextAnchorTtl = nextAnchorScore !== null ? dbState?.softAnchorTtlSec ?? DEFAULT_SOFT_ANCHOR_TTL_SEC : DEFAULT_SOFT_ANCHOR_TTL_SEC;
+      let nextAnchorExpires = nextAnchorScore !== null ? dbState?.softAnchorExpiresAt ?? null : null;
+
+      if (params.resetAnchor) {
+        nextAnchorScore = null;
+        nextAnchorStart = null;
+        nextAnchorExpires = null;
+      } else if (resolvedTargetScore !== null) {
+        const ttlSec = Math.max(60, Math.min(3600, Math.trunc(params.ttlSec ?? DEFAULT_SOFT_ANCHOR_TTL_SEC)));
+        nextScore = resolvedTargetScore;
+        nextZone = resolveFocusZone(resolvedTargetScore, pre.zone);
+        nextAnchorScore = resolvedTargetScore;
+        nextAnchorStart = nowIso;
+        nextAnchorTtl = ttlSec;
+        nextAnchorExpires = new Date(nowMs + ttlSec * 1000).toISOString();
+      }
+
+      const nextFocusLanguage: FocusLanguage | null =
+        params.focusLanguage !== undefined ? params.focusLanguage : (dbState?.focusLanguage ?? defaultLang);
+
+      let nextMutedUntil = pre.midVideoMutedUntil;
+      if (params.muteMidVideoForSession === true) {
+        nextMutedUntil = new Date(nowMs + DEFAULT_MID_VIDEO_MUTE_MS).toISOString();
+      } else if (params.muteMidVideoForSession === false) {
+        nextMutedUntil = null;
+      }
+
+      const nextState: StoredFocusState = {
+        userId: params.userId,
+        confirmedScore: nextScore,
+        resolvedZone: nextZone,
+        exerciseIntensity: pre.exerciseIntensity,
+        focusLanguage: nextFocusLanguage,
+        softAnchorScore: nextAnchorScore,
+        softAnchorStartedAt: nextAnchorStart,
+        softAnchorTtlSec: nextAnchorTtl,
+        softAnchorExpiresAt: nextAnchorExpires,
+        midVideoMutedUntil: nextMutedUntil,
+        updatedAt: nowIso,
+      };
+      this.upsertFocusStateInTransaction(nextState);
+
+      // Keep legacy tastePrefs.learningMode mirrored when user picks a mode/score
+      if (resolvedTargetScore !== null) {
+        const mirroredTaste = profileTastePrefsSchema.parse({
+          ...profile.tastePrefs,
+          learningMode: nextZone,
+          learningModeNudgedAt: nowIso,
+        });
+        this.db
+          .prepare(`UPDATE viewer_profiles SET taste_prefs_json = ?, updated_at = ? WHERE user_id = ?`)
+          .run(JSON.stringify(mirroredTaste), nowIso, params.userId);
+      }
+
+      this.db.exec("COMMIT");
+      return nextState;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback errors
+      }
+      throw err;
+    }
+  }
+
+  private noteVideoWatchedForPacingInTransaction(
+    userId: string,
+    language: FocusLanguage | null,
+    nowMs: number,
+    nowIso: string,
+  ): void {
+    // 1. Legacy viewer_exercise_state
+    const cur = this.getExerciseState(userId);
+    const nextCooldownVideos = Math.max(0, cur.cooldownRemainingVideos - 1);
+    let nextCooldownUntil = cur.cooldownUntil;
+    if (nextCooldownUntil && Date.parse(nextCooldownUntil) <= nowMs) {
+      nextCooldownUntil = null;
+    }
+    this.db
+      .prepare(
+        `INSERT INTO viewer_exercise_state (
+           user_id, consecutive_skips, cooldown_remaining_videos, cooldown_until,
+           videos_since_last_exercise, total_completed, total_correct, total_skipped, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           cooldown_remaining_videos = excluded.cooldown_remaining_videos,
+           cooldown_until = excluded.cooldown_until,
+           videos_since_last_exercise = excluded.videos_since_last_exercise,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        userId,
+        cur.consecutiveSkips,
+        nextCooldownVideos,
+        nextCooldownUntil,
+        cur.videosSinceLastExercise + 1,
+        cur.totalCompleted,
+        cur.totalCorrect,
+        cur.totalSkipped,
+        nowIso,
+      );
+
+    // 2. Surface-separated & language-separated viewer_exercise_surface_state
+    if (language) {
+      for (const surface of ["post_video_recall", "mid_video_check"] as const) {
+        const s = this.getSurfaceExerciseState(userId, surface, language);
+        const sNextCooldown = Math.max(0, s.cooldownRemainingVideos - 1);
+        const sNextUntil =
+          s.cooldownUntil && Date.parse(s.cooldownUntil) > nowMs ? s.cooldownUntil : null;
+        this.db
+          .prepare(
+            `INSERT INTO viewer_exercise_surface_state (
+               user_id, surface, language, consecutive_skips, cooldown_remaining_videos,
+               cooldown_until, videos_since_last, total_completed, total_correct, total_skipped, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(user_id, surface, language) DO UPDATE SET
+               cooldown_remaining_videos = excluded.cooldown_remaining_videos,
+               cooldown_until = excluded.cooldown_until,
+               videos_since_last = excluded.videos_since_last,
+               updated_at = excluded.updated_at`,
+          )
+          .run(
+            userId,
+            surface,
+            language,
+            s.consecutiveSkips,
+            sNextCooldown,
+            sNextUntil,
+            s.videosSinceLast + 1,
+            s.totalCompleted,
+            s.totalCorrect,
+            s.totalSkipped,
+            nowIso,
+          );
+      }
+    }
+  }
+
   recordWatchEvent(params: {
+    eventId?: string | null;
+    decision?: FeedDecision;
+    outcome?: WatchOutcome;
     userId: string;
     sessionId?: string | null;
     videoKey: string;
@@ -1118,18 +2178,71 @@ export class RecoStore {
     detailsOpened?: boolean;
     signals?: WatchMicroSignals;
     axisMultipliers?: Partial<Record<FeatureAxis, number>>;
+    longTermScale?: number;
+    isQuickSkip?: boolean;
     reward: number;
     features: readonly VideoFeatureItem[];
     cognitiveTier?: CognitiveTier;
+    focusDelta?: number;
+    skipFocusUpdate?: boolean;
+    videoLanguage?: FocusLanguage | null;
+    countForExercisePacing?: boolean;
     nowIso?: string;
-  }): void {
+  }): RecordWatchEventResult {
     const profile = this.ensureProfile(params.userId);
     const nowIso = params.nowIso ?? new Date().toISOString();
     const nowMs = Date.parse(nowIso) || Date.now();
-    const signalsJson = serializeWatchSignals(params.signals);
+    const cleanEventId = params.eventId?.trim() || null;
+    const signalsJson = serializeWatchSignals(params.signals, params.outcome, params.decision?.id);
+    const inferredQuickSkip =
+      params.isQuickSkip ??
+      (params.reward <= -0.35 &&
+        params.signals?.exitDirection !== "prev" &&
+        params.watchRatio < 0.3);
+    const defaultLang = this.resolveDefaultFocusLanguage(profile);
+    const learningActive = profile.learningProfiles.some(
+      (p) => p.code === "en" || p.code === "zh",
+    );
 
-    this.db.exec("BEGIN");
+    this.db.exec("BEGIN IMMEDIATE");
     try {
+      // Idempotency FIRST inside transaction: retries NEVER double-count score, watch_count, cooldowns, or updated_at!
+      if (cleanEventId) {
+        const dup = this.db
+          .prepare(
+            `SELECT reward, focus_score, focus_zone
+             FROM viewer_watch_event_dedupe
+             WHERE user_id = ? AND event_id = ?`,
+          )
+          .get(params.userId, cleanEventId) as
+          | { reward: number; focus_score: number; focus_zone: string }
+          | undefined;
+        if (dup) {
+          const curFocus = evaluateEffectiveFocus(this.getFocusState(params.userId), {
+            nowMs,
+            timezone: profile.timezone,
+            learnVsFunSlider: profile.tastePrefs.learnVsFun,
+            learningActive,
+            defaultFocusLanguage: defaultLang,
+          });
+          this.db.exec("COMMIT");
+          return {
+            idempotentReplay: true,
+            reward: Number(dup.reward),
+            focusScore: Number(dup.focus_score),
+            focusZone: (dup.focus_zone === "chill" || dup.focus_zone === "focus" || dup.focus_zone === "balanced"
+              ? dup.focus_zone
+              : curFocus.zone) as FocusZone,
+            focusLanguage: curFocus.focusLanguage,
+            exerciseIntensity: curFocus.exerciseIntensity,
+          };
+        }
+      }
+
+      const recentBurstSkips = inferredQuickSkip
+        ? this.countRecentQuickSkips(params.userId, nowMs)
+        : 0;
+
       const existing = this.getInteraction(params.userId, params.videoKey);
       this.db
         .prepare(
@@ -1156,14 +2269,14 @@ export class RecoStore {
           params.detailsOpened ? 1 : existing?.detailsOpened ? 1 : 0,
           1,
           Number(params.watchSec.toFixed(2)),
-          Number(params.watchRatio.toFixed(3)),
+          Number(params.watchRatio.toFixed(4)),
           params.replays,
           Number(params.reward.toFixed(4)),
           nowIso,
           nowIso,
         );
 
-      this.db
+      const watch = this.db
         .prepare(
           `INSERT INTO viewer_events (
              user_id, session_id, video_key, event_type, watch_sec,
@@ -1176,12 +2289,14 @@ export class RecoStore {
           params.videoKey,
           Number(params.watchSec.toFixed(2)),
           params.durationSec,
-          Number(params.watchRatio.toFixed(3)),
+          Number(params.watchRatio.toFixed(4)),
           params.replays,
           Number(params.reward.toFixed(4)),
           signalsJson,
           nowIso,
         );
+
+      if (params.decision) this.recordImpression(params.decision, watch.lastInsertRowid);
 
       this.applyAffinityUpdates(
         params.userId,
@@ -1191,24 +2306,139 @@ export class RecoStore {
         nowIso,
         nowMs,
         params.axisMultipliers,
+        {
+          longTermScale: params.longTermScale,
+          isQuickSkip: inferredQuickSkip,
+          recentBurstSkips,
+        },
       );
       this.applyTimeAffinityUpdates(
         params.userId,
         profile.timezone,
         params.features,
         params.cognitiveTier,
-        params.reward,
+        inferredQuickSkip ? Number((params.reward * 0.7).toFixed(4)) : params.reward,
         true,
         nowIso,
         nowMs,
       );
+
+      // Update Focus state atomically inside the SAME transaction (decay-before-delta!)
+      let focusOut: {
+        score: number;
+        zone: FocusZone;
+        exerciseIntensity: number;
+        focusLanguage: FocusLanguage | null;
+      };
+      if (!params.skipFocusUpdate) {
+        const effectiveFocusDelta =
+          params.focusDelta !== undefined
+            ? params.focusDelta
+            : computeWatchFocusDelta({
+                archetype:
+                  params.cognitiveTier === "high"
+                    ? "pure_study"
+                    : params.cognitiveTier === "low"
+                      ? "pure_relief"
+                      : "stealth_learning",
+                cognitiveTier: params.cognitiveTier ?? "medium",
+                durationSec: params.durationSec,
+                watchRatio: params.watchRatio,
+                dwellSec: params.signals?.dwellSec ?? params.watchSec,
+                reward: params.reward,
+                replays: params.replays,
+                isQuickSkip: inferredQuickSkip,
+                exitDirection: params.signals?.exitDirection,
+                hasStudyMicro: Boolean(
+                  params.outcome?.learningIntent ||
+                    (params.signals?.subtitleInteractions ?? 0) > 0 ||
+                    (params.signals?.seekBackCount ?? 0) > 0 ||
+                    params.signals?.slowdownUsed,
+                ),
+                consecutiveStudySkips: recentBurstSkips,
+              });
+        focusOut = this.applyFocusDeltaInTransaction({
+          profile,
+          focusDelta: effectiveFocusDelta,
+          nowMs,
+          nowIso,
+        });
+      } else {
+        const evaluated = evaluateEffectiveFocus(this.getFocusState(params.userId), {
+          nowMs,
+          timezone: profile.timezone,
+          learnVsFunSlider: profile.tastePrefs.learnVsFun,
+          learningActive,
+          defaultFocusLanguage: defaultLang,
+        });
+        focusOut = {
+          score: evaluated.score,
+          zone: evaluated.zone,
+          exerciseIntensity: evaluated.exerciseIntensity,
+          focusLanguage: evaluated.focusLanguage,
+        };
+      }
+
+      if (params.countForExercisePacing) {
+        this.noteVideoWatchedForPacingInTransaction(
+          params.userId,
+          params.videoLanguage ?? null,
+          nowMs,
+          nowIso,
+        );
+      }
+
+      if (cleanEventId) {
+        this.db
+          .prepare(
+            `INSERT INTO viewer_watch_event_dedupe (
+               user_id, event_id, video_key, reward, focus_score, focus_zone, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            params.userId,
+            cleanEventId,
+            params.videoKey,
+            Number(params.reward.toFixed(4)),
+            focusOut.score,
+            focusOut.zone,
+            nowIso,
+          );
+        // Prune dedupe table per user beyond 2,000 rows
+        this.db
+          .prepare(
+            `DELETE FROM viewer_watch_event_dedupe
+             WHERE user_id = ?
+               AND rowid NOT IN (
+                 SELECT rowid FROM viewer_watch_event_dedupe
+                 WHERE user_id = ?
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 2000
+               )`,
+          )
+          .run(params.userId, params.userId);
+      }
+
       this.db
         .prepare(`UPDATE viewer_profiles SET updated_at = ? WHERE user_id = ?`)
         .run(nowIso, params.userId);
       this.pruneEvents(params.userId);
       this.db.exec("COMMIT");
+
+      return {
+        idempotentReplay: false,
+        reward: Number(params.reward.toFixed(4)),
+        focusScore: focusOut.score,
+        focusZone: focusOut.zone,
+        focusLanguage: focusOut.focusLanguage,
+        exerciseIntensity: focusOut.exerciseIntensity,
+      };
     } catch (err) {
-      this.db.exec("ROLLBACK");
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback error
+      }
       throw err;
     }
   }
@@ -1615,5 +2845,1169 @@ export class RecoStore {
         }
       },
     };
+  }
+
+  findExternalLinkBySubject(
+    provider: string,
+    subjectId: string,
+  ): ExternalIdentityLink | null {
+    const cleanSubject = subjectId.trim();
+    if (!cleanSubject) return null;
+    const row = this.db
+      .prepare(
+        `SELECT provider, subject_id, canonical_user_id, external_email, external_name, linked_at
+         FROM external_identity_links
+         WHERE provider = ? AND subject_id = ?`,
+      )
+      .get(provider, cleanSubject) as
+      | {
+          provider: string;
+          subject_id: string;
+          canonical_user_id: string;
+          external_email: string | null;
+          external_name: string | null;
+          linked_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      provider: row.provider,
+      subjectId: row.subject_id,
+      canonicalUserId: row.canonical_user_id,
+      externalEmail: row.external_email,
+      externalName: row.external_name,
+      linkedAt: row.linked_at,
+    };
+  }
+
+  findExternalLinkByCanonicalUserId(
+    provider: string,
+    canonicalUserId: string,
+  ): ExternalIdentityLink | null {
+    const row = this.db
+      .prepare(
+        `SELECT provider, subject_id, canonical_user_id, external_email, external_name, linked_at
+         FROM external_identity_links
+         WHERE provider = ? AND canonical_user_id = ?`,
+      )
+      .get(provider, canonicalUserId) as
+      | {
+          provider: string;
+          subject_id: string;
+          canonical_user_id: string;
+          external_email: string | null;
+          external_name: string | null;
+          linked_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      provider: row.provider,
+      subjectId: row.subject_id,
+      canonicalUserId: row.canonical_user_id,
+      externalEmail: row.external_email,
+      externalName: row.external_name,
+      linkedAt: row.linked_at,
+    };
+  }
+
+  linkExternalIdentityAtomic(input: {
+    provider: string;
+    subjectId: string;
+    canonicalUserId: string;
+    externalEmail?: string | null;
+    externalName?: string | null;
+  }): LinkExternalIdentityResult {
+    const provider = input.provider.trim();
+    const subjectId = input.subjectId.trim();
+    const canonicalUserId = input.canonicalUserId.trim();
+    const externalEmail = input.externalEmail?.trim() || null;
+    const externalName = input.externalName?.trim() || null;
+    const now = new Date().toISOString();
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existingBySubject = this.findExternalLinkBySubject(provider, subjectId);
+      if (existingBySubject) {
+        if (existingBySubject.canonicalUserId === canonicalUserId) {
+          this.db
+            .prepare(
+              `UPDATE external_identity_links
+               SET external_email = COALESCE(?, external_email),
+                   external_name = COALESCE(?, external_name)
+               WHERE provider = ? AND subject_id = ?`,
+            )
+            .run(externalEmail, externalName, provider, subjectId);
+          const refreshed = this.findExternalLinkBySubject(provider, subjectId)!;
+          this.db.exec("COMMIT");
+          return { ok: true, link: refreshed, alreadyLinkedToSame: true };
+        }
+        this.db.exec("ROLLBACK");
+        return {
+          ok: false,
+          code: "ALREADY_LINKED",
+          message:
+            "Tài khoản OnlyDict này đã được liên kết với một hồ sơ Rub-Web khác.",
+        };
+      }
+
+      const existingByCanonical = this.findExternalLinkByCanonicalUserId(
+        provider,
+        canonicalUserId,
+      );
+      if (existingByCanonical && existingByCanonical.subjectId !== subjectId) {
+        this.db.exec("ROLLBACK");
+        return {
+          ok: false,
+          code: "ALREADY_LINKED",
+          message:
+            "Hồ sơ Rub-Web này đã liên kết với một tài khoản OnlyDict khác. Hãy hủy liên kết trước nếu muốn đổi.",
+        };
+      }
+
+      // Contract 1.4: reject linking when the deterministic temporary od_* profile already holds non-empty data.
+      const tempUserId = deriveUnlinkedOnlyDictUserId(subjectId);
+      if (tempUserId !== canonicalUserId) {
+        const tempProfile = this.getProfile(tempUserId);
+        if (tempProfile) {
+          const hasData =
+            tempProfile.eventCount > 0 ||
+            tempProfile.watchedVideos > 0 ||
+            tempProfile.likedCount > 0 ||
+            tempProfile.savedCount > 0 ||
+            tempProfile.learningProfiles.length > 0;
+          if (hasData) {
+            this.db.exec("ROLLBACK");
+            return {
+              ok: false,
+              code: "PROFILE_NOT_EMPTY",
+              message:
+                "Tài khoản OnlyDict này đã có dữ liệu xem hoặc học riêng trên Rub-Web nên không tự động gộp đè.",
+            };
+          }
+          // Empty placeholder temporary profile can be safely cleaned up before linking.
+          this.db.prepare(`DELETE FROM viewer_profiles WHERE user_id = ?`).run(tempUserId);
+          this.knownProfileIds.delete(tempUserId);
+        }
+      }
+
+      this.ensureProfileExists(canonicalUserId);
+      this.db
+        .prepare(
+          `INSERT INTO external_identity_links (
+             provider, subject_id, canonical_user_id, external_email, external_name, linked_at
+           ) VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(provider, subjectId, canonicalUserId, externalEmail, externalName, now);
+
+      const created = this.findExternalLinkBySubject(provider, subjectId)!;
+      this.db.exec("COMMIT");
+      return { ok: true, link: created, alreadyLinkedToSame: false };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback error if transaction already closed
+      }
+      throw err;
+    }
+  }
+
+  unlinkExternalIdentity(provider: string, canonicalUserId: string): boolean {
+    const info = this.db
+      .prepare(
+        `DELETE FROM external_identity_links WHERE provider = ? AND canonical_user_id = ?`,
+      )
+      .run(provider, canonicalUserId);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  getLearnerSyncCache(canonicalUserId: string): LearnerSyncCacheRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM learner_sync_cache WHERE canonical_user_id = ?`,
+      )
+      .get(canonicalUserId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const parseJson = <T>(raw: unknown, fallback: T): T => {
+      if (typeof raw !== "string" || !raw.trim()) return fallback;
+      try {
+        return JSON.parse(raw) as T;
+      } catch {
+        return fallback;
+      }
+    };
+    return {
+      canonicalUserId: String(row.canonical_user_id),
+      provider: String(row.provider ?? ONLYDICT_PROVIDER),
+      subjectId: String(row.subject_id ?? ""),
+      externalEmail: typeof row.external_email === "string" ? row.external_email : null,
+      externalName: typeof row.external_name === "string" ? row.external_name : null,
+      tier: typeof row.tier === "string" ? row.tier : null,
+      tierLabel: typeof row.tier_label === "string" ? row.tier_label : null,
+      nativeLanguage: String(row.native_language ?? "vi"),
+      preferredLanguage: String(row.preferred_language ?? "en"),
+      learningLanguages: parseJson<string[]>(row.learning_languages_json, []),
+      onlydictProfiles: parseJson<LearnerSyncCacheRecord["onlydictProfiles"]>(
+        row.onlydict_profiles_json,
+        [],
+      ),
+      reviewVocab: parseJson<OnlyDictReviewVocabItem[]>(row.review_vocab_json, []),
+      vocabStats: parseJson<Record<string, number>>(row.vocab_stats_json, {}),
+      lookupSummary: parseJson<Record<string, unknown>>(row.lookup_summary_json, {}),
+      streakDays: Number(row.streak_days ?? 0),
+      recentActivityCount: Number(row.recent_activity_count ?? 0),
+      examRecords: parseJson<OnlyDictExamRecord[]>(row.exam_records_json, []),
+      syncedAt: String(row.synced_at ?? ""),
+      syncError: typeof row.sync_error === "string" ? row.sync_error : null,
+    };
+  }
+
+  upsertLearnerSyncCache(record: LearnerSyncCacheRecord): LearnerSyncCacheRecord {
+    this.ensureProfileExists(record.canonicalUserId);
+    this.db
+      .prepare(
+        `INSERT INTO learner_sync_cache (
+           canonical_user_id, provider, subject_id, external_email, external_name,
+           tier, tier_label, native_language, preferred_language,
+           learning_languages_json, onlydict_profiles_json, review_vocab_json,
+           vocab_stats_json, lookup_summary_json, streak_days, recent_activity_count,
+           exam_records_json, synced_at, sync_error
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(canonical_user_id) DO UPDATE SET
+           provider = excluded.provider,
+           subject_id = excluded.subject_id,
+           external_email = excluded.external_email,
+           external_name = excluded.external_name,
+           tier = excluded.tier,
+           tier_label = excluded.tier_label,
+           native_language = excluded.native_language,
+           preferred_language = excluded.preferred_language,
+           learning_languages_json = excluded.learning_languages_json,
+           onlydict_profiles_json = excluded.onlydict_profiles_json,
+           review_vocab_json = excluded.review_vocab_json,
+           vocab_stats_json = excluded.vocab_stats_json,
+           lookup_summary_json = excluded.lookup_summary_json,
+           streak_days = excluded.streak_days,
+           recent_activity_count = excluded.recent_activity_count,
+           exam_records_json = excluded.exam_records_json,
+           synced_at = excluded.synced_at,
+           sync_error = excluded.sync_error`,
+      )
+      .run(
+        record.canonicalUserId,
+        record.provider,
+        record.subjectId,
+        record.externalEmail,
+        record.externalName,
+        record.tier,
+        record.tierLabel,
+        record.nativeLanguage,
+        record.preferredLanguage,
+        JSON.stringify(record.learningLanguages),
+        JSON.stringify(record.onlydictProfiles),
+        JSON.stringify(record.reviewVocab.slice(0, 250)),
+        JSON.stringify(record.vocabStats),
+        JSON.stringify(record.lookupSummary),
+        Math.max(0, Math.trunc(record.streakDays)),
+        Math.max(0, Math.trunc(record.recentActivityCount)),
+        JSON.stringify(record.examRecords.slice(0, 40)),
+        record.syncedAt,
+        record.syncError,
+      );
+    return this.getLearnerSyncCache(record.canonicalUserId)!;
+  }
+
+  mergeOnlyDictProfilesIntoViewer(
+    canonicalUserId: string,
+    onlydictProfiles: ReadonlyArray<{
+      code: string;
+      cert: string;
+      level: string;
+      isPreferred: boolean;
+    }>,
+  ): UserLearningLanguageProfile[] {
+    const profile = this.ensureProfile(canonicalUserId);
+    const existingByCode = new Map<string, UserLearningLanguageProfile>(
+      profile.learningProfiles.map((p) => [p.code, p]),
+    );
+    const merged: UserLearningLanguageProfile[] = [];
+    const seen = new Set<string>();
+
+    const removed = this.removedLanguages(canonicalUserId);
+    for (const remote of onlydictProfiles) {
+      const codeParsed = learningLanguageCodeSchema.safeParse(
+        remote.code.trim().toLowerCase().split("-")[0],
+      );
+      if (!codeParsed.success) continue;
+      const code: LearningLanguageCode = codeParsed.data;
+      if (removed.has(code) || seen.has(code)) continue;
+      seen.add(code);
+      const local = existingByCode.get(code);
+      // Normalize OnlyDict level strings like "Cấp 4" -> "4" while preserving rub-web's 4-skill focus & notes.
+      const cleanLevel = remote.level
+        .trim()
+        .replace(/^(?:cấp|cap|hsk|level)\s*/i, "")
+        .trim() || remote.level.trim() || "4";
+      merged.push({
+        code,
+        cert: (remote.cert.trim() || local?.cert || (code === "zh" ? "HSK" : "IELTS")).slice(
+          0,
+          32,
+        ),
+        level: cleanLevel.slice(0, 32),
+        isPreferred: Boolean(remote.isPreferred),
+        skills: local?.skills ?? { ...DEFAULT_LANGUAGE_SKILLS },
+        notes: local?.notes ?? "",
+      });
+    }
+
+    // Preserve any additional local languages not present in OnlyDict (e.g. if user hit OnlyDict tier limit).
+    for (const local of profile.learningProfiles) {
+      if (!seen.has(local.code)) {
+        seen.add(local.code);
+        merged.push({
+          ...local,
+          isPreferred: merged.some((m) => m.isPreferred) ? false : local.isPreferred,
+        });
+      }
+    }
+
+    const normalized = normalizeLearningProfiles(merged);
+    this.updateProfileMetadata(canonicalUserId, { learningProfiles: normalized });
+    return normalized;
+  }
+
+  enqueueOnlyDictOutboxEvent(input: {
+    eventId: string;
+    onlydictSubjectId: string;
+    canonicalUserId: string;
+    kind: string;
+    exerciseVersion?: number;
+    payload: unknown;
+  }): OnlyDictOutboxEvent {
+    const now = new Date().toISOString();
+    const payloadJson = JSON.stringify(input.payload);
+    this.ensureProfileExists(input.canonicalUserId);
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO onlydict_sync_outbox (
+           event_id, onlydict_subject_id, canonical_user_id, kind,
+           exercise_version, payload_json, status, attempts, next_retry_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)`,
+      )
+      .run(
+        input.eventId,
+        input.onlydictSubjectId,
+        input.canonicalUserId,
+        input.kind,
+        Math.max(1, Math.trunc(input.exerciseVersion ?? 1)),
+        payloadJson,
+        now,
+        now,
+      );
+    const row = this.db
+      .prepare(`SELECT * FROM onlydict_sync_outbox WHERE event_id = ?`)
+      .get(input.eventId) as Record<string, unknown>;
+    return {
+      eventId: String(row.event_id),
+      onlydictSubjectId: String(row.onlydict_subject_id),
+      canonicalUserId: String(row.canonical_user_id),
+      kind: String(row.kind),
+      exerciseVersion: Number(row.exercise_version ?? 1),
+      payloadJson: String(row.payload_json),
+      status: (row.status as OnlyDictOutboxEvent["status"]) ?? "pending",
+      attempts: Number(row.attempts ?? 0),
+      nextRetryAt: String(row.next_retry_at),
+      lastError: typeof row.last_error === "string" ? row.last_error : null,
+      createdAt: String(row.created_at),
+      deliveredAt: typeof row.delivered_at === "string" ? row.delivered_at : null,
+    };
+  }
+
+  // Claim before network I/O. Legacy or uncertain writes must never be
+  // replayed to a receiver without confirmed idempotency support.
+  claimClozeEvents(userId: string, subjectId: string, allowRetry: boolean, eventId?: string) {
+    const now = new Date().toISOString();
+    const lease = new Date(Date.now() + 60_000).toISOString();
+    return this.db.prepare(
+      `UPDATE onlydict_sync_outbox SET next_retry_at = ?, last_error = 'in_flight'
+       WHERE event_id IN (
+         SELECT event_id FROM onlydict_sync_outbox
+         WHERE canonical_user_id = ? AND onlydict_subject_id = ?
+           AND kind = 'cloze_review' AND status = 'pending' AND next_retry_at <= ?
+           AND json_extract(payload_json, '$.deliveryProtocol') = 1
+           AND (last_error IS NULL OR ? = 1)
+           AND (? IS NULL OR event_id = ?)
+         ORDER BY created_at, event_id LIMIT 5
+       ) RETURNING event_id, payload_json`
+    ).all(lease, userId, subjectId, now, Number(allowRetry), eventId ?? null, eventId ?? null) as unknown as Array<{ event_id: string; payload_json: string }>;
+  }
+
+  countPendingOutboxEvents(canonicalUserId: string): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM onlydict_sync_outbox
+         WHERE canonical_user_id = ? AND status = 'pending'`,
+      )
+      .get(canonicalUserId) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  markOutboxEventDelivered(eventId: string): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE onlydict_sync_outbox
+         SET status = 'delivered', attempts = attempts + 1, delivered_at = ?, last_error = NULL
+         WHERE event_id = ?`,
+      )
+      .run(now, eventId);
+  }
+
+  recordOutboxDeliveryFailure(eventId: string, errorMsg: string, retryDelaySec = 120): void {
+    const nextRetry = new Date(Date.now() + retryDelaySec * 1000).toISOString();
+    this.db
+      .prepare(
+        `UPDATE onlydict_sync_outbox
+         SET attempts = attempts + 1, next_retry_at = ?, last_error = ?
+         WHERE event_id = ? AND status = 'pending'`,
+      )
+      .run(nextRetry, errorMsg.slice(0, 300), eventId);
+  }
+
+  getExerciseState(userId: string): ViewerExerciseState {
+    const row = this.db
+      .prepare(`SELECT * FROM viewer_exercise_state WHERE user_id = ?`)
+      .get(userId) as Record<string, unknown> | undefined;
+    if (!row) {
+      return {
+        userId,
+        consecutiveSkips: 0,
+        cooldownRemainingVideos: 0,
+        cooldownUntil: null,
+        videosSinceLastExercise: 0,
+        totalCompleted: 0,
+        totalCorrect: 0,
+        totalSkipped: 0,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    return {
+      userId: String(row.user_id),
+      consecutiveSkips: Number(row.consecutive_skips ?? 0),
+      cooldownRemainingVideos: Number(row.cooldown_remaining_videos ?? 0),
+      cooldownUntil: typeof row.cooldown_until === "string" ? row.cooldown_until : null,
+      videosSinceLastExercise: Number(row.videos_since_last_exercise ?? 0),
+      totalCompleted: Number(row.total_completed ?? 0),
+      totalCorrect: Number(row.total_correct ?? 0),
+      totalSkipped: Number(row.total_skipped ?? 0),
+      updatedAt: String(row.updated_at ?? ""),
+    };
+  }
+
+  noteVideoWatchedForExercisePacing(userId: string, nowMs = Date.now()): ViewerExerciseState {
+    this.ensureProfileExists(userId);
+    const cur = this.getExerciseState(userId);
+    let nextCooldownVideos = Math.max(0, cur.cooldownRemainingVideos - 1);
+    let nextCooldownUntil = cur.cooldownUntil;
+    if (nextCooldownUntil && Date.parse(nextCooldownUntil) <= nowMs) {
+      nextCooldownUntil = null;
+    }
+    const nowIso = new Date(nowMs).toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO viewer_exercise_state (
+           user_id, consecutive_skips, cooldown_remaining_videos, cooldown_until,
+           videos_since_last_exercise, total_completed, total_correct, total_skipped, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           cooldown_remaining_videos = excluded.cooldown_remaining_videos,
+           cooldown_until = excluded.cooldown_until,
+           videos_since_last_exercise = excluded.videos_since_last_exercise,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        userId,
+        cur.consecutiveSkips,
+        nextCooldownVideos,
+        nextCooldownUntil,
+        cur.videosSinceLastExercise + 1,
+        cur.totalCompleted,
+        cur.totalCorrect,
+        cur.totalSkipped,
+        nowIso,
+      );
+    return this.getExerciseState(userId);
+  }
+
+  isExerciseOnCooldown(userId: string, nowMs = Date.now()): { active: boolean; remainingVideos: number } {
+    const state = this.getExerciseState(userId);
+    const timeActive = Boolean(state.cooldownUntil && Date.parse(state.cooldownUntil) > nowMs);
+    const videoActive = state.cooldownRemainingVideos > 0;
+    return {
+      active: timeActive || videoActive,
+      remainingVideos: Math.max(state.cooldownRemainingVideos, timeActive ? 1 : 0),
+    };
+  }
+
+  getSurfaceExerciseState(
+    userId: string,
+    surface: ExerciseSurface,
+    language: FocusLanguage,
+  ): ViewerSurfaceExerciseState {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM viewer_exercise_surface_state
+         WHERE user_id = ? AND surface = ? AND language = ?`,
+      )
+      .get(userId, surface, language) as Record<string, unknown> | undefined;
+    if (!row) {
+      return {
+        userId,
+        surface,
+        language,
+        consecutiveSkips: 0,
+        cooldownRemainingVideos: 0,
+        cooldownUntil: null,
+        videosSinceLast: 0,
+        totalCompleted: 0,
+        totalCorrect: 0,
+        totalSkipped: 0,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    return {
+      userId: String(row.user_id),
+      surface: String(row.surface) as ExerciseSurface,
+      language: String(row.language) as FocusLanguage,
+      consecutiveSkips: Number(row.consecutive_skips ?? 0),
+      cooldownRemainingVideos: Number(row.cooldown_remaining_videos ?? 0),
+      cooldownUntil: typeof row.cooldown_until === "string" ? row.cooldown_until : null,
+      videosSinceLast: Number(row.videos_since_last ?? 0),
+      totalCompleted: Number(row.total_completed ?? 0),
+      totalCorrect: Number(row.total_correct ?? 0),
+      totalSkipped: Number(row.total_skipped ?? 0),
+      updatedAt: String(row.updated_at ?? ""),
+    };
+  }
+
+  isSurfaceExerciseOnCooldown(
+    userId: string,
+    surface: ExerciseSurface,
+    language: FocusLanguage,
+    nowMs = Date.now(),
+  ): { active: boolean; remainingVideos: number; consecutiveSkips: number } {
+    const state = this.getSurfaceExerciseState(userId, surface, language);
+    const timeActive = Boolean(state.cooldownUntil && Date.parse(state.cooldownUntil) > nowMs);
+    const videoActive = state.cooldownRemainingVideos > 0;
+    return {
+      active: timeActive || videoActive,
+      remainingVideos: Math.max(state.cooldownRemainingVideos, timeActive ? 1 : 0),
+      consecutiveSkips: state.consecutiveSkips,
+    };
+  }
+
+  listRecentExerciseTargetKeys(
+    userId: string,
+    limit = 30,
+    options?: { language?: FocusLanguage; surface?: ExerciseSurface },
+  ): Set<string> {
+    const clauses = ["user_id = ?"];
+    const args: Array<string | number> = [userId];
+    if (options?.language) {
+      clauses.push("language = ?");
+      args.push(options.language);
+    }
+    if (options?.surface) {
+      clauses.push("surface = ?");
+      args.push(options.surface);
+    }
+    args.push(limit);
+    const rows = this.db
+      .prepare(
+        `SELECT source_video_key, target_word
+         FROM viewer_exercise_instances
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY created_at DESC
+         LIMIT ?`,
+      )
+      .all(...args) as unknown as Array<{ source_video_key: string; target_word: string }>;
+    const set = new Set<string>();
+    for (const r of rows) {
+      set.add(`${r.source_video_key}::${r.target_word.toLowerCase()}`);
+      set.add(`word::${r.target_word.toLowerCase()}`);
+    }
+    return set;
+  }
+
+  createExerciseInstance(input: {
+    instanceId: string;
+    userId: string;
+    exerciseVersion: number;
+    kind?: ExerciseKind;
+    surface?: ExerciseSurface;
+    groupId?: string | null;
+    stepIndex?: number;
+    stepTotal?: number;
+    triggerAtSec?: number | null;
+    answerPayload?: unknown;
+    language: "en" | "zh";
+    bandCode: string;
+    sourceVideoKey: string;
+    cueIndex: number;
+    targetWord: string;
+    onlydictWordId?: string | null;
+    onlydictWordStatus?: string | null;
+    correctOptionId: string;
+    fullSentence: string;
+    translationVi: string | null;
+    card: ClozeExerciseCard;
+    expiresAt: string;
+  }): void {
+    this.ensureProfileExists(input.userId);
+    const now = new Date().toISOString();
+    const kind: ExerciseKind = input.kind ?? input.card.kind ?? "cloze";
+    const surface: ExerciseSurface =
+      input.surface ??
+      input.card.surface ??
+      (kind === "mid_video_check" ? "mid_video_check" : "post_video_recall");
+    this.db
+      .prepare(
+        `INSERT INTO viewer_exercise_instances (
+           instance_id, user_id, exercise_version, kind, surface, group_id,
+           step_index, step_total, trigger_at_sec, answer_payload_json,
+           language, band_code, source_video_key, cue_index, target_word,
+           onlydict_word_id, onlydict_word_status, correct_option_id,
+           full_sentence, translation_vi, card_json, expires_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.instanceId,
+        input.userId,
+        input.exerciseVersion,
+        kind,
+        surface,
+        input.groupId ?? input.card.exerciseGroupId ?? null,
+        Math.max(1, Math.trunc(input.stepIndex ?? input.card.stepIndex ?? 1)),
+        Math.max(1, Math.trunc(input.stepTotal ?? input.card.stepTotal ?? 1)),
+        input.triggerAtSec ?? input.card.triggerAtSec ?? null,
+        input.answerPayload !== undefined ? JSON.stringify(input.answerPayload) : null,
+        input.language,
+        input.bandCode,
+        input.sourceVideoKey,
+        input.cueIndex,
+        input.targetWord,
+        input.onlydictWordId ?? null,
+        input.onlydictWordStatus ?? null,
+        input.correctOptionId,
+        input.fullSentence,
+        input.translationVi,
+        JSON.stringify(input.card),
+        input.expiresAt,
+        now,
+      );
+  }
+
+  /**
+   * Contract 2.1 + ADR-0014: Atomic server-side grading inside ONE SQLite `BEGIN IMMEDIATE` transaction.
+   * Exact execution order:
+   * 1. Verify ownership of viewer_exercise_instances.
+   * 2. Look up submission_id FIRST (before expiry or version checks) for true idempotency.
+   * 3. For new submissions only: verify exercise_version, unexpired, and used_at IS NULL,
+   *    then grade (option or chunk_order), update surface-separated & language-separated cooldowns,
+   *    apply decoupled Focus/exerciseIntensity delta (skipping lowers intensity, NOT Focus),
+   *    store submission, and enqueue outbox atomically.
+   */
+  gradeExerciseSubmissionAtomic(input: {
+    userId: string;
+    instanceId: string;
+    submissionId: string;
+    exerciseVersion: number;
+    selectedOptionId: string | null;
+    selectedOrder?: string[] | null;
+    skipped: boolean;
+    responseMs: number;
+    onlydictSubjectId?: string | null;
+    nowMs?: number;
+  }): GradeExerciseAtomicResult {
+    const nowMs = input.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const normalizedOrder =
+      !input.skipped && Array.isArray(input.selectedOrder) && input.selectedOrder.length > 0
+        ? input.selectedOrder.map((s) => String(s))
+        : null;
+    const payloadHash = crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify({
+          instanceId: input.instanceId,
+          selectedOptionId: input.skipped ? null : input.selectedOptionId,
+          ...(normalizedOrder ? { selectedOrder: normalizedOrder } : {}),
+          skipped: input.skipped,
+        }),
+        "utf8",
+      )
+      .digest("hex");
+
+    const profile = this.ensureProfile(input.userId);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // Step 1: Verify instance exists and belongs to current canonical user
+      const inst = this.db
+        .prepare(`SELECT * FROM viewer_exercise_instances WHERE instance_id = ?`)
+        .get(input.instanceId) as Record<string, unknown> | undefined;
+      if (!inst || String(inst.user_id) !== input.userId) {
+        this.db.exec("ROLLBACK");
+        return {
+          ok: false,
+          statusCode: 404,
+          code: "EXERCISE_NOT_FOUND",
+          message: "Không tìm thấy bài tập này cho tài khoản hiện tại.",
+        };
+      }
+
+      // Step 2: Look up submission_id FIRST (before expiry / version checks!)
+      const existingSub = this.db
+        .prepare(`SELECT * FROM viewer_exercise_submissions WHERE submission_id = ?`)
+        .get(input.submissionId) as Record<string, unknown> | undefined;
+      if (existingSub) {
+        if (
+          String(existingSub.user_id) !== input.userId ||
+          String(existingSub.instance_id) !== input.instanceId ||
+          String(existingSub.payload_hash) !== payloadHash
+        ) {
+          this.db.exec("ROLLBACK");
+          return {
+            ok: false,
+            statusCode: 409,
+            code: "SUBMISSION_CONFLICT",
+            message: "Mã nộp bài trùng lặp với nội dung hoặc phiên khác.",
+          };
+        }
+        const stored = JSON.parse(String(existingSub.response_json)) as ExerciseAttemptResponse;
+        const delivered =
+          stored.outboxEnqueued &&
+          this.db
+            .prepare(
+              `SELECT 1 FROM onlydict_sync_outbox
+               WHERE canonical_user_id = ? AND event_id = ? AND status = 'delivered'`,
+            )
+            .get(input.userId, `cloze:${input.submissionId}`);
+        this.db.exec("COMMIT");
+        return {
+          ok: true,
+          response: { ...stored, idempotentReplay: true, outboxDelivered: Boolean(delivered) },
+          outboxEvent: null,
+          onlydictWordId: typeof inst.onlydict_word_id === "string" ? inst.onlydict_word_id : null,
+          onlydictWordStatus:
+            typeof inst.onlydict_word_status === "string" ? inst.onlydict_word_status : null,
+        };
+      }
+
+      // Step 3: New submission checks: version -> expiry -> unused
+      const instVersion = Number(inst.exercise_version ?? 1);
+      if (input.exerciseVersion !== instVersion) {
+        this.db.exec("ROLLBACK");
+        return {
+          ok: false,
+          statusCode: 409,
+          code: "VERSION_MISMATCH",
+          message: "Phiên bản bài tập đã thay đổi. Vui lòng thử bài tập mới.",
+        };
+      }
+
+      const expiresAtMs = Date.parse(String(inst.expires_at ?? ""));
+      if (!Number.isFinite(expiresAtMs) || nowMs > expiresAtMs) {
+        this.db.exec("ROLLBACK");
+        return {
+          ok: false,
+          statusCode: 410,
+          code: "EXERCISE_EXPIRED",
+          message: "Bài tập này đã hết hạn.",
+        };
+      }
+
+      if (inst.used_at !== null && inst.used_at !== undefined) {
+        this.db.exec("ROLLBACK");
+        return {
+          ok: false,
+          statusCode: 409,
+          code: "INSTANCE_ALREADY_CONSUMED",
+          message: "Bài tập này đã được nộp trước đó.",
+        };
+      }
+
+      const kind = (String(inst.kind ?? "cloze") as ExerciseKind) || "cloze";
+      const rawSurface = String(inst.surface ?? "post_video_recall");
+      const surface: ExerciseSurface =
+        rawSurface === "mid_video_check" ||
+        rawSurface === "post_video_recall" ||
+        rawSurface === "deep_practice"
+          ? rawSurface
+          : kind === "mid_video_check"
+            ? "mid_video_check"
+            : "post_video_recall";
+      const language: FocusLanguage = String(inst.language) === "zh" ? "zh" : "en";
+      const correctOptionId = String(inst.correct_option_id);
+      const targetWord = String(inst.target_word);
+      const fullSentence = String(inst.full_sentence);
+      const translationVi = typeof inst.translation_vi === "string" ? inst.translation_vi : null;
+
+      let correctOrder: string[] | undefined;
+      if (kind === "chunk_order" && typeof inst.answer_payload_json === "string") {
+        try {
+          const parsedPayload = JSON.parse(inst.answer_payload_json) as { correctOrder?: string[] };
+          if (Array.isArray(parsedPayload.correctOrder)) {
+            correctOrder = parsedPayload.correctOrder.map((x) => String(x));
+          }
+        } catch {
+          // Ignore malformed payload
+        }
+      }
+
+      const correct = input.skipped
+        ? false
+        : kind === "chunk_order" && correctOrder
+          ? Boolean(
+              normalizedOrder &&
+                normalizedOrder.length === correctOrder.length &&
+                normalizedOrder.every((id, idx) => id === correctOrder![idx]),
+            )
+          : input.selectedOptionId === correctOptionId;
+
+      // Update surface-separated & language-separated cooldown state
+      const curSurface = this.getSurfaceExerciseState(input.userId, surface, language);
+      let sConsecutiveSkips = 0;
+      let sCooldownVideos = 0;
+      let sCooldownUntil: string | null = null;
+      let sCompleted = curSurface.totalCompleted;
+      let sCorrect = curSurface.totalCorrect;
+      let sSkipped = curSurface.totalSkipped;
+      let nextMidVideoMutedUntil: string | null | undefined = undefined;
+
+      if (input.skipped) {
+        sConsecutiveSkips = curSurface.consecutiveSkips + 1;
+        if (surface === "mid_video_check") {
+          // 2 consecutive mid-video skips mute mid-video checks for this session (45m)
+          // without poisoning post_video_recall cooldown!
+          if (sConsecutiveSkips >= 2) {
+            sCooldownVideos = 8;
+            sCooldownUntil = new Date(nowMs + DEFAULT_MID_VIDEO_MUTE_MS).toISOString();
+            nextMidVideoMutedUntil = sCooldownUntil;
+          } else {
+            sCooldownVideos = 1;
+            sCooldownUntil = null;
+          }
+        } else if (sConsecutiveSkips >= 2) {
+          // Contract 4.3: 1 skip -> 6 videos; >= 2 consecutive skips -> 15 videos & 20 minutes
+          sCooldownVideos = 15;
+          sCooldownUntil = new Date(nowMs + 20 * 60_000).toISOString();
+        } else {
+          sCooldownVideos = 6;
+          sCooldownUntil = null;
+        }
+        sSkipped += 1;
+      } else {
+        sConsecutiveSkips = 0;
+        sCooldownVideos = 0;
+        sCooldownUntil = null;
+        sCompleted += 1;
+        if (correct) sCorrect += 1;
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO viewer_exercise_surface_state (
+             user_id, surface, language, consecutive_skips, cooldown_remaining_videos,
+             cooldown_until, videos_since_last, total_completed, total_correct, total_skipped, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+           ON CONFLICT(user_id, surface, language) DO UPDATE SET
+             consecutive_skips = excluded.consecutive_skips,
+             cooldown_remaining_videos = excluded.cooldown_remaining_videos,
+             cooldown_until = excluded.cooldown_until,
+             videos_since_last = 0,
+             total_completed = excluded.total_completed,
+             total_correct = excluded.total_correct,
+             total_skipped = excluded.total_skipped,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          input.userId,
+          surface,
+          language,
+          sConsecutiveSkips,
+          sCooldownVideos,
+          sCooldownUntil,
+          sCompleted,
+          sCorrect,
+          sSkipped,
+          nowIso,
+        );
+
+      // Update legacy viewer_exercise_state ONLY for post_video_recall so mid-video skips never poison post-video Cloze
+      let legacyCooldownVideos = sCooldownVideos;
+      let legacyConsecutiveSkips = sConsecutiveSkips;
+      if (surface === "post_video_recall") {
+        const curLegacy = this.getExerciseState(input.userId);
+        let nextConsecutiveSkips = 0;
+        let nextCooldownVideos = 0;
+        let nextCooldownUntil: string | null = null;
+        let nextCompleted = curLegacy.totalCompleted;
+        let nextCorrect = curLegacy.totalCorrect;
+        let nextSkipped = curLegacy.totalSkipped;
+        if (input.skipped) {
+          nextConsecutiveSkips = curLegacy.consecutiveSkips + 1;
+          if (nextConsecutiveSkips >= 2) {
+            nextCooldownVideos = 15;
+            nextCooldownUntil = new Date(nowMs + 20 * 60_000).toISOString();
+          } else {
+            nextCooldownVideos = 6;
+            nextCooldownUntil = null;
+          }
+          nextSkipped += 1;
+        } else {
+          nextCompleted += 1;
+          if (correct) nextCorrect += 1;
+        }
+        legacyCooldownVideos = nextCooldownVideos;
+        legacyConsecutiveSkips = nextConsecutiveSkips;
+        this.db
+          .prepare(
+            `INSERT INTO viewer_exercise_state (
+               user_id, consecutive_skips, cooldown_remaining_videos, cooldown_until,
+               videos_since_last_exercise, total_completed, total_correct, total_skipped, updated_at
+             ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
+             ON CONFLICT(user_id) DO UPDATE SET
+               consecutive_skips = excluded.consecutive_skips,
+               cooldown_remaining_videos = excluded.cooldown_remaining_videos,
+               cooldown_until = excluded.cooldown_until,
+               videos_since_last_exercise = 0,
+               total_completed = excluded.total_completed,
+               total_correct = excluded.total_correct,
+               total_skipped = excluded.total_skipped,
+               updated_at = excluded.updated_at`,
+          )
+          .run(
+            input.userId,
+            nextConsecutiveSkips,
+            nextCooldownVideos,
+            nextCooldownUntil,
+            nextCompleted,
+            nextCorrect,
+            nextSkipped,
+            nowIso,
+          );
+      }
+
+      // Mark instance consumed
+      this.db
+        .prepare(`UPDATE viewer_exercise_instances SET used_at = ? WHERE instance_id = ?`)
+        .run(nowIso, input.instanceId);
+
+      // Apply decoupled Focus + exerciseIntensity delta inside the SAME atomic transaction!
+      const impact = computeExerciseImpact({ surface, skipped: input.skipped, correct });
+      const focusOut = this.applyFocusDeltaInTransaction({
+        profile,
+        focusDelta: impact.focusDelta,
+        intensityDelta: impact.intensityDelta,
+        midVideoMutedUntil: nextMidVideoMutedUntil,
+        nowMs,
+        nowIso,
+      });
+
+      // Enqueue frozen outbox event atomically for answered attempts when linked to OnlyDict
+      const link = this.findExternalLinkByCanonicalUserId(ONLYDICT_PROVIDER, input.userId);
+      const frozenSubjectId = input.onlydictSubjectId ?? link?.subjectId ?? null;
+      const onlydictWordId =
+        typeof inst.onlydict_word_id === "string" ? inst.onlydict_word_id : null;
+      const onlydictWordStatus =
+        typeof inst.onlydict_word_status === "string" ? inst.onlydict_word_status : null;
+
+      let outboxEvent: OnlyDictOutboxEvent | null = null;
+      if (!input.skipped && frozenSubjectId) {
+        // Contract 2.1: A single correct MCQ sends a light review signal; NEVER auto-promotes unlearned/unsure -> learned!
+        const nextStatusForOnlyDict =
+          onlydictWordStatus === "learned" || onlydictWordStatus === "favorite"
+            ? onlydictWordStatus
+            : "unsure";
+        const eventId = `cloze:${input.submissionId}`;
+        const payload = {
+          deliveryProtocol: 1,
+          instanceId: input.instanceId,
+          submissionId: input.submissionId,
+          sourceVideoKey: String(inst.source_video_key),
+          language,
+          surface,
+          kind,
+          targetWord,
+          onlydictWordId,
+          nextStatusForOnlyDict,
+          correct,
+          activityDate: nowIso.slice(0, 10),
+        };
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO onlydict_sync_outbox (
+               event_id, onlydict_subject_id, canonical_user_id, kind,
+               exercise_version, payload_json, status, attempts, next_retry_at, created_at
+             ) VALUES (?, ?, ?, 'cloze_review', ?, ?, 'pending', 0, ?, ?)`,
+          )
+          .run(
+            eventId,
+            frozenSubjectId,
+            input.userId,
+            instVersion,
+            JSON.stringify(payload),
+            nowIso,
+            nowIso,
+          );
+        outboxEvent = {
+          eventId,
+          onlydictSubjectId: frozenSubjectId,
+          canonicalUserId: input.userId,
+          kind: "cloze_review",
+          exerciseVersion: instVersion,
+          payloadJson: JSON.stringify(payload),
+          status: "pending",
+          attempts: 0,
+          nextRetryAt: nowIso,
+          lastError: null,
+          createdAt: nowIso,
+          deliveredAt: null,
+        };
+      }
+
+      const explanationVi = input.skipped
+        ? surface === "mid_video_check"
+          ? sConsecutiveSkips >= 2
+            ? "Đã tạm tắt câu hỏi giữa video trong phiên này để bạn xem liền mạch."
+            : "Đã bỏ qua câu hỏi giữa video — tiếp tục xem nhé."
+          : legacyConsecutiveSkips >= 2
+            ? "Đã tạm dừng bài tập trong 15 video / 20 phút để bạn xem thoải mái."
+            : "Đã bỏ qua — tạm nghỉ bài tập trong 6 video tiếp theo."
+        : correct
+          ? kind === "chunk_order"
+            ? "Chuẩn xác! Bạn đã ghép đúng trật tự câu vừa nghe."
+            : `Chính xác! "${targetWord}" khớp hoàn hảo với ngữ cảnh câu vừa nghe.`
+          : kind === "chunk_order"
+            ? `Thứ tự đúng: "${fullSentence}". Nghe lại một lần để nhớ nhịp câu nhé!`
+            : `Đáp án đúng là "${targetWord}". Nghe lại câu để nhớ ngữ cảnh nhé!`;
+
+      const response: ExerciseAttemptResponse = {
+        ok: true,
+        idempotentReplay: false,
+        skipped: input.skipped,
+        correct,
+        selectedOptionId: input.skipped ? null : input.selectedOptionId,
+        correctOptionId,
+        ...(correctOrder ? { correctOrder } : {}),
+        correctWord: targetWord,
+        fullSentence,
+        translationVi,
+        explanationVi,
+        surface,
+        cooldownVideos: surface === "post_video_recall" ? legacyCooldownVideos : sCooldownVideos,
+        consecutiveSkips:
+          surface === "post_video_recall" ? legacyConsecutiveSkips : sConsecutiveSkips,
+        midVideoMuted: focusOut.midVideoMuted,
+        focusScore: focusOut.score,
+        focusZone: focusOut.zone,
+        exerciseIntensity: focusOut.exerciseIntensity,
+        outboxEnqueued: outboxEvent !== null,
+        outboxDelivered: false,
+      };
+
+      this.db
+        .prepare(
+          `INSERT INTO viewer_exercise_submissions (
+             submission_id, instance_id, user_id, payload_hash,
+             selected_option_id, skipped, correct, response_ms, response_json, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.submissionId,
+          input.instanceId,
+          input.userId,
+          payloadHash,
+          input.skipped ? null : input.selectedOptionId,
+          input.skipped ? 1 : 0,
+          correct ? 1 : 0,
+          Math.max(0, Math.trunc(input.responseMs)),
+          JSON.stringify(response),
+          nowIso,
+        );
+
+      this.db.exec("COMMIT");
+      return {
+        ok: true,
+        response,
+        outboxEvent,
+        onlydictWordId,
+        onlydictWordStatus,
+      };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback error
+      }
+      throw err;
+    }
+  }
+
+  getRecentExerciseSubmissions(
+    userId: string,
+    limit = 8,
+    options?: { language?: FocusLanguage | null; surface?: ExerciseSurface | null },
+  ): StoredExerciseSubmissionSummary[] {
+    const safeLimit = Math.max(1, Math.min(30, Math.trunc(limit)));
+    const clauses = ["s.user_id = ?"];
+    const args: Array<string | number> = [userId];
+    if (options?.language) {
+      clauses.push("i.language = ?");
+      args.push(options.language);
+    }
+    if (options?.surface) {
+      clauses.push("i.surface = ?");
+      args.push(options.surface);
+    }
+    args.push(safeLimit);
+    const rows = this.db
+      .prepare(
+        `SELECT s.submission_id, s.instance_id, s.skipped, s.correct, s.response_ms, s.created_at,
+                i.language, i.surface
+         FROM viewer_exercise_submissions s
+         LEFT JOIN viewer_exercise_instances i ON i.instance_id = s.instance_id
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY s.created_at DESC
+         LIMIT ?`,
+      )
+      .all(...args) as unknown as Array<{
+      submission_id: string;
+      instance_id: string;
+      skipped: number;
+      correct: number;
+      response_ms: number;
+      created_at: string;
+      language: string | null;
+      surface: string | null;
+    }>;
+    return rows.map((r) => ({
+      submissionId: String(r.submission_id),
+      instanceId: String(r.instance_id),
+      skipped: Number(r.skipped ?? 0) === 1,
+      correct: Number(r.correct ?? 0) === 1,
+      responseMs: Number(r.response_ms ?? 0),
+      createdAt: String(r.created_at),
+      language: r.language === "en" || r.language === "zh" ? r.language : null,
+      surface:
+        r.surface === "mid_video_check" ||
+        r.surface === "post_video_recall" ||
+        r.surface === "deep_practice"
+          ? r.surface
+          : null,
+    }));
   }
 }

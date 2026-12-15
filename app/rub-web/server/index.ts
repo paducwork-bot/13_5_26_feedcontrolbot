@@ -1,10 +1,21 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AbrCacheManager, DEFAULT_ABR_CACHE_MAX_GB, isEligibleForAbr } from "./abr.js";
-import { loadAuthAccountsFromEnv } from "./auth.js";
+import {
+  AbrCacheManager,
+  buildAbrCacheKeyForSource,
+  DEFAULT_ABR_CACHE_MAX_GB,
+  isEligibleForAbr,
+} from "./abr.js";
+import { loadAuthAccountsFromEnv, parseSsoMode } from "./auth.js";
 import { defaultLocalDictionaryDir, LocalDictionaryStore } from "./local-dictionary.js";
 import { resolveWarehouseFileAsync } from "./media.js";
+import {
+  DEFAULT_ONLYDICT_API_BASE_URL,
+  DEFAULT_ONLYDICT_PUBLIC_URL,
+} from "./onlydict-bridge.js";
+import { LearningShadowStore } from "./reco-learning.js";
+import { prepareRecommendationIndex } from "./reco.js";
 import { RecoStore } from "./reco-store.js";
 import { createServer } from "./server.js";
 import { defaultTaxonomyPath, TaxonomyLookup } from "./taxonomy.js";
@@ -88,11 +99,24 @@ const host = process.env.RUB_HOST || "127.0.0.1";
 const port = Number(process.env.RUB_PORT || 3220);
 const authAccounts = loadAuthAccountsFromEnv(process.env);
 const publicAppUrl = (process.env.PUBLIC_APP_URL || "").trim() || undefined;
+const ssoMode = parseSsoMode(process.env.RUB_SSO_MODE);
+const onlydictApiBaseUrl =
+  (process.env.ONLYDICT_API_BASE_URL || "").trim() || DEFAULT_ONLYDICT_API_BASE_URL;
+const onlydictPublicUrl =
+  (process.env.ONLYDICT_PUBLIC_URL || "").trim() || DEFAULT_ONLYDICT_PUBLIC_URL;
+const allowedLinkOrigins = (process.env.RUB_LINK_ALLOWED_ORIGINS || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+const linkCsrfSecret = (process.env.RUB_LINK_CSRF_SECRET || "").trim() || undefined;
+const appleTeamId = (process.env.APPLE_TEAM_ID || "").trim() || undefined;
+const appleBundleId = (process.env.APPLE_APP_BUNDLE_IDENTIFIER || "").trim() || undefined;
 
 const taxonomy = new TaxonomyLookup(defaultTaxonomyPath(repoRoot));
 const catalogMetaCachePath = path.join(path.dirname(recoDbPath), "catalog-meta-cache.json");
 const store = new WarehouseStore({ warehouseDir, taxonomy, metaCachePath: catalogMetaCachePath });
 const recoStore = new RecoStore(recoDbPath);
+const learningStore = new LearningShadowStore(warehouseDir);
 const abrCache = new AbrCacheManager({
   cacheDir: abrCacheDir,
   enabled: abrEnabled,
@@ -103,28 +127,55 @@ const localDict = localDictDir ? new LocalDictionaryStore(localDictDir) : null;
 const app = await createServer({
   store,
   recoStore,
+  learningStore,
   abrCache,
   localDict,
   staticDir,
   logger: true,
   accounts: authAccounts,
   publicAppUrl,
+  ssoMode,
+  onlydictApiBaseUrl,
+  onlydictPublicUrl,
+  allowedLinkOrigins,
+  linkCsrfSecret,
+  appleTeamId,
+  appleBundleId,
 });
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, async () => {
     await app.close();
     localDict?.close();
+    learningStore.close();
     recoStore.close();
     process.exit(0);
   });
 }
 
 const info = store.health();
+if (info.totalVideos > 0) {
+  const indexed = store.getAllIndexedVideos();
+  prepareRecommendationIndex(indexed);
+  if (abrCache.enabled) {
+    const validKeys = new Set<string>();
+    for (const entry of indexed) {
+      if (entry.videoAssetSha256) {
+        validKeys.add(buildAbrCacheKeyForSource(entry.videoAssetSha256, entry.video));
+      }
+    }
+    const pruned = abrCache.pruneStaleEntries(validKeys);
+    if (pruned.removedCount > 0) {
+      console.log(
+        `[rub-web] abr startup prune: removed ${pruned.removedCount} stale/orphan dir(s), freed ${(pruned.freedBytes / 1024 ** 3).toFixed(2)} GiB`,
+      );
+    }
+  }
+}
 await app.listen({ host, port });
 const abrStats = abrCache.getStats();
 console.log(
-  `[rub-web] listening on http://${host}:${port} (${info.totalVideos} playable warehouse videos, active default profile: ${recoStore.getActiveDefaultUserId()}, auth: ${authAccounts.length > 0 ? `${authAccounts.length} account(s)` : "disabled"}, abr: ${abrStats.enabled ? `${(abrStats.usedBytes / 1024 ** 3).toFixed(2)}/${(abrStats.maxBytes / 1024 ** 3).toFixed(0)} GiB (${abrStats.entryCount} cached)` : "off"}, localDict: ${localDictDir ?? "off"})`,
+  `[rub-web] listening on http://${host}:${port} (${info.totalVideos} playable warehouse videos, active default profile: ${recoStore.getActiveDefaultUserId()}, auth: ${authAccounts.length > 0 ? `${authAccounts.length} account(s)` : "disabled"}, sso: ${ssoMode} -> ${onlydictPublicUrl}, abr: ${abrStats.enabled ? `${(abrStats.usedBytes / 1024 ** 3).toFixed(2)}/${(abrStats.maxBytes / 1024 ** 3).toFixed(0)} GiB (${abrStats.entryCount} cached)` : "off"}, localDict: ${localDictDir ?? "off"})`,
 );
 
 // Gently warm the top 30 heavy catalog videos in background after boot so the opening feed starts in HLS ABR!
@@ -136,7 +187,7 @@ if (abrCache.enabled) {
         (entry) =>
           entry.videoAssetRelpath &&
           entry.videoAssetSha256 &&
-          !abrCache.hasReady(entry.videoAssetSha256) &&
+          !abrCache.hasReady(entry.videoAssetSha256, entry.video) &&
           isEligibleForAbr({
             sizeBytes: entry.video.videoSizeBytes ?? null,
             durationSec: entry.video.durationSec,

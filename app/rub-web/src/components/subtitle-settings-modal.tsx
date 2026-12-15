@@ -9,6 +9,7 @@ import {
   type SubtitleSettings,
   type SubtitleSettingsPatch,
 } from "../../shared/contracts";
+import { resolveSubtitleLineBackground } from "../lib/subtitle-position";
 
 function SettingsSwitch({
   checked,
@@ -170,7 +171,7 @@ export function SubtitleSettingsModal({
   const previewTranslation = useLiveSample
     ? activeSample?.translation ?? null
     : "Tại sao sự sống cuối cùng đều đi đến cái chết";
-  const previewBg = `rgba(0, 0, 0, ${settings.videoSubtitleBackgroundOpacity.toFixed(2)})`;
+  const previewBg = resolveSubtitleLineBackground(settings.videoSubtitleBackgroundOpacity);
   const hasPretranslatedTarget = availableTranslations.includes(selectedTargetValue);
 
   const modal = (
@@ -305,6 +306,16 @@ export function SubtitleSettingsModal({
           >
             Spoil sub
           </button>
+          <button
+            type="button"
+            className={`od-quick-chip ${settings.videoPauseAfterSubtitle ? "is-on" : ""}`}
+            aria-pressed={settings.videoPauseAfterSubtitle}
+            onClick={() =>
+              onUpdate({ videoPauseAfterSubtitle: !settings.videoPauseAfterSubtitle })
+            }
+          >
+            Dừng câu
+          </button>
         </div>
 
         <div className="od-settings-scroll">
@@ -426,7 +437,7 @@ export function SubtitleSettingsModal({
             />
             <SettingsToggleRow
               label="Hiện thanh điều khiển phụ đề"
-              description="Nút tua câu trước/sau, lặp lại câu, kéo vị trí & bật dừng câu"
+              description="Nút tua câu trước/sau, lặp lại câu, kéo vị trí & bật dừng câu (máy tính)"
               checked={settings.videoShowSubtitleControls}
               onChange={(videoShowSubtitleControls) => onUpdate({ videoShowSubtitleControls })}
             />
@@ -478,7 +489,11 @@ export function SubtitleSettingsModal({
             <label className="od-settings-row od-settings-range-row">
               <span className="od-settings-row-text">
                 <strong>Độ mờ nền phụ đề</strong>
-                <small>{Math.round(settings.videoSubtitleBackgroundOpacity * 100)}%</small>
+                <small>
+                  {settings.videoSubtitleBackgroundOpacity <= 0.02
+                    ? "0% · Chữ trắng viền đen (không nền)"
+                    : `${Math.round(settings.videoSubtitleBackgroundOpacity * 100)}% · Nền xám mờ + viền đen`}
+                </small>
               </span>
               <input
                 type="range"
@@ -499,7 +514,9 @@ export function SubtitleSettingsModal({
             <label className="od-settings-row od-settings-range-row">
               <span className="od-settings-row-text">
                 <strong>Vị trí dọc phụ đề</strong>
-                <small>{Math.round(settings.videoSubtitlePosition)}%</small>
+                <small>
+                  {Math.round(settings.videoSubtitlePosition)}% · Nhấn giữ vào phụ đề để kéo lên/xuống
+                </small>
               </span>
               <input
                 type="range"

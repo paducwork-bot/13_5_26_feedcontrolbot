@@ -1,10 +1,13 @@
 import type {
   CognitiveTier,
   Gender,
+  LearningMode,
   ProfileAffinityItem,
   ProfileTastePrefs,
   RecoPhase,
+  RecoSlotType,
   TimeBucket,
+  VideoArchetype,
 } from "../shared/contracts.js";
 import type { IndexedVideo } from "./warehouse.js";
 
@@ -91,11 +94,336 @@ export const COGNITIVE_TIER_SHORT_VI: Record<CognitiveTier, string> = {
 
 export const PHASE_LABELS_VI: Record<RecoPhase, string> = {
   cold_start: "Khởi động lạnh · Dò gu",
-  balanced: "Nhịp cân bằng",
-  relief_needed: "Xả não đổi vị (Mỏi nhận thức)",
+  balanced: "Nhịp học cân bằng (i+1)",
+  relief_needed: "Vi-nghỉ hồi phục tập trung (ART)",
   mood_pivot: "Đổi mood tự động (Lướt nhanh gu cũ)",
-  focus_flow: "Đang vào guồng tập trung (Flow)",
+  focus_flow: "Đang vào guồng học sâu (Flow)",
+  hedonic_drift: "Cân bằng Dopamine · Cầu nối động lực",
+  study_aversion: "Giảm tải tức thì · Xả não → Học nhẹ",
+  confidence_boost: "Lấy lại đà tự tin (i-0.5..i)",
 };
+
+export const PHASE_SCIENCE_NOTES_VI: Record<RecoPhase, string> = {
+  cold_start:
+    "Kết hợp nhịp sinh học theo khung giờ và hồ sơ trình độ ban đầu; giảm dần ưu tiên tĩnh khi có hành vi thật.",
+  balanced:
+    "Krashen (i+1) + Sweller CLT: luân phiên video học đúng trình độ và học lồng giải trí để tối ưu dung lượng trí nhớ làm việc.",
+  relief_needed:
+    "Attention Restoration Theory (Kaplan 1995) & Micro-Breaks (Albulescu et al. 2022): 1–2 clip xả não ngắn giải phóng mỏi chú ý mà không đánh mất trạng thái học.",
+  mood_pivot:
+    "Tín hiệu lướt nhanh qua gu quen thuộc cho thấy đổi nhu cầu tức thời; AI xoay hướng nhanh thay vì lặp nội dung gây chán.",
+  focus_flow:
+    "Flow Theory (Csikszentmihalyi 1990) + Krashen (i+1): giữ mạch tập trung không bị ngắt quãng và mở rộng dần sang video dài luyện nghe sâu.",
+  hedonic_drift:
+    "Hedonic Adaptation + Self-Determination Theory (Deci & Ryan 2000): lướt nhiều clip giải trí làm bão hòa dopamine; chèn 1 clip động lực (tôn trọng tự chủ, nghỉ 8 slide nếu bỏ qua) rồi chuyển qua học lồng giải trí.",
+  study_aversion:
+    "Cognitive Load Theory (Sweller) + Reward Prediction Error (Schultz 1997): bỏ qua liên tiếp video học báo hiệu quá tải; chèn vi-nghỉ ngắn (m_relief=0) rồi bắc cầu bằng giải trí có phụ đề ngoại ngữ.",
+  confidence_boost:
+    "Flow Challenge–Skill Balance + Krashen Affective Filter: hạ mục tiêu từ vựng tạm thời (-0.8 bậc, tối đa 5 slide) để tái tạo cảm giác làm chủ (SDT Competence).",
+};
+
+const MOTIVATION_PRIMARY_TOPICS = new Set([
+  "lifestyle-motivation",
+  "growth-personal-development",
+  "career-time-management",
+  "career-career-advice",
+  "career-productivity",
+  "education-study-methods",
+  "psychology-self-understanding",
+]);
+
+const PURE_RELIEF_PRIMARY_TOPICS = new Set([
+  "entertainment-dance",
+  "entertainment-music-performance",
+  "entertainment-music",
+  "health-sleep",
+  "pets-cats",
+  "pets-dogs",
+]);
+
+const PURE_STUDY_PRIMARY_TOPICS = new Set([
+  "knowledge-explainers",
+  "knowledge-books",
+  "technology-ai-tools",
+  "technology-ai-news",
+  "technology-ai-tutorials",
+  "technology-gadgets",
+  "business-business-strategy",
+  "culture-history",
+  "psychology-general",
+  "finance-personal",
+]);
+
+const PURE_STUDY_BIG_TOPICS = new Set([
+  "education",
+  "science",
+  "technology",
+  "finance",
+  "business",
+  "career",
+  "news",
+]);
+
+const TARGET_STUDY_LANGS = new Set(["en", "zh"]);
+
+const TRANSFORMATION_PHRASES = [
+  "biến hình",
+  "bien hinh",
+  "glow up",
+  "glow-up",
+  "cosplay",
+  "transformation",
+  "outfit transition",
+  "makeup transition",
+  "before after",
+  "before/after",
+  "变装",
+  "换装",
+  "蜕变",
+  "改造",
+];
+
+const DANCE_PHRASES = ["nhảy", "nhay", "dance", "choreography", "跳舞", "舞蹈"];
+
+export interface ReliefFlavor {
+  isDance: boolean;
+  isTransformation: boolean;
+  isUniversalBaseline: boolean;
+}
+
+export function detectReliefFlavor(entry: IndexedVideo): ReliefFlavor {
+  const v = entry.video;
+  const primary = (v.primaryTopic ?? "").toLowerCase();
+  const big = (v.bigTopic ?? "").toLowerCase();
+  const haystack = `${v.title} ${v.summaryVi ?? ""} ${v.labels.join(" ")}`.toLowerCase();
+
+  const isDance =
+    primary === "entertainment-dance" ||
+    DANCE_PHRASES.some((phrase) => haystack.includes(phrase));
+
+  const isTransformation =
+    TRANSFORMATION_PHRASES.some((phrase) => haystack.includes(phrase)) ||
+    /\btransition\b/.test(haystack);
+
+  const isUniversalBaseline =
+    isDance ||
+    isTransformation ||
+    primary === "entertainment-comedy" ||
+    primary === "entertainment-skits" ||
+    primary === "entertainment-music-performance" ||
+    primary === "entertainment-music" ||
+    primary.startsWith("pets-") ||
+    big === "pets";
+
+  return { isDance, isTransformation, isUniversalBaseline };
+}
+
+/**
+ * 3-Tier Personalized Relaxation Prior:
+ * 1) Universal minimal baseline (dance, biến hình / transformation, light comedy, pets, music)
+ * 2) Soft gender-calibrated relaxation prior that decays strictly by relief-video exposures
+ *    (so heavy study history never erases cold-start relief guidance, while personal relief
+ *    behavior quickly takes full ownership).
+ */
+export function scoreReliefCandidatePrior(params: {
+  entry: IndexedVideo;
+  psych: VideoPsychologyProfile;
+  gender: Gender;
+  reliefExposureCount: number;
+}): number {
+  const { entry, psych, gender, reliefExposureCount } = params;
+  if (psych.cognitiveTier === "high") return 0;
+
+  const v = entry.video;
+  const primary = (v.primaryTopic ?? "").toLowerCase();
+  const big = (v.bigTopic ?? "").toLowerCase();
+  const flavor = detectReliefFlavor(entry);
+  const priorDecay = Math.exp(-Math.max(0, reliefExposureCount) / 10);
+
+  // Layer 1: Universal minimal common ground (dance & biến hình / transformation stay gentle floor)
+  let universal = 0;
+  if (flavor.isDance || flavor.isTransformation) {
+    universal = 0.13;
+  } else if (flavor.isUniversalBaseline) {
+    universal = 0.08;
+  }
+  const universalFactor = 0.3 + 0.7 * priorDecay;
+
+  const isSports = big === "sports" || primary.startsWith("sports-");
+  const isAuto = big === "auto" || primary.startsWith("auto-");
+  const isGaming = big === "gaming" || primary.startsWith("gaming-");
+  const isBeautyOrFashion =
+    big === "beauty" || primary.startsWith("beauty-") || primary.startsWith("fashion-");
+  const isPets = big === "pets" || primary.startsWith("pets-");
+  const isLifestyleOrTravel =
+    big === "lifestyle" ||
+    big === "travel" ||
+    primary.startsWith("lifestyle-") ||
+    primary.startsWith("travel-");
+
+  // Layer 2: Soft gender-calibrated relief prior (decays cleanly as personal relief history grows)
+  let genderBonus = 0;
+  if (gender === "male") {
+    if (flavor.isDance || flavor.isTransformation) {
+      genderBonus = 0.09;
+    } else if (
+      isSports ||
+      isAuto ||
+      isGaming ||
+      primary === "entertainment-comedy" ||
+      primary === "entertainment-skits"
+    ) {
+      genderBonus = 0.11;
+    } else if (primary === "technology-gadgets" || primary === "food-street-food") {
+      genderBonus = 0.05;
+    }
+  } else if (gender === "female") {
+    if (flavor.isDance || flavor.isTransformation || isBeautyOrFashion) {
+      genderBonus = 0.11;
+    } else if (
+      isPets ||
+      primary === "food-desserts" ||
+      primary === "food-coffee" ||
+      primary === "food-street-food" ||
+      isLifestyleOrTravel
+    ) {
+      genderBonus = 0.09;
+    } else if (primary === "entertainment-comedy" || primary === "entertainment-music-performance") {
+      genderBonus = 0.05;
+    }
+  } else if (flavor.isUniversalBaseline || big === "food" || primary.startsWith("food-") || isLifestyleOrTravel) {
+    genderBonus = 0.06;
+  }
+
+  return Number(clamp(universal * universalFactor + genderBonus * priorDecay, 0, 0.24).toFixed(4));
+}
+
+/**
+ * Contract 5.1: Classify every video into one of the content VideoArchetype roles
+ * strictly separated from RecoSlotType.
+ */
+export function classifyVideoArchetype(
+  entry: IndexedVideo,
+  psych?: VideoPsychologyProfile,
+  profiledLanguage?: "en" | "zh" | null,
+): Exclude<VideoArchetype, "micro_exercise"> {
+  const v = entry.video;
+  const primary = (v.primaryTopic ?? "").toLowerCase();
+  const big = (v.bigTopic ?? "").toLowerCase();
+  const audio = (entry.audioType ?? "").toLowerCase();
+  const p = psych ?? profileVideoPsychology(entry);
+  const lang = (profiledLanguage ?? v.videoLanguage ?? "").toLowerCase().slice(0, 2);
+  const dur = v.durationSec ?? 0;
+  const flavor = detectReliefFlavor(entry);
+
+  // 1. Motivation Bridge: concise mindset, growth, discipline, study-methods
+  if (MOTIVATION_PRIMARY_TOPICS.has(primary) || big === "growth") {
+    return "motivation_bridge";
+  }
+
+  // 2. Pure Relief: dance, transformation/biến hình (non-spoken or short visual), pure music, ambient, pets, sleep
+  if (
+    PURE_RELIEF_PRIMARY_TOPICS.has(primary) ||
+    primary.startsWith("pets-") ||
+    big === "pets" ||
+    audio === "music_only" ||
+    audio === "music" ||
+    audio === "ambient_only" ||
+    audio === "ambient" ||
+    audio === "silent" ||
+    audio === "no_audio" ||
+    (flavor.isTransformation && dur <= 60 && (!TARGET_STUDY_LANGS.has(lang) || !v.hasTranscript))
+  ) {
+    return "pure_relief";
+  }
+
+  // 3. Pure Study: explicit education/explainer/tech/science/finance, high cognitive load,
+  //    or long-form (>= 180s) spoken target-language immersion
+  if (
+    primary.startsWith("education-") ||
+    PURE_STUDY_PRIMARY_TOPICS.has(primary) ||
+    PURE_STUDY_BIG_TOPICS.has(big) ||
+    p.cognitiveTier === "high" ||
+    (TARGET_STUDY_LANGS.has(lang) && v.hasTranscript && dur >= 180)
+  ) {
+    return "pure_study";
+  }
+
+  // 4. Stealth Learning: spoken EN/ZH comedy, skits, vlogs, travel, movies, food, lifestyle
+  if (TARGET_STUDY_LANGS.has(lang) && v.hasTranscript && (audio === "speech" || audio === "speech_with_music" || !audio)) {
+    return "stealth_learning";
+  }
+
+  // 5. Low-load non-target entertainment/skits/comedy/beauty/sports -> pure_relief
+  if (p.cognitiveTier === "low" || big === "entertainment" || big === "gaming" || big === "beauty") {
+    return "pure_relief";
+  }
+
+  return "stealth_learning";
+}
+
+/**
+ * Contract 5.2: Base learning weight lambda(learningMode, phase), modulated slightly by learnVsFun.
+ * Driven dynamically by Always-On Auto-Shift across chill | balanced | focus.
+ */
+export function resolveLambdaModePhase(
+  mode: LearningMode,
+  phase: RecoPhase,
+  learnVsFun = 0,
+): number {
+  const table: Record<LearningMode, Record<RecoPhase, number>> = {
+    chill: {
+      cold_start: 0.14,
+      balanced: 0.16,
+      focus_flow: 0.24,
+      confidence_boost: 0.2,
+      hedonic_drift: 0.18,
+      relief_needed: 0.1,
+      study_aversion: 0.1,
+      mood_pivot: 0.1,
+    },
+    balanced: {
+      cold_start: 0.36,
+      balanced: 0.42,
+      focus_flow: 0.54,
+      confidence_boost: 0.46,
+      hedonic_drift: 0.28,
+      relief_needed: 0.22,
+      study_aversion: 0.22,
+      mood_pivot: 0.2,
+    },
+    focus: {
+      cold_start: 0.52,
+      balanced: 0.58,
+      focus_flow: 0.68,
+      confidence_boost: 0.58,
+      hedonic_drift: 0.42,
+      relief_needed: 0.34,
+      study_aversion: 0.32,
+      mood_pivot: 0.3,
+    },
+  };
+  const modeTable = table[mode] ?? table.balanced;
+  const base = modeTable[phase] ?? 0.38;
+  const sliderDelta = clamp(learnVsFun, -1, 1) * 0.08;
+  return Number(clamp(base + sliderDelta, 0.06, 0.76).toFixed(3));
+}
+
+/**
+ * Contract 5.2: Slot multiplier m_slot.
+ * Guarantees m_relief = 0.0 so relief clips are NEVER penalized by langMatch / learningUtility.
+ */
+export function resolveSlotLearningMultiplier(
+  slot: RecoSlotType,
+  targetArchetype: VideoArchetype | null,
+): number {
+  if (slot === "relief" || targetArchetype === "pure_relief") return 0.0;
+  if (targetArchetype === "motivation_bridge") return 0.25;
+  if (targetArchetype === "stealth_learning") return 0.72;
+  if (slot === "explore") return 0.68;
+  if (slot === "fresh") return 0.72;
+  return 1.0;
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
@@ -404,7 +732,7 @@ export interface DemographicContext {
 export function buildDemographicContext(params: {
   birthDate: string | null;
   gender: Gender;
-  tastePrefs: ProfileTastePrefs;
+  tastePrefs: Pick<ProfileTastePrefs, "learnVsFun" | "energyLevel">;
   eventCount: number;
   nowMs?: number;
 }): DemographicContext {

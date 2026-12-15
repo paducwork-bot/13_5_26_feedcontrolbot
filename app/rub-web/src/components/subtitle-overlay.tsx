@@ -2,7 +2,6 @@ import {
   ChevronsLeft,
   ChevronsRight,
   Eye,
-  EyeOff,
   MoveVertical,
   RotateCcw,
 } from "lucide-react";
@@ -25,6 +24,12 @@ import {
   type SubtitleTimelineResponse,
 } from "../../shared/contracts";
 import { api } from "../lib/api";
+import {
+  computeSubtitleDragPosition,
+  resolvePendingDragIntent,
+  resolveSubtitleLineBackground,
+  SUBTITLE_LONG_PRESS_DELAY_MS,
+} from "../lib/subtitle-position";
 import {
   findActiveCueIndex,
   findCueWordGloss,
@@ -55,6 +60,45 @@ export interface SubtitleOverlayProps {
   onSubtitleInteraction?: (kind: "lookup" | "seek_back" | "seek_forward") => void;
 }
 
+interface LongPressDragState {
+  phase: "idle" | "pending" | "dragging";
+  mode: "none" | "touch" | "pointer";
+  id: number | null;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  anchorX: number;
+  anchorY: number;
+  startPos: number;
+  latestPos: number;
+  posScale: number;
+  rotated90: boolean;
+  containerWidth: number;
+  containerHeight: number;
+  timerId: number | null;
+  cleanupListeners: (() => void) | null;
+}
+
+function readDragMetrics(container: HTMLElement, landscapeFullscreen: boolean) {
+  const rect = container.getBoundingClientRect();
+  const rawScale = window.getComputedStyle(container).getPropertyValue("--od-pos-scale").trim();
+  const parsedScale = Number.parseFloat(rawScale);
+  const posScale =
+    Number.isFinite(parsedScale) && parsedScale > 0 && parsedScale <= 1 ? parsedScale : 0.64;
+  const rotated90 =
+    landscapeFullscreen &&
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(orientation: portrait)").matches;
+  return {
+    containerWidth: rect.width,
+    containerHeight: rect.height,
+    posScale,
+    rotated90,
+  };
+}
+
 export function SubtitleOverlay({
   videoRef,
   timeline,
@@ -72,11 +116,13 @@ export function SubtitleOverlay({
   onSubtitleInteraction,
 }: SubtitleOverlayProps) {
   const overlayRef = useRef<HTMLDivElement>(null);
+  const [cueStackEl, setCueStackEl] = useState<HTMLDivElement | null>(null);
   const [activeCueIndex, setActiveCueIndex] = useState(-1);
   const [autoPausedCueId, setAutoPausedCueId] = useState<string | null>(null);
   const [spoilerRevealedCueId, setSpoilerRevealedCueId] = useState<string | null>(null);
   const [isDraggingPos, setIsDraggingPos] = useState(false);
   const [dragPosition, setDragPosition] = useState<number | null>(null);
+  const [dragCueSnapshot, setDragCueSnapshot] = useState<SubtitleCue | null>(null);
   const [lookup, setLookup] = useState<ActiveLookupState | null>(null);
 
   const hoverPausedRef = useRef(false);
@@ -89,16 +135,44 @@ export function SubtitleOverlay({
   const activeCueIndexRef = useRef(-1);
   activeCueIndexRef.current = activeCueIndex;
   const lastWarmBucketRef = useRef(-1);
+  const suppressClickUntilRef = useRef(0);
+  const longPressRef = useRef<LongPressDragState>({
+    phase: "idle",
+    mode: "none",
+    id: null,
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastY: 0,
+    anchorX: 0,
+    anchorY: 0,
+    startPos: 20,
+    latestPos: 20,
+    posScale: 0.64,
+    rotated90: false,
+    containerWidth: 0,
+    containerHeight: 0,
+    timerId: null,
+    cleanupListeners: null,
+  });
 
   const onActiveCueChangeRef = useRef(onActiveCueChange);
   onActiveCueChangeRef.current = onActiveCueChange;
   const onWarmWindowRef = useRef(onWarmWindow);
   onWarmWindowRef.current = onWarmWindow;
+  const onUpdateSettingsRef = useRef(onUpdateSettings);
+  onUpdateSettingsRef.current = onUpdateSettings;
+  const landscapeFullscreenRef = useRef(landscapeFullscreen);
+  landscapeFullscreenRef.current = landscapeFullscreen;
 
   const targetLang = resolveVideoTargetLanguage(settings);
   const cues = timeline?.cues ?? [];
   const activeCue = activeCueIndex >= 0 ? (cues[activeCueIndex] ?? null) : null;
+  const activeCueRef = useRef<SubtitleCue | null>(null);
+  activeCueRef.current = activeCue;
   const effectivePosition = dragPosition ?? settings.videoSubtitlePosition;
+  const effectivePositionRef = useRef(effectivePosition);
+  effectivePositionRef.current = effectivePosition;
 
   const clearHoverCloseTimer = useCallback(() => {
     if (hoverCloseTimerRef.current !== null) {
@@ -123,18 +197,276 @@ export function SubtitleOverlay({
     lookupReqVersionRef.current += 1;
     setLookup(null);
   }, [clearHoverCloseTimer]);
+  const closeLookupRef = useRef(closeLookup);
+  closeLookupRef.current = closeLookup;
+
+  const shouldSuppressClick = useCallback(() => performance.now() < suppressClickUntilRef.current, []);
+
+  const cancelOrFinishLongPressDrag = useCallback((commit: boolean) => {
+    const st = longPressRef.current;
+    if (st.timerId !== null) {
+      window.clearTimeout(st.timerId);
+      st.timerId = null;
+    }
+    if (st.cleanupListeners) {
+      st.cleanupListeners();
+      st.cleanupListeners = null;
+    }
+    const wasDragging = st.phase === "dragging";
+    const startPos = st.startPos;
+    const finalPos = st.latestPos;
+    st.phase = "idle";
+    st.mode = "none";
+    st.id = null;
+
+    if (wasDragging) {
+      suppressClickUntilRef.current = performance.now() + 450;
+      setIsDraggingPos(false);
+      setDragPosition(null);
+      setDragCueSnapshot(null);
+      if (commit && finalPos !== startPos) {
+        onUpdateSettingsRef.current({ videoSubtitlePosition: finalPos });
+      }
+    }
+  }, []);
+
+  const armLongPressDrag = useCallback(
+    (options?: { fromStart?: boolean }) => {
+      const st = longPressRef.current;
+      if (st.timerId !== null) {
+        window.clearTimeout(st.timerId);
+        st.timerId = null;
+      }
+      if (st.phase !== "pending") return;
+      const container = overlayRef.current;
+      if (!container) {
+        cancelOrFinishLongPressDrag(false);
+        return;
+      }
+
+      const metrics = readDragMetrics(container, landscapeFullscreenRef.current);
+      const startPos = effectivePositionRef.current;
+      st.phase = "dragging";
+      st.anchorX = options?.fromStart ? st.startX : st.lastX;
+      st.anchorY = options?.fromStart ? st.startY : st.lastY;
+      st.startPos = startPos;
+      st.posScale = metrics.posScale;
+      st.rotated90 = metrics.rotated90;
+      st.containerWidth = metrics.containerWidth;
+      st.containerHeight = metrics.containerHeight;
+
+      const initialPos = options?.fromStart
+        ? computeSubtitleDragPosition({
+            startPos,
+            startClientX: st.anchorX,
+            startClientY: st.anchorY,
+            clientX: st.lastX,
+            clientY: st.lastY,
+            containerWidth: st.containerWidth,
+            containerHeight: st.containerHeight,
+            posScale: st.posScale,
+            rotated90: st.rotated90,
+          })
+        : startPos;
+      st.latestPos = initialPos;
+
+      closeLookupRef.current();
+      setDragCueSnapshot(activeCueRef.current);
+      setIsDraggingPos(true);
+      setDragPosition(initialPos);
+
+      if (typeof window !== "undefined") {
+        try {
+          window.getSelection()?.removeAllRanges();
+        } catch {
+          // Ignore selection clearing failures
+        }
+      }
+
+      if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+        try {
+          navigator.vibrate(12);
+        } catch {
+          // Ignore unsupported vibration
+        }
+      }
+    },
+    [cancelOrFinishLongPressDrag],
+  );
 
   // Reset transient state when video or timeline changes
   useEffect(() => {
+    cancelOrFinishLongPressDrag(false);
     setActiveCueIndex(-1);
     setAutoPausedCueId(null);
     setSpoilerRevealedCueId(null);
+    setDragCueSnapshot(null);
     setLookup(null);
     hoverPausedRef.current = false;
     lastTimeRef.current = undefined;
     lastCueRef.current = null;
     lastWarmBucketRef.current = -1;
-  }, [timeline?.videoKey, timeline?.trackIndex, timeline?.targetLanguage]);
+  }, [cancelOrFinishLongPressDrag, timeline?.videoKey, timeline?.trackIndex, timeline?.targetLanguage]);
+
+  // Direct non-passive touchmove guard on `.od-cue-stack` itself (which has pointer-events: auto)
+  // so iOS Safari / WKWebView registers the hit-tested subtitle box as non-fast-scrollable before touchstart.
+  useEffect(() => {
+    if (!cueStackEl) return;
+    const lockCueStackTouchMove = (event: TouchEvent) => {
+      if (longPressRef.current.mode === "touch" && longPressRef.current.phase !== "idle") {
+        event.preventDefault();
+      }
+    };
+    cueStackEl.addEventListener("touchmove", lockCueStackTouchMove, { passive: false });
+    return () => cueStackEl.removeEventListener("touchmove", lockCueStackTouchMove);
+  }, [cueStackEl]);
+
+  // Native touch press-and-hold / vertical drag on `.od-cue-stack`:
+  // - `.od-cue-stack` uses `touch-action: none` AND we preventDefault on touchmove from the
+  //   very first move so iOS Safari / WKWebView UIScrollView NEVER hijacks subtitle drags into feed scrolling.
+  // - Quick taps (<10px, <220ms) still trigger normal `click` for word lookup / spoiler reveal.
+  useEffect(() => {
+    const overlay = overlayRef.current;
+    if (!overlay) return;
+
+    const onOverlayTouchMove = (event: TouchEvent) => {
+      if (longPressRef.current.phase !== "idle" && longPressRef.current.mode === "touch") {
+        event.preventDefault();
+      }
+    };
+
+    const onOverlayTouchStart = (event: TouchEvent) => {
+      if (event.touches.length !== 1) {
+        cancelOrFinishLongPressDrag(longPressRef.current.phase === "dragging");
+        return;
+      }
+      const targetEl =
+        event.target instanceof Element
+          ? event.target
+          : event.target instanceof Node
+            ? event.target.parentElement
+            : null;
+      if (!targetEl || !targetEl.closest(".od-cue-stack")) return;
+      const touch = event.touches[0];
+      if (!touch) return;
+
+      event.stopPropagation();
+      cancelOrFinishLongPressDrag(false);
+
+      const st = longPressRef.current;
+      const rotated90 =
+        landscapeFullscreenRef.current &&
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(orientation: portrait)").matches;
+      st.phase = "pending";
+      st.mode = "touch";
+      st.id = touch.identifier;
+      st.startX = touch.clientX;
+      st.startY = touch.clientY;
+      st.lastX = touch.clientX;
+      st.lastY = touch.clientY;
+      st.rotated90 = rotated90;
+
+      const targetNode: EventTarget = event.target ?? overlay;
+
+      const findTrackedTouch = (list: TouchList): Touch | null => {
+        for (let i = 0; i < list.length; i += 1) {
+          const item = list.item(i);
+          if (item && item.identifier === st.id) return item;
+        }
+        return null;
+      };
+
+      const onMove = (moveEv: TouchEvent) => {
+        if (st.mode !== "touch") return;
+        if (moveEv.touches.length > 1) {
+          cancelOrFinishLongPressDrag(st.phase === "dragging");
+          return;
+        }
+        const tracked = findTrackedTouch(moveEv.touches);
+        if (!tracked) return;
+
+        // Always prevent vertical feed scrolling for touches that originated inside the subtitle box
+        moveEv.preventDefault();
+        moveEv.stopPropagation();
+
+        st.lastX = tracked.clientX;
+        st.lastY = tracked.clientY;
+
+        if (st.phase === "pending") {
+          const intent = resolvePendingDragIntent({
+            startX: st.startX,
+            startY: st.startY,
+            clientX: tracked.clientX,
+            clientY: tracked.clientY,
+            mode: "touch",
+            rotated90: st.rotated90,
+          });
+          if (intent === "arm") {
+            armLongPressDrag({ fromStart: true });
+          } else if (intent === "cancel") {
+            cancelOrFinishLongPressDrag(false);
+          }
+          return;
+        }
+
+        if (st.phase === "dragging") {
+          const nextPos = computeSubtitleDragPosition({
+            startPos: st.startPos,
+            startClientX: st.anchorX,
+            startClientY: st.anchorY,
+            clientX: tracked.clientX,
+            clientY: tracked.clientY,
+            containerWidth: st.containerWidth,
+            containerHeight: st.containerHeight,
+            posScale: st.posScale,
+            rotated90: st.rotated90,
+          });
+          if (nextPos !== st.latestPos) {
+            st.latestPos = nextPos;
+            setDragPosition(nextPos);
+          }
+        }
+      };
+
+      const onEnd = (endEv: TouchEvent) => {
+        if (st.mode !== "touch") return;
+        if (!findTrackedTouch(endEv.changedTouches)) return;
+        const wasDragging = st.phase === "dragging";
+        if (wasDragging) {
+          endEv.preventDefault();
+          endEv.stopPropagation();
+        }
+        cancelOrFinishLongPressDrag(wasDragging);
+      };
+
+      const onCancel = () => {
+        if (st.mode !== "touch") return;
+        cancelOrFinishLongPressDrag(st.phase === "dragging");
+      };
+
+      targetNode.addEventListener("touchmove", onMove as EventListener, { passive: false });
+      targetNode.addEventListener("touchend", onEnd as EventListener, { passive: false });
+      targetNode.addEventListener("touchcancel", onCancel as EventListener);
+      st.cleanupListeners = () => {
+        targetNode.removeEventListener("touchmove", onMove as EventListener);
+        targetNode.removeEventListener("touchend", onEnd as EventListener);
+        targetNode.removeEventListener("touchcancel", onCancel as EventListener);
+      };
+
+      st.timerId = window.setTimeout(() => armLongPressDrag(), SUBTITLE_LONG_PRESS_DELAY_MS);
+    };
+
+    overlay.addEventListener("touchstart", onOverlayTouchStart, { passive: true });
+    overlay.addEventListener("touchmove", onOverlayTouchMove, { passive: false });
+
+    return () => {
+      overlay.removeEventListener("touchstart", onOverlayTouchStart);
+      overlay.removeEventListener("touchmove", onOverlayTouchMove);
+      cancelOrFinishLongPressDrag(false);
+    };
+  }, [active, armLongPressDrag, cancelOrFinishLongPressDrag, settings.enableVideoLearning]);
 
   // Reset spoiler tap reveal whenever cue changes
   useEffect(() => {
@@ -314,16 +646,26 @@ export function SubtitleOverlay({
       // Ignore synthetic events
     }
 
-    const rect = container.getBoundingClientRect();
-    const usableHeight = Math.max(120, rect.height * 0.68);
+    const metrics = readDragMetrics(container, landscapeFullscreen);
+    const startX = event.clientX;
     const startY = event.clientY;
     const startPos = effectivePosition;
     let latestPos = startPos;
+    setDragCueSnapshot(activeCue);
     setIsDraggingPos(true);
 
     const onMove = (moveEv: PointerEvent) => {
-      const dy = startY - moveEv.clientY; // Upward drag increases bottom position %
-      latestPos = Math.round(Math.max(0, Math.min(100, startPos + (dy / usableHeight) * 100)));
+      latestPos = computeSubtitleDragPosition({
+        startPos,
+        startClientX: startX,
+        startClientY: startY,
+        clientX: moveEv.clientX,
+        clientY: moveEv.clientY,
+        containerWidth: metrics.containerWidth,
+        containerHeight: metrics.containerHeight,
+        posScale: metrics.posScale,
+        rotated90: metrics.rotated90,
+      });
       setDragPosition(latestPos);
     };
 
@@ -341,13 +683,97 @@ export function SubtitleOverlay({
       }
       setIsDraggingPos(false);
       setDragPosition(null);
-      onUpdateSettings({ videoSubtitlePosition: latestPos });
+      setDragCueSnapshot(null);
+      if (latestPos !== startPos) {
+        onUpdateSettings({ videoSubtitlePosition: latestPos });
+      }
     };
 
     window.addEventListener("pointermove", onMove, true);
     window.addEventListener("pointerup", onEnd, true);
     window.addEventListener("pointercancel", onEnd, true);
     btn.addEventListener("lostpointercapture", onEnd);
+  };
+
+  const handleCueStackPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    event.stopPropagation();
+    // Touch pointers are handled via native touch events so iOS WebKit scroll locking is reliable
+    if (event.pointerType === "touch" || event.button > 0) return;
+    cancelOrFinishLongPressDrag(false);
+
+    const st = longPressRef.current;
+    const rotated90 =
+      landscapeFullscreenRef.current &&
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(orientation: portrait)").matches;
+    st.phase = "pending";
+    st.mode = "pointer";
+    st.id = event.pointerId;
+    st.startX = event.clientX;
+    st.startY = event.clientY;
+    st.lastX = event.clientX;
+    st.lastY = event.clientY;
+    st.rotated90 = rotated90;
+
+    const onMove = (moveEv: PointerEvent) => {
+      if (st.mode !== "pointer" || moveEv.pointerId !== st.id) return;
+      st.lastX = moveEv.clientX;
+      st.lastY = moveEv.clientY;
+
+      if (st.phase === "pending") {
+        const intent = resolvePendingDragIntent({
+          startX: st.startX,
+          startY: st.startY,
+          clientX: moveEv.clientX,
+          clientY: moveEv.clientY,
+          mode: "pointer",
+          rotated90: st.rotated90,
+        });
+        if (intent === "arm") {
+          moveEv.preventDefault();
+          armLongPressDrag({ fromStart: true });
+        } else if (intent === "cancel") {
+          cancelOrFinishLongPressDrag(false);
+        }
+        return;
+      }
+
+      if (st.phase === "dragging") {
+        moveEv.preventDefault();
+        const nextPos = computeSubtitleDragPosition({
+          startPos: st.startPos,
+          startClientX: st.anchorX,
+          startClientY: st.anchorY,
+          clientX: moveEv.clientX,
+          clientY: moveEv.clientY,
+          containerWidth: st.containerWidth,
+          containerHeight: st.containerHeight,
+          posScale: st.posScale,
+          rotated90: st.rotated90,
+        });
+        if (nextPos !== st.latestPos) {
+          st.latestPos = nextPos;
+          setDragPosition(nextPos);
+        }
+      }
+    };
+
+    const onUp = (upEv: PointerEvent) => {
+      if (st.mode !== "pointer" || upEv.pointerId !== st.id) return;
+      cancelOrFinishLongPressDrag(st.phase === "dragging");
+    };
+
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onUp, true);
+    st.cleanupListeners = () => {
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onUp, true);
+    };
+
+    st.timerId = window.setTimeout(() => armLongPressDrag(), SUBTITLE_LONG_PRESS_DELAY_MS);
   };
 
   const triggerTokenLookup = useCallback(
@@ -481,23 +907,26 @@ export function SubtitleOverlay({
     }, 140);
   }, [clearHoverCloseTimer]);
 
+  const displayCue = activeCue ?? (isDraggingPos ? dragCueSnapshot : null);
+
   const tokens = useMemo(() => {
-    if (!activeCue) return [];
-    return tokenizeSubtitle(activeCue, timeline?.sourceLanguage);
-  }, [activeCue, timeline?.sourceLanguage]);
+    if (!displayCue) return [];
+    return tokenizeSubtitle(displayCue, timeline?.sourceLanguage);
+  }, [displayCue, timeline?.sourceLanguage]);
 
   if (!active || !settings.enableVideoLearning) return null;
 
-  const cuePronunciation = activeCue?.sourceTransliteration?.trim() || "";
-  const cueTranslation = activeCue?.translation?.trim() || "";
+  const cuePronunciation = displayCue?.sourceTransliteration?.trim() || "";
+  const cueTranslation = displayCue?.translation?.trim() || "";
   const showPronunciation = settings.videoShowPronunciation && Boolean(cuePronunciation);
-  const showOriginal = settings.videoShowOriginal && Boolean(activeCue?.text);
+  const showOriginal = settings.videoShowOriginal && Boolean(displayCue?.text);
   const showTranslation = settings.videoShowTranslation && Boolean(cueTranslation);
   const hasVisibleLines = showPronunciation || showOriginal || showTranslation;
 
   const isSpoilerHidden =
-    settings.videoSpoilSub && Boolean(activeCue) && spoilerRevealedCueId !== activeCue?.id;
-  const lineBg = `rgba(0, 0, 0, ${settings.videoSubtitleBackgroundOpacity.toFixed(2)})`;
+    settings.videoSpoilSub && Boolean(displayCue) && spoilerRevealedCueId !== displayCue?.id;
+  const lineBg = resolveSubtitleLineBackground(settings.videoSubtitleBackgroundOpacity);
+  const isNoBg = lineBg === "transparent";
 
   const currentControlIdx = getControlCueIndex();
   const canPrev = currentControlIdx > 0;
@@ -522,6 +951,7 @@ export function SubtitleOverlay({
         "od-subtitle-overlay",
         cleanView ? "is-clean-view" : "",
         landscapeFullscreen ? "is-landscape-fs" : "",
+        isNoBg ? "is-no-bg" : "",
         isDraggingPos ? "is-moving" : "",
       ]
         .filter(Boolean)
@@ -622,9 +1052,16 @@ export function SubtitleOverlay({
         </div>
       )}
 
-      {/* Cue Layer (Pronunciation -> Original -> Translation + Lookup Popover + Mobile Cue Bar) */}
+      {/* Cue Layer (Pronunciation -> Original -> Translation + Lookup Popover + Drag Position Pill) */}
       <div className="od-cue-layer">
-        {lookup && (
+        {isDraggingPos && (
+          <div className="od-drag-pos-badge" aria-live="polite">
+            <MoveVertical size={13} aria-hidden="true" />
+            <span>Kéo lên/xuống · {Math.round(effectivePosition)}%</span>
+          </div>
+        )}
+
+        {lookup && !isDraggingPos && (
           <SubtitleLookupPopover
             lookup={lookup}
             onClose={closeLookup}
@@ -654,21 +1091,36 @@ export function SubtitleOverlay({
           </button>
         )}
 
-        {hasVisibleLines && activeCue && (
+        {hasVisibleLines && displayCue && (
           <div
+            ref={setCueStackEl}
             className={[
               "od-cue-stack",
+              isDraggingPos ? "is-dragging" : "",
               settings.videoSpoilSub ? "od-spoiler-active" : "",
               isSpoilerHidden ? "is-spoiler-masked" : "is-spoiler-revealed",
             ]
               .filter(Boolean)
               .join(" ")}
             tabIndex={settings.videoSpoilSub ? 0 : undefined}
-            onPointerDown={(event) => event.stopPropagation()}
+            onPointerDown={handleCueStackPointerDown}
+            onContextMenu={(event) => {
+              if (
+                longPressRef.current.phase !== "idle" ||
+                (typeof window !== "undefined" &&
+                  window.matchMedia("(max-width: 650px)").matches)
+              ) {
+                event.preventDefault();
+              }
+            }}
             onClick={(event) => {
               event.stopPropagation();
+              if (shouldSuppressClick()) {
+                event.preventDefault();
+                return;
+              }
               if (isSpoilerHidden) {
-                setSpoilerRevealedCueId(activeCue.id);
+                setSpoilerRevealedCueId(displayCue.id);
                 return;
               }
               if (settings.videoPauseOnClick) {
@@ -690,7 +1142,7 @@ export function SubtitleOverlay({
               <p
                 className="od-video-line od-video-original"
                 onPointerEnter={(event) => {
-                  if (event.pointerType !== "mouse") return;
+                  if (event.pointerType !== "mouse" || isDraggingPos) return;
                   if (settings.videoPauseOnHover) {
                     const el = videoRef.current;
                     if (el && !el.paused && !el.ended) {
@@ -711,9 +1163,9 @@ export function SubtitleOverlay({
                     let cursor = 0;
                     tokens.forEach((tok) => {
                       if (tok.startChar > cursor) {
-                        nodes.push(activeCue.text.slice(cursor, tok.startChar));
+                        nodes.push(displayCue.text.slice(cursor, tok.startChar));
                       }
-                      const isLookupCue = lookup?.cueId === activeCue.id;
+                      const isLookupCue = lookup?.cueId === displayCue.id;
                       const isLookupActive =
                         isLookupCue &&
                         lookup?.text.toLowerCase() === tok.text.toLowerCase();
@@ -733,10 +1185,10 @@ export function SubtitleOverlay({
                             .filter(Boolean)
                             .join(" ")}
                           onPointerEnter={(ev) => {
-                            if (ev.pointerType !== "mouse") return;
+                            if (ev.pointerType !== "mouse" || isDraggingPos) return;
                             if (!settings.videoShowMiniDictionary || lookup?.pinned) return;
                             if (isSpoilerHidden) return;
-                            triggerTokenLookup(tok.text, activeCue, false);
+                            triggerTokenLookup(tok.text, displayCue, false);
                           }}
                           onPointerLeave={(ev) => {
                             if (ev.pointerType !== "mouse") return;
@@ -744,8 +1196,12 @@ export function SubtitleOverlay({
                           }}
                           onClick={(ev) => {
                             ev.stopPropagation();
+                            if (shouldSuppressClick()) {
+                              ev.preventDefault();
+                              return;
+                            }
                             if (isSpoilerHidden) {
-                              setSpoilerRevealedCueId(activeCue.id);
+                              setSpoilerRevealedCueId(displayCue.id);
                               return;
                             }
                             if (settings.videoPauseOnClick) {
@@ -755,7 +1211,7 @@ export function SubtitleOverlay({
                                 el.pause();
                               }
                             }
-                            triggerTokenLookup(tok.text, activeCue, true);
+                            triggerTokenLookup(tok.text, displayCue, true);
                           }}
                         >
                           {tok.text}
@@ -763,8 +1219,9 @@ export function SubtitleOverlay({
                       );
                       cursor = tok.endChar;
                     });
-                    if (cursor < activeCue.text.length) {
-                      nodes.push(activeCue.text.slice(cursor));
+                    if (cursor < displayCue.text.length) {
+                      const trailing = displayCue.text.slice(cursor).trimEnd();
+                      if (trailing) nodes.push(trailing);
                     }
                     return nodes;
                   })()}
@@ -777,7 +1234,7 @@ export function SubtitleOverlay({
                 <span className="od-spoil-content">
                   {splitTextWithHighlight(
                     cueTranslation,
-                    lookup?.cueId === activeCue.id
+                    lookup?.cueId === displayCue.id
                       ? lookup.result?.matchedTranslationSpan
                       : null,
                   ).map((seg, idx) =>
@@ -802,77 +1259,6 @@ export function SubtitleOverlay({
                 <Eye size={12} /> Chạm để hiện phụ đề
               </span>
             )}
-          </div>
-        )}
-
-        {/* Mobile Compact Cue Control Bar (touch-first adaptation of OnlyDict edge controls) */}
-        {settings.videoShowSubtitleControls && cues.length > 0 && (
-          <div
-            className="od-mobile-cue-bar"
-            onPointerDown={(event) => event.stopPropagation()}
-            onClick={(event) => event.stopPropagation()}
-          >
-            <button
-              type="button"
-              className="od-mobile-cue-btn"
-              disabled={!canPrev}
-              aria-label="Câu phụ đề trước"
-              onClick={() => seekToCueIndex(Math.max(0, getControlCueIndex() - 1))}
-            >
-              <ChevronsLeft size={16} />
-            </button>
-            <button
-              type="button"
-              className="od-mobile-cue-btn"
-              disabled={!canRepeat}
-              aria-label="Nghe lại câu hiện tại"
-              onClick={() => seekToCueIndex(getControlCueIndex())}
-            >
-              <RotateCcw size={15} />
-            </button>
-            <button
-              type="button"
-              className="od-mobile-cue-btn"
-              disabled={!canNext}
-              aria-label="Câu phụ đề tiếp theo"
-              onClick={() => seekToCueIndex(Math.min(cues.length - 1, getControlCueIndex() + 1))}
-            >
-              <ChevronsRight size={16} />
-            </button>
-            <span className="od-mobile-cue-divider" aria-hidden="true" />
-            <button
-              type="button"
-              className="od-mobile-cue-btn od-move-btn"
-              aria-label="Kéo đổi vị trí phụ đề"
-              onPointerDown={handleDragPointerDown}
-            >
-              <MoveVertical size={15} />
-            </button>
-            <button
-              type="button"
-              className={`od-mobile-cue-btn ${settings.videoSpoilSub ? "is-active" : ""}`}
-              aria-pressed={settings.videoSpoilSub}
-              aria-label={settings.videoSpoilSub ? "Tắt chế độ che phụ đề" : "Bật chế độ che phụ đề"}
-              onClick={() =>
-                onUpdateSettings({ videoSpoilSub: !settings.videoSpoilSub })
-              }
-            >
-              {settings.videoSpoilSub ? <EyeOff size={15} /> : <Eye size={15} />}
-            </button>
-            <button
-              type="button"
-              className={`od-mobile-cue-pill ${autoPauseState !== "disabled" ? "is-active" : ""} ${autoPauseState === "paused" ? "is-paused" : ""}`}
-              aria-pressed={settings.videoPauseAfterSubtitle}
-              aria-label="Tự động dừng sau mỗi câu phụ đề"
-              onClick={() => {
-                setAutoPausedCueId(null);
-                onUpdateSettings({
-                  videoPauseAfterSubtitle: !settings.videoPauseAfterSubtitle,
-                });
-              }}
-            >
-              <span>Dừng câu</span>
-            </button>
           </div>
         )}
       </div>

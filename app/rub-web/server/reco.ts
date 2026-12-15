@@ -1,28 +1,56 @@
 import {
   type CognitiveTier,
   DEFAULT_PROFILE_TASTE_PREFS,
+  type FeedDurationTier,
+  type FocusLanguage,
+  type LearningBadge,
+  type LearningMode,
+  type LearningModeSource,
   type PersonalProfileResponse,
   PLATFORM_LABELS,
   type Platform,
   type ProfileAffinityItem,
   type RecoPhase,
   type RecoSlotType,
+  type RubFeatureFlags,
   type TimeBucket,
+  type VideoArchetype,
   type WarehouseVideo,
   type WatchMicroSignals,
 } from "../shared/contracts.js";
 import {
+  buildFocusModeReasonVi,
+  evaluateEffectiveFocus,
+  type EvaluatedFocusState,
+  type LanguagePolicyMode,
+  MODE_ANCHOR_SCORES,
+  resolveFeatureFlags,
+  resolveLanguagePolicy,
+  scoreDurationCurve,
+} from "./focus-state.js";
+import { extractReviewTermsFromLearnerCache } from "./onlydict-bridge.js";
+import {
+  type LearningShadowStore,
+  type LiveLearningCandidateScore,
+  type LiveLearningContext,
+} from "./reco-learning.js";
+import {
   buildDemographicContext,
+  classifyVideoArchetype,
   COGNITIVE_TIER_LABELS_VI,
   COGNITIVE_TIER_SHORT_VI,
   computeBirthFunCard,
   DEFAULT_TIMEZONE,
   inferBehavioralTraits,
   PHASE_LABELS_VI,
+  PHASE_SCIENCE_NOTES_VI,
   profileVideoPsychology,
   resolveCircadianTargetLoad,
+  resolveLambdaModePhase,
+  resolveSlotLearningMultiplier,
   resolveTimeBucket,
   scoreCircadianFit,
+  scoreReliefCandidatePrior,
   TIME_BUCKET_META,
   TIME_BUCKET_ORDER,
   type TimeBucketAffinitySample,
@@ -35,6 +63,7 @@ import {
   type RecoStore,
   type StoredAffinity,
   type StoredEvent,
+  type StoredExerciseSubmissionSummary,
   type StoredInteraction,
   type StoredTimeAffinity,
   type VideoFeatureItem,
@@ -61,11 +90,16 @@ export interface ScoreBreakdown {
   cognitiveTier: CognitiveTier;
   slot: RecoSlotType;
   reason: string;
+  learningScore?: number;
+  lambdaEff?: number;
+  archetype?: VideoArchetype;
 }
 
 export interface RankedVideoResult {
   entry: IndexedVideo;
+  planIndex: number;
   breakdown: ScoreBreakdown;
+  learningBadge?: LearningBadge | null;
 }
 
 export interface EffectiveFormulaWeights {
@@ -90,11 +124,28 @@ export interface SessionPsychologySnapshot {
   phase: RecoPhase;
   phaseLabel: string;
   phaseReasonVi: string;
+  scienceNoteVi?: string;
+  learningMode?: LearningMode;
+  learningModeSource?: LearningModeSource;
+  focusMomentum?: number;
+  focusScore?: number;
+  focusZone?: LearningMode;
+  focusLanguage?: FocusLanguage | null;
+  exerciseIntensity?: number;
+  softAnchorScore?: number | null;
+  softAnchorWeight?: number;
+  modeReasonVi?: string;
   cognitiveFatigue: number;
   targetCognitiveLoad: number;
   inTasteSkipCount: number;
   recentSkipCount: number;
   flowLock: boolean;
+  hedonicStreak?: number;
+  studyAversionSkips?: number;
+  deepLearningStreak?: number;
+  motivationBridgeCooldown?: number;
+  confidenceBoostRemaining?: number;
+  effectiveBandShift?: number;
   currentTimeBucket: TimeBucket;
   currentTimeBucketLabel: string;
   satiatedTopics: string[];
@@ -144,7 +195,8 @@ export interface InspectProfileSnapshot {
   >;
 }
 
-export const FORMULA_VERSION = "rub-reco-v2.1";
+export const FORMULA_VERSION = "rub-reco-v4.0";
+export const LEGACY_FORMULA_VERSION = "rub-reco-v3.2";
 
 export const FORMULA_WEIGHTS = {
   session: 0.36,
@@ -356,34 +408,56 @@ export function extractVideoFeatures(entry: IndexedVideo): VideoFeatureItem[] {
   return items;
 }
 
+export type WatchSignalKind =
+  | "overshoot"
+  | "instant_skip"
+  | "early_skip"
+  | "mid_drop"
+  | "clean_complete"
+  | "active_rewatch"
+  | "passive_loop";
+
+export interface WatchRewardVideoContext {
+  primaryTopic?: string | null;
+  bigTopic?: string | null;
+  audioType?: string | null;
+  archetype?: Exclude<VideoArchetype, "micro_exercise"> | null;
+  hasTranscript?: boolean;
+}
+
 /**
  * Compute bounded behavioral reward R in [-1.0, +2.0] from a watch session.
- * Incorporates TikTok/Douyin-style implicit micro-signals: swipe-away dwell time,
- * overshoot protection when returning to a previous video, intentional pauses,
- * replays/rewinds, volume up/down & mute/unmute, fullscreen, slowdown, subtitle study,
- * and carousel exploration.
+ * Incorporates TikTok/Douyin-style implicit micro-signals:
+ * - Clean 1x completion to final seconds (strongest clean content quality signal)
+ * - Context-aware replay: distinguishes active study rewatch from passive 2x-3x music/dance looping
+ * - Two-speed quick-skip attenuation (`isQuickSkip` + `longTermScale`) so timing/mood mismatch
+ *   pivots the session immediately without destroying established long-term taste.
  */
 export function computeWatchReward(params: {
   watchSec: number;
   durationSec: number | null;
   maxProgress?: number;
+  coveredSec?: number;
   replays?: number;
   liked?: boolean;
   saved?: boolean;
   detailsOpened?: boolean;
   signals?: WatchMicroSignals;
+  videoContext?: WatchRewardVideoContext;
 }): {
   watchRatio: number;
+  attentionScore: number;
+  learningIntent: boolean;
   reward: number;
+  signalKind: WatchSignalKind;
+  isQuickSkip: boolean;
+  longTermScale: number;
   axisMultipliers?: Partial<Record<FeatureAxis, number>>;
 } {
   const signals = params.signals;
-  const effDur = Math.max(
-    typeof params.durationSec === "number" && Number.isFinite(params.durationSec) && params.durationSec > 0
-      ? params.durationSec
-      : 15,
-    5,
-  );
+  const knownDuration = typeof params.durationSec === "number" &&
+    Number.isFinite(params.durationSec) && params.durationSec > 0 ? params.durationSec : null;
+  const effDur = knownDuration ?? 15;
   const rawRatio = Math.max(params.watchSec, 0) / effDur;
   const pauseCount = Math.max(0, Math.floor(signals?.pauseCount ?? 0));
   const pauseSec = Math.max(0, signals?.pauseSec ?? 0);
@@ -403,28 +477,19 @@ export function computeWatchReward(params: {
   const carouselSwipes = Math.max(0, Math.floor(signals?.carouselSwipes ?? 0));
   const livePhotoHolds = Math.max(0, Math.floor(signals?.livePhotoHolds ?? 0));
 
-  const rawProgressFloor =
-    typeof params.maxProgress === "number" && Number.isFinite(params.maxProgress)
-      ? clamp(params.maxProgress, 0, 1)
-      : 0;
-  // Prevent forward-scrubbing and bailing out from faking a high completion ratio
-  const progressFloor =
-    seekForwardCount > 0 && rawRatio < 0.4
-      ? Math.min(rawProgressFloor, rawRatio + 0.18)
-      : rawProgressFloor;
-  // Give credit for pausing intentionally to read text, diagrams, or study frames
-  const pauseAttentionRatio =
-    pauseCount > 0 && pauseSec >= 1.0 ? (Math.min(pauseSec, 20) * 0.45) / effDur : 0;
-  // Duration-fair absolute attention floor: watching 20-45s of a 3-min YouTube video is real engagement, not a partial drop
-  const absAttentionFloor =
-    effDur > 30 && params.watchSec >= 12
-      ? clamp(params.watchSec / 45, 0, 0.85)
-      : 0;
-  const watchRatio = clamp(
-    Math.max(rawRatio + pauseAttentionRatio, progressFloor, absAttentionFloor),
-    0,
-    2.5,
-  );
+  // Media time and furthest position each bound coverage. Neither a seek to the
+  // end nor repeated playback of one section constitutes a complete viewing.
+  const progress = typeof params.maxProgress === "number" && Number.isFinite(params.maxProgress)
+    ? clamp(params.maxProgress, 0, 1) : 1;
+  const coverage = params.coveredSec === undefined ? rawRatio : Math.max(0, params.coveredSec) / effDur;
+  const completionRatio = knownDuration ? Math.min(rawRatio, coverage, progress) : 0;
+  const pauseAttention = pauseCount > 0 && pauseSec >= 1
+    ? Math.min(pauseSec, 20) * 0.45 / Math.max(5, effDur) : 0;
+  const sustainedAttention = effDur > 30 && params.watchSec >= 12 ? params.watchSec / 45 : 0;
+  const attentionScore = clamp(Math.max(rawRatio + pauseAttention, sustainedAttention), 0, 1);
+  // Bound partial credit below the completion branch, even after a long pause.
+  const engagement = Math.max(completionRatio, Math.min(0.849, attentionScore));
+  const learningIntent = seekBackCount > 0 || subtitleInteractions > 0 || slowdownUsed;
   const replays = Math.max(0, Math.floor(params.replays ?? 0));
   const dwellSec =
     typeof signals?.dwellSec === "number" && Number.isFinite(signals.dwellSec)
@@ -451,39 +516,108 @@ export function computeWatchReward(params: {
 
   // Scrolling immediately UP back to the previous video is an accidental overshoot, not hate for this clip
   const isAccidentalOvershoot =
-    exitDirection === "prev" && dwellSec < 2.2 && !hasPositiveAction && watchRatio < 0.2;
+    exitDirection === "prev" && dwellSec < 2.2 && !hasPositiveAction && engagement < 0.2;
 
   // Duration maturity multiplier for full completion: finishing a 45s+ video signals stronger intent than passively finishing a 6s clip
   const completionDurScale =
     effDur < 10 ? 0.88 : effDur < 20 ? 0.96 : effDur >= 45 ? 1.09 : 1.0;
 
   let reward = 0;
+  let signalKind: WatchSignalKind = "mid_drop";
+  let isQuickSkip = false;
+  let longTermScale = 1.0;
 
   if (isAccidentalOvershoot) {
     reward = -0.04;
-  } else if (dwellSec < 2.0 && params.watchSec < 2.0 && watchRatio < 0.15 && !hasPositiveAction) {
+    signalKind = "overshoot";
+    longTermScale = 0.05;
+  } else if (dwellSec < 2.0 && params.watchSec < 2.0 && engagement < 0.15 && !hasPositiveAction) {
     reward = dwellSec < 1.0 ? -0.72 : -0.58;
-  } else if (watchRatio < 0.45) {
-    const t = clamp((watchRatio - 0.15) / 0.3, 0, 1);
+    signalKind = "instant_skip";
+    isQuickSkip = true;
+    longTermScale = 0.28;
+  } else if (engagement < 0.45) {
+    const t = clamp((engagement - 0.15) / 0.3, 0, 1);
     reward = -0.14 + t * 0.26;
-    if (exitDirection === "next" && dwellSec < 3.5 && watchRatio < 0.22 && !hasPositiveAction) {
+    if (exitDirection === "next" && dwellSec < 3.5 && engagement < 0.22 && !hasPositiveAction) {
       reward = Math.min(reward, -0.32);
+      signalKind = "early_skip";
+      isQuickSkip = true;
+      longTermScale = 0.28;
+    } else if (engagement >= 0.25 && !hasPositiveAction) {
+      // Calm mid-drop: hook caught attention, just did not hold to the end — avoid punishing long-term taste
+      reward = Math.max(0.02, reward);
+      signalKind = "mid_drop";
+      longTermScale = 0.45;
+    } else {
+      signalKind = reward < 0 ? "early_skip" : "mid_drop";
+      isQuickSkip = reward <= -0.25;
+      longTermScale = reward < 0 ? 0.32 : 0.6;
     }
-  } else if (watchRatio < 0.85) {
-    const t = clamp((watchRatio - 0.45) / 0.4, 0, 1);
+  } else if (completionRatio < 0.92) {
+    const t = clamp((engagement - 0.45) / 0.4, 0, 1);
     reward = 0.22 + t * 0.36;
+    signalKind = "mid_drop";
+    longTermScale = 0.85;
   } else {
-    reward = 0.75 * completionDurScale;
+    // Clean 1x completion: watching all the way to the final seconds and swiping on is our cleanest quality signal
+    reward = 0.84 * completionDurScale;
+    signalKind = "clean_complete";
+    longTermScale = 1.0;
   }
 
-  // 1. Rewatch / loop replay signal
-  const effectiveReplays = Math.max(replays, watchRatio > 1.15 ? watchRatio - 1.0 : 0);
+  // 1. Context-aware rewatch / loop replay signal
+  // Watching 1x to the end -> strong quality signal; watching 2x-3x on music/dance/relief may simply be
+  // enjoying the background beat or practicing choreography, so cap passive loop inflation cleanly!
+  const effectiveReplays = Math.max(replays, knownDuration && rawRatio > 1.15 ? rawRatio - 1.0 : 0);
+  const vcPrimary = (params.videoContext?.primaryTopic ?? "").toLowerCase();
+  const vcAudio = (params.videoContext?.audioType ?? "").toLowerCase();
+  const vcArch = params.videoContext?.archetype ?? null;
+  const isMusicOrDanceContext =
+    vcAudio === "music_only" ||
+    vcAudio === "music" ||
+    vcAudio === "ambient" ||
+    vcAudio === "ambient_only" ||
+    vcPrimary === "entertainment-dance" ||
+    vcPrimary === "entertainment-music" ||
+    vcPrimary === "entertainment-music-performance" ||
+    vcArch === "pure_relief";
+  const hasActiveRewatchIntent = Boolean(
+    seekBackCount > 0 ||
+      subtitleInteractions > 0 ||
+      slowdownUsed ||
+      hasIntentionalPause ||
+      params.liked ||
+      params.saved ||
+      params.detailsOpened ||
+      returnedFromNext,
+  );
+  let passiveMultiLoop = false;
   if (effectiveReplays > 0) {
-    reward += Math.min(effectiveReplays * 0.36, 0.65);
+    if (isMusicOrDanceContext && !hasActiveRewatchIntent) {
+      // Passive music/dance/relief loop: cap strictly so 2x-3x background loops don't overpower 1x completions
+      reward += Math.min(0.08 * Math.log1p(effectiveReplays), 0.12);
+      signalKind = "passive_loop";
+      if (effectiveReplays >= 1.5) {
+        passiveMultiLoop = true;
+        longTermScale = Math.min(longTermScale, 0.78);
+      }
+    } else if (hasActiveRewatchIntent) {
+      // Active study rewatch (rewind, subtitle lookup, pause, slowdown, like/save)
+      reward += Math.min(0.32 * Math.log1p(effectiveReplays * 1.4), 0.52);
+      signalKind = "active_rewatch";
+    } else {
+      // Unengaged generic/spoken replay: diminishing returns beyond 1st replay
+      reward += Math.min(0.18 * Math.log1p(effectiveReplays), 0.24);
+      signalKind = effectiveReplays >= 2 ? "passive_loop" : "active_rewatch";
+      if (effectiveReplays >= 2) {
+        longTermScale = Math.min(longTermScale, 0.85);
+      }
+    }
   }
 
   // 2. Scrolled back UP to revisit this previous video and actually engaged
-  if (returnedFromNext && (dwellSec >= 1.0 || watchRatio >= 0.15 || hasPositiveAction)) {
+  if (returnedFromNext && (dwellSec >= 1.0 || engagement >= 0.15 || hasPositiveAction)) {
     reward += 0.42;
   }
 
@@ -515,7 +649,7 @@ export function computeWatchReward(params: {
   if (
     reducedAudio &&
     !hasAudioInterest &&
-    watchRatio < 0.55 &&
+    engagement < 0.55 &&
     !params.liked &&
     !params.saved &&
     replays === 0
@@ -526,7 +660,7 @@ export function computeWatchReward(params: {
   }
 
   // 7. Repeated forward skipping without finishing suggests impatience
-  if (seekForwardCount >= 2 && watchRatio < 0.5 && !hasPositiveAction) {
+  if (seekForwardCount >= 2 && engagement < 0.5 && !hasPositiveAction) {
     reward -= 0.12;
   }
 
@@ -544,14 +678,24 @@ export function computeWatchReward(params: {
   if (hasAudioInterest) {
     axisMultipliers.audio_type = 1.65;
   }
+  if (passiveMultiLoop) {
+    axisMultipliers.audio_type = Math.max(axisMultipliers.audio_type ?? 1, 1.25);
+    axisMultipliers.creator = 0.72;
+    axisMultipliers.primary_topic = 0.75;
+  }
   if (returnedFromNext) {
     axisMultipliers.creator = 1.4;
     axisMultipliers.primary_topic = 1.35;
   }
 
   return {
-    watchRatio: Number(watchRatio.toFixed(3)),
+    watchRatio: Math.floor(completionRatio * 10000) / 10000,
+    attentionScore: Number(attentionScore.toFixed(4)),
+    learningIntent,
     reward: Number(clamp(reward, -1.0, 2.0).toFixed(4)),
+    signalKind,
+    isQuickSkip,
+    longTermScale: Number(clamp(longTermScale, 0, 1.2).toFixed(3)),
     axisMultipliers: Object.keys(axisMultipliers).length > 0 ? axisMultipliers : undefined,
   };
 }
@@ -621,15 +765,7 @@ function computePriorQuality(
   return 0.65 * engNorm + 0.35 * 0.5;
 }
 
-const videoRefTimestampCache = new WeakMap<WarehouseVideo, number>();
-
-function computeFreshness(video: WarehouseVideo, nowMs: number): number {
-  let ts = videoRefTimestampCache.get(video);
-  if (ts === undefined) {
-    const refIso = video.ingestedAt || video.publishedAt;
-    ts = refIso ? Date.parse(refIso) : NaN;
-    videoRefTimestampCache.set(video, ts);
-  }
+function computeFreshness(ts: number, nowMs: number): number {
   if (!Number.isFinite(ts)) return 0.35;
   const ageDays = Math.max(0, (nowMs - ts) / 86_400_000);
   return Math.pow(0.5, ageDays / 10);
@@ -693,6 +829,8 @@ interface CompiledFeatureItem {
 }
 
 interface CompiledVideoReco {
+  referenceMs: number;
+  defaultArchetype: Exclude<VideoArchetype, "micro_exercise">;
   features: readonly VideoFeatureItem[];
   compiledFeatures: readonly CompiledFeatureItem[];
   psych: VideoPsychologyProfile;
@@ -812,19 +950,54 @@ interface SessionState {
   pivotTargetTier: CognitiveTier | null;
   phase: RecoPhase;
   phaseReasonVi: string;
+  scienceNoteVi: string;
+  learningMode: LearningMode;
+  learningModeSource: LearningModeSource;
+  focusMomentum: number;
+  focusScore: number;
+  focusZone: LearningMode;
+  focusLanguage: FocusLanguage | null;
+  exerciseIntensity: number;
+  softAnchorScore: number | null;
+  softAnchorWeight: number;
+  midVideoMuted: boolean;
+  modeReasonVi: string;
+  hedonicStreak: number;
+  studyAversionSkips: number;
+  deepLearningStreak: number;
+  motivationBridgeCooldown: number;
+  confidenceBoostRemaining: number;
+  effectiveBandShift: number;
+}
+
+// Older rows only have reward, dwell and ratio. New rows carry the exact
+// classification from computeWatchReward, including intentional interactions.
+function skippedInSession(ev: StoredEvent, maxDwell = 6, ratio = 0.25): boolean {
+  if (ev.outcome) return ev.outcome.isQuickSkip;
+  const dwell = ev.signals?.dwellSec ?? ev.watchSec;
+  return ev.reward <= -0.35 || (ev.watchRatio < ratio && dwell < maxDwell && ev.reward < 0);
 }
 
 function buildSessionState(params: {
   recentEvents: readonly StoredEvent[];
   recentShownEntries?: readonly IndexedVideo[];
+  recentExerciseSubmissions?: readonly StoredExerciseSubmissionSummary[];
   featuresByKey: Map<string, VideoFeatureItem[]>;
   psychByKey: Map<string, VideoPsychologyProfile>;
   catalogByKey: Map<string, IndexedVideo>;
   affinities: Map<string, StoredAffinity>;
+  currentTimeBucket: TimeBucket;
   circadianTargetLoad: number;
   learnVsFunSlider: number;
+  nudgedMode: LearningMode | null;
+  nudgedAtIso: string | null;
+  explicitModeOverride?: LearningMode;
+  liveLearningCtx: LiveLearningContext | null;
+  easyCandidateCount: number;
   isColdStart: boolean;
   nowMs: number;
+  focusV4Enabled?: boolean;
+  evaluatedFocus?: EvaluatedFocusState | null;
 }): SessionState {
   const weights = new Map<string, number>();
   const cooledCreators = new Set<string>();
@@ -857,7 +1030,7 @@ function buildSessionState(params: {
     const safeTs = Number.isFinite(ts) ? ts : params.nowMs;
     const isGenuineQuickSkip =
       ev.eventType === "watch" &&
-      ev.reward <= -0.45 &&
+      (ev.outcome?.isQuickSkip ?? ev.reward <= -0.45) &&
       ev.signals?.exitDirection !== "prev";
     const existing = turnsByKey.get(ev.videoKey);
     if (existing) {
@@ -933,9 +1106,23 @@ function buildSessionState(params: {
   }
   cognitiveFatigue = Number(clamp(cognitiveFatigue, 0, 1).toFixed(3));
 
-  // 3. Implicit Mood Shift Detection (Anh Duc's insight: quick-skipping videos that match usual taste!)
+  // 3. Implicit Mood Shift, Study Aversion, Hedonic Drift, Deep Learning & Confidence Boost Signals
+  const learningActive = params.liveLearningCtx !== null;
+  const resolveEventArchetype = (
+    videoKey: string,
+  ): Exclude<VideoArchetype, "micro_exercise"> | null => {
+    const entry = params.catalogByKey.get(videoKey);
+    if (!entry) return null;
+    const psych = params.psychByKey.get(videoKey);
+    const lingLang = params.liveLearningCtx?.getVideoBandIndex(videoKey)?.language ?? null;
+    return classifyVideoArchetype(entry, psych, lingLang);
+  };
+
   let recentSkipCount = 0;
   let inTasteSkipCount = 0;
+  let studyAversionSkips = 0;
+  let hardStudySkips = 0;
+  let latestHardSkipTs = 0;
   const skippedTierCounts: Record<CognitiveTier, number> = { high: 0, medium: 0, low: 0 };
   const moodPivotBigTopics = new Set<string>();
 
@@ -954,14 +1141,27 @@ function buildSessionState(params: {
       continue;
     }
 
-    const isQuickSkip =
-      ev.reward <= -0.35 || (ev.watchRatio < 0.28 && evDwell < 8 && ev.reward < 0);
-    if (!isQuickSkip) continue;
+    if (!skippedInSession(ev, 8, 0.28)) continue;
 
     recentSkipCount += 1;
     const feats = params.featuresByKey.get(ev.videoKey) ?? [];
     const psych = params.psychByKey.get(ev.videoKey);
     const entry = params.catalogByKey.get(ev.videoKey);
+    const arch = resolveEventArchetype(ev.videoKey);
+
+    if (arch === "pure_study") {
+      studyAversionSkips += 1;
+    }
+    if (params.liveLearningCtx && (arch === "pure_study" || arch === "stealth_learning")) {
+      const bandInfo = params.liveLearningCtx.getVideoBandIndex(ev.videoKey);
+      if (bandInfo) {
+        const target = params.liveLearningCtx.baseTargetBandByLang[bandInfo.language] ?? 3.0;
+        if (bandInfo.bandIndex > target + 0.55) {
+          hardStudySkips += 1;
+          if (Number.isFinite(ts) && ts > latestHardSkipTs) latestHardSkipTs = ts;
+        }
+      }
+    }
 
     const longTermMatch =
       params.affinities.size > 0
@@ -1029,7 +1229,7 @@ function buildSessionState(params: {
     if (i < 4 && psych.cognitiveTier === "low") {
       if (!skippedLowRecently && ev.reward >= 0.25) {
         likedLowAfterSkip = true;
-      } else if (!likedLowAfterSkip && (ev.reward <= -0.35 || (ev.watchRatio < 0.25 && ev.watchSec < 6))) {
+      } else if (!likedLowAfterSkip && skippedInSession(ev)) {
         skippedLowRecently = true;
       }
     }
@@ -1039,6 +1239,119 @@ function buildSessionState(params: {
     skippedLowRecently &&
     !likedLowAfterSkip &&
     skippedTierCounts.high === 0;
+
+  // 4b. Two-Way S4 Psychology Trackers: Hedonic Drift, Motivation Cooldown, Deep Learning Flow, Confidence Boost
+  let hedonicStreak = 0;
+  let hedonicStreakOpen = true;
+  let recentReliefIn5 = 0;
+  let nonSkippedIn5 = 0;
+  let deepLearningStreak = 0;
+  let deepStreakOpen = true;
+  let motivationBridgeCooldown = 0;
+
+  // Motivation bridge 8-slide cooldown check when user quick-skipped a motivation clip (Contract 5.3 — SDT Autonomy)
+  for (let i = 0; i < Math.min(watchEventsDesc.length, 15); i += 1) {
+    const ev = watchEventsDesc[i]!;
+    const ts = Date.parse(ev.createdAt);
+    if (Number.isFinite(ts) && params.nowMs - ts > 60 * 60_000) break;
+    const arch = resolveEventArchetype(ev.videoKey);
+    const isSkip = ev.signals?.exitDirection !== "prev" && skippedInSession(ev);
+    if (arch === "motivation_bridge" && isSkip) {
+      const slidesAfterSkip = i;
+      if (slidesAfterSkip < 8) {
+        motivationBridgeCooldown = 8 - slidesAfterSkip;
+      }
+      break;
+    }
+  }
+
+  for (let i = 0; i < Math.min(watchEventsDesc.length, 12); i += 1) {
+    const ev = watchEventsDesc[i]!;
+    const ts = Date.parse(ev.createdAt);
+    if (Number.isFinite(ts) && params.nowMs - ts > 35 * 60_000) break;
+    const arch = resolveEventArchetype(ev.videoKey);
+    const isSkip = ev.signals?.exitDirection !== "prev" && skippedInSession(ev);
+
+    // Hedonic streak: consecutive engaged pure_relief watches; cleared immediately if motivation_bridge just played
+    if (hedonicStreakOpen) {
+      if (arch === "pure_relief" && !isSkip && ev.reward > -0.25) {
+        hedonicStreak += 1;
+      } else {
+        hedonicStreakOpen = false;
+      }
+    }
+    if (!isSkip && nonSkippedIn5 < 5) {
+      nonSkippedIn5 += 1;
+      if (arch === "pure_relief") {
+        recentReliefIn5 += 1;
+      }
+    }
+
+    // Deep-learning flow streak: consecutive engaged study/stealth videos in target language
+    if (deepStreakOpen && learningActive) {
+      const inTargetLang = params.liveLearningCtx?.getVideoBandIndex(ev.videoKey) !== null;
+      const engagedStudy =
+        !isSkip &&
+        (ev.reward >= 0.3 ||
+          ev.watchSec >= 20 ||
+          ev.watchRatio >= 0.55 ||
+          (ev.signals?.subtitleInteractions ?? 0) > 0);
+      if (inTargetLang && engagedStudy && (arch === "pure_study" || arch === "stealth_learning")) {
+        deepLearningStreak += 1;
+      } else {
+        deepStreakOpen = false;
+      }
+    }
+  }
+
+  // If the very last watch was already a watched motivation_bridge, do NOT loop back into hedonic_drift
+  const lastWatchArch = watchEventsDesc[0] ? resolveEventArchetype(watchEventsDesc[0].videoKey) : null;
+  const justWatchedMotivation =
+    lastWatchArch === "motivation_bridge" && (watchEventsDesc[0]?.reward ?? -1) > -0.25;
+  if (justWatchedMotivation) {
+    hedonicStreak = 0;
+    recentReliefIn5 = 0;
+  }
+
+  // Confidence Boost trigger + ALL 3 Contract 5.3 Hard Exits:
+  // (1) <= 5 slides since trigger, (2) immediate exit on skip after trigger, (3) >= 2 easy candidates
+  let confidenceTriggerTs = 0;
+  const recentAnsweredCloze = (params.recentExerciseSubmissions ?? [])
+    .filter((sub) => {
+      if (sub.skipped) return false;
+      const ts = Date.parse(sub.createdAt);
+      return Number.isFinite(ts) && params.nowMs - ts <= 45 * 60_000;
+    })
+    .slice(0, 3);
+  const recentWrongCloze = recentAnsweredCloze.filter((sub) => !sub.correct);
+  if (recentWrongCloze.length >= 2) {
+    confidenceTriggerTs = Math.max(
+      confidenceTriggerTs,
+      Date.parse(recentWrongCloze[0]!.createdAt) || 0,
+    );
+  }
+  if (hardStudySkips >= 2 && latestHardSkipTs > 0) {
+    confidenceTriggerTs = Math.max(confidenceTriggerTs, latestHardSkipTs);
+  }
+
+  let confidenceBoostRemaining = 0;
+  if (learningActive && confidenceTriggerTs > 0 && params.easyCandidateCount >= 2) {
+    let watchedAfterTrigger = 0;
+    let skippedAfterTrigger = false;
+    for (const ev of watchEventsDesc) {
+      const ts = Date.parse(ev.createdAt);
+      if (!Number.isFinite(ts) || ts <= confidenceTriggerTs) break;
+      watchedAfterTrigger += 1;
+      const isSkip = ev.signals?.exitDirection !== "prev" && skippedInSession(ev);
+      if (isSkip) {
+        skippedAfterTrigger = true;
+        break;
+      }
+    }
+    if (!skippedAfterTrigger && watchedAfterTrigger < 5) {
+      confidenceBoostRemaining = 5 - watchedAfterTrigger;
+    }
+  }
 
   // 5. Satiation window across recent watched/shown videos (even positive watches build satiation!)
   const satiatedPrimaryCounts = new Map<string, number>();
@@ -1082,16 +1395,137 @@ function buildSessionState(params: {
     .sort((a, b) => b[1] - a[1])
     .map(([topic]) => topic);
 
-  // 6. Determine real-time psychological phase & target cognitive load
-  const reliefThreshold = clamp(0.62 + params.learnVsFunSlider * 0.12, 0.48, 0.78);
+  // 6. Always-On Auto-Shift State Machine (rub-reco-v3.2):
+  // Goal #1: Smoothly shift between chill <-> balanced <-> focus automatically without manual clicks.
+  // Goal #2: Maximize sustainable Focus time via tactical micro-breaks & smooth bridges back up.
+  const nudgeMs = params.nudgedAtIso ? Date.parse(params.nudgedAtIso) : NaN;
+  const nudgeAgeMin = Number.isFinite(nudgeMs) ? (params.nowMs - nudgeMs) / 60_000 : Infinity;
+  let watchesAfterNudge = 0;
+  if (Number.isFinite(nudgeMs) && nudgeAgeMin >= -1 && nudgeAgeMin <= 15) {
+    for (const ev of watchEventsDesc) {
+      const ts = Date.parse(ev.createdAt);
+      if (Number.isFinite(ts) && ts > nudgeMs) {
+        watchesAfterNudge += 1;
+      }
+    }
+  }
+  const hasExplicitOverride = params.explicitModeOverride !== undefined;
+  const softNudgeMode: LearningMode | null = hasExplicitOverride
+    ? params.explicitModeOverride!
+    : params.nudgedMode && nudgeAgeMin >= -1 && nudgeAgeMin <= 15 && watchesAfterNudge < 4
+      ? params.nudgedMode
+      : null;
+
+  // Compute continuous Focus Momentum in [0.05, 0.98] from circadian base + recent session behavior
+  const circadianBaseMomentum: Record<TimeBucket, number> = {
+    morning: 0.56,
+    afternoon: 0.5,
+    evening: 0.44,
+    late_night: 0.3,
+  };
+  let focusMomentum =
+    circadianBaseMomentum[params.currentTimeBucket] +
+    params.learnVsFunSlider * 0.14 +
+    (learningActive ? 0.05 : 0);
+
+  for (let i = 0; i < Math.min(watchEventsDesc.length, 10); i += 1) {
+    const ev = watchEventsDesc[i]!;
+    const ts = Date.parse(ev.createdAt);
+    if (Number.isFinite(ts) && params.nowMs - ts > 35 * 60_000) break;
+    const evDwell = ev.signals?.dwellSec ?? ev.watchSec;
+    if (ev.signals?.exitDirection === "prev" && evDwell < 2.2) continue;
+
+    const decay = Math.pow(0.8, i);
+    const arch = resolveEventArchetype(ev.videoKey);
+    const psych = params.psychByKey.get(ev.videoKey);
+    const isSkip = skippedInSession(ev);
+    const hasStudyMicro = ev.outcome?.learningIntent ?? (
+      (ev.signals?.subtitleInteractions ?? 0) > 0 ||
+      (ev.signals?.seekBackCount ?? 0) > 0 ||
+      Boolean(ev.signals?.slowdownUsed)
+    );
+    const isCleanComplete = ev.outcome
+      ? ev.outcome.signalKind === "clean_complete"
+      : !isSkip && ev.watchRatio >= 0.92 && ev.replays === 0;
+    const isEngaged = !isSkip &&
+      (isCleanComplete || (ev.reward >= 0.45 && ev.watchRatio >= 0.45) || hasStudyMicro);
+    const isPassiveReliefLoop =
+      arch === "pure_relief" && ev.replays >= 2 && !hasStudyMicro;
+
+    if (isSkip) {
+      if (arch === "pure_study" || psych?.cognitiveTier === "high") {
+        focusMomentum -= 0.24 * decay;
+      } else if (arch === "pure_relief" || psych?.cognitiveTier === "low") {
+        focusMomentum += 0.18 * decay;
+      } else {
+        focusMomentum -= 0.06 * decay;
+      }
+    } else if (isEngaged) {
+      if (arch === "pure_study" || psych?.cognitiveTier === "high") {
+        focusMomentum += (hasStudyMicro ? 0.24 : 0.2) * decay;
+      } else if (arch === "stealth_learning") {
+        focusMomentum += (hasStudyMicro ? 0.18 : 0.14) * decay;
+      } else if (arch === "motivation_bridge") {
+        focusMomentum += 0.12 * decay;
+      } else if (arch === "pure_relief" || psych?.cognitiveTier === "low") {
+        // Passive 2x-3x music/dance loop pulls down less strongly than deliberate chill binge
+        focusMomentum -= (isPassiveReliefLoop ? 0.05 : 0.1) * decay;
+      }
+    }
+  }
+
+  if (cognitiveFatigue >= 0.55) {
+    focusMomentum -= (cognitiveFatigue - 0.52) * 0.48;
+  }
+
+  const baseReliefThreshold = clamp(0.62 + params.learnVsFunSlider * 0.12, 0.48, 0.8);
+  const preliminaryModeBias =
+    softNudgeMode === "focus" ? 0.08 : softNudgeMode === "chill" ? -0.06 : 0;
+  const reliefThreshold = clamp(baseReliefThreshold + preliminaryModeBias, 0.46, 0.84);
+
+  const moodPivotTriggered = inTasteSkipCount >= 2 || recentSkipCount >= 3;
+  const studyAversionTriggered = learningActive && studyAversionSkips >= 2;
+  const isFreshChillNudge = softNudgeMode === "chill";
+  const hedonicDriftTriggered =
+    learningActive &&
+    motivationBridgeCooldown === 0 &&
+    (isFreshChillNudge
+      ? hedonicStreak >= 4
+      : hedonicStreak >= 3 || recentReliefIn5 >= 4);
+  const confidenceBoostActive =
+    learningActive && confidenceBoostRemaining > 0 && params.easyCandidateCount >= 2;
+  const implicitDeepFlow =
+    learningActive &&
+    deepLearningStreak >= 2 &&
+    skippedTierCounts.high === 0 &&
+    cognitiveFatigue < reliefThreshold;
+
+  const useV4 = Boolean(params.focusV4Enabled && params.evaluatedFocus);
+
+  if (!useV4) {
+    if (flowLock || implicitDeepFlow) {
+      focusMomentum = Math.max(focusMomentum, 0.78);
+    } else if (hedonicDriftTriggered) {
+      focusMomentum = Math.max(focusMomentum, 0.46);
+    }
+  }
+  focusMomentum = Number(clamp(focusMomentum, 0.05, 0.98).toFixed(3));
+
   let phase: RecoPhase = params.isColdStart ? "cold_start" : "balanced";
   let targetCognitiveLoad = params.circadianTargetLoad;
   let pivotTargetTier: CognitiveTier | null = null;
-  let phaseReasonVi = "Nhịp xem đang ổn định — giữ gu dài hạn và xoay vòng mượt các chủ đề bạn thích.";
+  let effectiveBandShift = 0;
+  let phaseReasonVi = learningActive
+    ? "Nhịp xem đang cân bằng — AI tự luân chuyển mượt giữa thư giãn, học lồng giải trí và tập trung để tối đa thời gian học sâu."
+    : "Nhịp xem đang ổn định — giữ gu dài hạn và xoay vòng mượt các chủ đề bạn thích.";
 
-  const moodPivotTriggered = inTasteSkipCount >= 2 || recentSkipCount >= 3;
-
-  if (moodPivotTriggered) {
+  if (studyAversionTriggered) {
+    phase = "study_aversion";
+    cooledCognitiveTiers.add("high");
+    targetCognitiveLoad = 0.22;
+    pivotTargetTier = "low";
+    phaseReasonVi = `Bạn vừa lướt nhanh qua ${studyAversionSkips} video học liên tiếp — AI hiểu lúc này chưa hợp tải nặng nên chuyển mượt sang 1–2 clip giải trí xả não ngắn (m_relief=0) rồi bắc cầu trở lại.`;
+  } else if (moodPivotTriggered) {
     phase = "mood_pivot";
     for (const bt of moodPivotBigTopics) cooledBigTopics.add(bt);
 
@@ -1101,37 +1535,154 @@ function buildSessionState(params: {
       pivotTargetTier = "low";
       phaseReasonVi =
         inTasteSkipCount >= 2
-          ? `Bạn vừa lướt nhanh qua ${inTasteSkipCount} video nặng não vốn đúng gu dài hạn — AI tự hiểu bạn đang muốn đổi mood sang giải trí nhẹ/nhảy/nhạc.`
-          : `Bạn vừa lướt nhanh ${recentSkipCount} video liên tiếp — AI tự động xoay sang nội dung nhẹ đầu và mở rộng khám phá để bắt lại mạch.`;
+          ? `Bạn vừa lướt nhanh qua ${inTasteSkipCount} video nặng não vốn đúng gu dài hạn — AI giữ nguyên gu dài hạn và tự chuyển mượt sang Thư giãn (nhảy, biến hình, giải trí nhẹ).`
+          : `Bạn vừa lướt nhanh ${recentSkipCount} video liên tiếp — AI tạm hạ nhịp sang nội dung nhẹ đầu và mở rộng khám phá để bắt lại mạch.`;
     } else if (skippedTierCounts.low > skippedTierCounts.high && skippedTierCounts.low > 0) {
       cooledCognitiveTiers.add("low");
       targetCognitiveLoad = 0.68;
       pivotTargetTier = "high";
       phaseReasonVi =
         inTasteSkipCount >= 2
-          ? `Bạn vừa lướt nhanh qua ${inTasteSkipCount} video giải trí nhẹ vốn hợp gu — AI tự hiểu bạn đang muốn đổi nhịp sang nội dung có chiều sâu hơn.`
-          : `Bạn vừa lướt nhanh ${recentSkipCount} video nhẹ liên tiếp — AI thử đổi sang nội dung chiều sâu và chủ đề mới.`;
+          ? `Bạn vừa lướt nhanh qua ${inTasteSkipCount} clip giải trí nhẹ — AI tự nâng mượt sang chế độ Tập trung với nội dung có chiều sâu hơn.`
+          : `Bạn vừa lướt nhanh ${recentSkipCount} clip nhẹ liên tiếp — AI tự nâng nhịp sang nội dung chiều sâu và chủ đề mới.`;
     } else {
       cooledCognitiveTiers.add("medium");
       targetCognitiveLoad = cognitiveFatigue >= 0.45 ? 0.2 : 0.52;
       pivotTargetTier = cognitiveFatigue >= 0.45 ? "low" : null;
-      phaseReasonVi = `AI phát hiện bạn đang lướt nhanh tìm cảm giác mới (${recentSkipCount} lượt) — tự động tăng tỷ lệ khám phá và đổi tông nội dung.`;
+      phaseReasonVi = `AI phát hiện bạn đang lướt nhanh tìm cảm giác mới (${recentSkipCount} lượt) — tự động xoay tông nội dung mà không làm lệch gu dài hạn.`;
     }
   } else if (flowLock) {
     phase = "focus_flow";
     targetCognitiveLoad = 0.78;
     phaseReasonVi =
-      "Bạn đang tập trung xem chuỗi nội dung chiều sâu và bỏ qua clip giải trí — AI bật FlowLock, tạm giữ nhịp học sâu không cắt mạch.";
+      "Bạn đang tập trung xem chuỗi nội dung chiều sâu và bỏ qua clip giải trí — AI bật FlowLock, giữ trọn mạch Tập trung không cắt quãng.";
   } else if (cognitiveFatigue >= reliefThreshold) {
     phase = "relief_needed";
     targetCognitiveLoad = 0.18;
     pivotTargetTier = "low";
-    phaseReasonVi = `Tải nhận thức phiên đạt ${Math.round(cognitiveFatigue * 100)}% sau chuỗi video học/chiều sâu — AI tự chèn 1–2 video xả não hợp gu (nhảy, nhạc, hài, thú cưng) để hồi phục.`;
+    phaseReasonVi = `Tải nhận thức phiên đạt ${Math.round(cognitiveFatigue * 100)}% sau chuỗi video học sâu — AI chèn 1–2 clip vi-nghỉ xả não ngắn để hồi sức rồi kéo mượt quay lại Tập trung.`;
+  } else if (hedonicDriftTriggered) {
+    phase = "hedonic_drift";
+    targetCognitiveLoad = 0.52;
+    phaseReasonVi = `Bạn đã xem liền ${Math.max(hedonicStreak, recentReliefIn5)} clip xả não/giải trí — AI chuyển mượt qua cầu nối động lực & học lồng giải trí để đưa bạn về nhịp Cân bằng → Tập trung.`;
+  } else if (confidenceBoostActive) {
+    phase = "confidence_boost";
+    effectiveBandShift = -0.8;
+    targetCognitiveLoad = 0.56;
+    phaseReasonVi = `Phát hiện độ khó gần đây hơi quá sức — AI tạm hạ bậc từ vựng mục tiêu xuống i-0.5..i trong tối đa ${confidenceBoostRemaining} video để lấy lại cảm giác làm chủ (tự thoát ngay nếu bạn lướt qua).`;
+  } else if (implicitDeepFlow) {
+    phase = "focus_flow";
+    targetCognitiveLoad = 0.76;
+    phaseReasonVi = `Bạn đã cuốn vào chuỗi ${deepLearningStreak} video ngoại ngữ liên tiếp — AI tự nâng lên Tập trung (Flow) và ưu tiên video dài luyện nghe đúng bậc i+1.`;
   } else if (params.isColdStart) {
     phase = "cold_start";
-    phaseReasonVi =
-      "Tài khoản đang khởi động lạnh — AI kết hợp nhịp sinh học theo giờ, độ tuổi/nhân khẩu học (nếu có) và video chất lượng cao để dò gu.";
+    phaseReasonVi = learningActive
+      ? "Khởi động phiên mới — AI kết hợp trình độ ngoại ngữ, khung giờ và gu thư giãn nền để tự điều chỉnh nhịp mượt ngay từ vài cú lướt đầu."
+      : "Khởi động phiên mới — AI kết hợp nhịp sinh học theo khung giờ và video chất lượng cao để bắt nhịp mượt cho bạn.";
   }
+
+  // Resolve Always-On Auto mode (chill | balanced | focus)
+  let autoMode: LearningMode = "balanced";
+  if (
+    phase === "study_aversion" ||
+    (phase === "mood_pivot" && pivotTargetTier === "low") ||
+    (phase === "relief_needed" && cognitiveFatigue >= reliefThreshold + 0.08)
+  ) {
+    autoMode = "chill";
+  } else if (
+    phase === "focus_flow" ||
+    (phase === "mood_pivot" && pivotTargetTier === "high") ||
+    focusMomentum >= 0.62
+  ) {
+    autoMode = "focus";
+  } else if (phase === "hedonic_drift" || phase === "confidence_boost" || phase === "relief_needed") {
+    autoMode = "balanced";
+  } else if (focusMomentum <= 0.34) {
+    autoMode = "chill";
+  }
+
+  // Check whether user's recent soft click-nudge should apply or yield smoothly to real-time behavior
+  let effectiveLearningMode: LearningMode = autoMode;
+  let learningModeSource: LearningModeSource = "auto";
+  if (softNudgeMode) {
+    const contradictedFocus =
+      softNudgeMode === "focus" &&
+      (studyAversionTriggered ||
+        (moodPivotTriggered && pivotTargetTier === "low") ||
+        (cognitiveFatigue >= reliefThreshold + 0.1 && !flowLock));
+    const contradictedChill =
+      softNudgeMode === "chill" &&
+      (flowLock ||
+        implicitDeepFlow ||
+        hedonicDriftTriggered ||
+        (moodPivotTriggered && pivotTargetTier === "high"));
+    if (!contradictedFocus && !contradictedChill) {
+      effectiveLearningMode = softNudgeMode;
+      learningModeSource = "user_nudge";
+    }
+  }
+
+  // ADR-0014 (rub-reco-v4.0): Single zone authority!
+  // Only resolveFocusZone() determines focusZone/effectiveLearningMode; phases adjust content, difficulty, and micro-breaks.
+  let focusScore = Number((focusMomentum * 100).toFixed(1));
+  let focusLanguage: FocusLanguage | null = null;
+  let exerciseIntensity = 0.65;
+  let softAnchorScore: number | null = null;
+  let softAnchorWeight = 0;
+  let midVideoMuted = false;
+
+  if (useV4 && params.evaluatedFocus) {
+    const evFocus = params.evaluatedFocus;
+    focusScore = evFocus.score;
+    effectiveLearningMode = evFocus.zone;
+    learningModeSource = evFocus.source;
+    focusMomentum = Number(clamp(evFocus.score / 100, 0.01, 0.99).toFixed(3));
+    focusLanguage = evFocus.focusLanguage;
+    exerciseIntensity = evFocus.exerciseIntensity;
+    softAnchorScore = evFocus.softAnchorScore;
+    softAnchorWeight = evFocus.anchorWeight;
+    midVideoMuted = evFocus.midVideoMuted;
+
+    // Explicit request-level mode override (ephemeral, read-only)
+    if (params.explicitModeOverride !== undefined) {
+      focusScore = MODE_ANCHOR_SCORES[params.explicitModeOverride];
+      effectiveLearningMode = params.explicitModeOverride;
+      learningModeSource = "user_nudge";
+      focusMomentum = Number(clamp(focusScore / 100, 0.01, 0.99).toFixed(3));
+    }
+
+    // Align targetCognitiveLoad smoothly along the 0-100 Focus Scale
+    if (phase === "balanced" || phase === "cold_start" || phase === "focus_flow") {
+      targetCognitiveLoad = clamp(0.18 + (focusScore / 100) * 0.68, 0.16, 0.88);
+    }
+  } else if (phase === "balanced" || phase === "cold_start") {
+    if (effectiveLearningMode === "focus") {
+      targetCognitiveLoad = clamp(Math.max(targetCognitiveLoad, 0.66), 0.34, 0.88);
+    } else if (effectiveLearningMode === "balanced") {
+      targetCognitiveLoad = clamp(targetCognitiveLoad + (learningActive ? 0.06 : 0), 0.24, 0.8);
+    } else {
+      targetCognitiveLoad = clamp(targetCognitiveLoad - 0.14, 0.16, 0.56);
+    }
+  }
+
+  const modeReasonVi = useV4
+    ? buildFocusModeReasonVi({
+        score: focusScore,
+        zone: effectiveLearningMode,
+        source: learningModeSource,
+        focusLanguage,
+      })
+    : learningModeSource === "user_nudge"
+      ? effectiveLearningMode === "focus"
+        ? "Bạn vừa chọn Tập trung — AI ưu tiên học sâu ngay và vẫn tự vi-nghỉ nếu thấy bạn chớm mỏi."
+        : effectiveLearningMode === "chill"
+          ? "Bạn vừa chọn Thư giãn — AI ưu tiên giải trí hợp gu trước, rồi sẽ tự bắc cầu mượt về Hòa hợp → Tập trung."
+          : "Bạn vừa chọn Hòa hợp — AI đan xen giải trí & học ngoại ngữ và tự nâng lên Tập trung khi bạn vào guồng."
+      : effectiveLearningMode === "focus"
+        ? "AI tự chuyển sang Tập trung — bạn đang vào guồng tốt, ưu tiên giữ mạch học sâu lâu nhất."
+        : effectiveLearningMode === "chill"
+          ? "AI tự hạ nhịp sang Thư giãn — xả não ngắn bằng nội dung nhẹ hợp gu để nạp lại năng lượng trước khi quay về Tập trung."
+          : "AI đang giữ nhịp Hòa hợp — đan xen giải trí & học lồng nhẹ để nâng mượt lên Tập trung đúng lúc.";
 
   return {
     weights,
@@ -1152,6 +1703,24 @@ function buildSessionState(params: {
     pivotTargetTier,
     phase,
     phaseReasonVi,
+    scienceNoteVi: PHASE_SCIENCE_NOTES_VI[phase],
+    learningMode: effectiveLearningMode,
+    learningModeSource,
+    focusMomentum,
+    focusScore,
+    focusZone: effectiveLearningMode,
+    focusLanguage,
+    exerciseIntensity,
+    softAnchorScore,
+    softAnchorWeight,
+    midVideoMuted,
+    modeReasonVi,
+    hedonicStreak,
+    studyAversionSkips,
+    deepLearningStreak,
+    motivationBridgeCooldown,
+    confidenceBoostRemaining,
+    effectiveBandShift,
   };
 }
 
@@ -1176,7 +1745,7 @@ function resolveEffectiveWeights(
     prior = 0.22;
     freshness = 0.1;
     explore = 0.12;
-  } else if (phase === "relief_needed") {
+  } else if (phase === "relief_needed" || phase === "study_aversion") {
     session = 0.22;
     longTerm = 0.22;
     circadian = 0.07;
@@ -1200,6 +1769,22 @@ function resolveEffectiveWeights(
     prior = 0.07;
     freshness = 0.04;
     explore = 0.04;
+  } else if (phase === "hedonic_drift") {
+    session = 0.24;
+    longTerm = 0.24;
+    circadian = 0.07;
+    pacing = 0.2;
+    prior = 0.12;
+    freshness = 0.05;
+    explore = 0.08;
+  } else if (phase === "confidence_boost") {
+    session = 0.3;
+    longTerm = 0.26;
+    circadian = 0.07;
+    pacing = 0.16;
+    prior = 0.1;
+    freshness = 0.05;
+    explore = 0.06;
   }
 
   const demo = clamp(demoPriorWeight, 0, 0.25);
@@ -1218,81 +1803,273 @@ function resolveEffectiveWeights(
   };
 }
 
-function resolveSlotPattern(
-  phase: RecoPhase,
-  pivotTargetTier: CognitiveTier | null,
-  exploreAppetite: number,
-): { pattern: RecoSlotType[]; slotMix: SlotMixSummary } {
-  let pattern: RecoSlotType[];
-  if (phase === "relief_needed") {
-    pattern = [
-      "relief",
-      "exploit",
-      "relief",
-      "explore",
-      "exploit",
-      "relief",
-      "exploit",
-      "explore",
-      "relief",
-      "fresh",
+interface SlotPlanItem {
+  slot: RecoSlotType;
+  targetArchetype: Exclude<VideoArchetype, "micro_exercise"> | null;
+  isFocusMicroBreak?: boolean;
+}
+
+function resolveSlotPlan(params: {
+  phase: RecoPhase;
+  pivotTargetTier: CognitiveTier | null;
+  exploreAppetite: number;
+  learningMode: LearningMode;
+  learningActive: boolean;
+  durationTier?: FeedDurationTier;
+  focusV4Enabled?: boolean;
+  focusScore?: number;
+  cognitiveFatigue?: number;
+}): { plan: SlotPlanItem[]; slotMix: SlotMixSummary } {
+  const { phase, pivotTargetTier, exploreAppetite, learningMode, learningActive, durationTier } =
+    params;
+  const focusV4Strict = Boolean(params.focusV4Enabled && learningMode === "focus" && learningActive);
+
+  // Dedicated Long-Form Listening tab: every slot focuses on deep comprehensible immersion
+  if (durationTier === "long") {
+    const plan: SlotPlanItem[] = [
+      { slot: "exploit", targetArchetype: learningActive ? "pure_study" : null },
+      { slot: "exploit", targetArchetype: learningActive ? "pure_study" : null },
+      { slot: "exploit", targetArchetype: learningActive ? "stealth_learning" : null },
+      { slot: "explore", targetArchetype: learningActive ? "pure_study" : null },
+      { slot: "exploit", targetArchetype: learningActive ? "pure_study" : null },
+      { slot: "exploit", targetArchetype: learningActive ? "pure_study" : null },
+      { slot: "explore", targetArchetype: learningActive ? "stealth_learning" : null },
+      { slot: "exploit", targetArchetype: learningActive ? "pure_study" : null },
+      { slot: "exploit", targetArchetype: learningActive ? "pure_study" : null },
+      { slot: "fresh", targetArchetype: learningActive ? "pure_study" : null },
     ];
+    return { plan, slotMix: { exploit: 70, relief: 0, explore: 20, fresh: 10 } };
+  }
+
+  let plan: SlotPlanItem[];
+
+  if (focusV4Strict && phase !== "hedonic_drift") {
+    // ADR-0014 Focus Immersion Plan: sustained single-language deep learning + tactical target-language micro-breaks
+    const isConfidence = phase === "confidence_boost";
+    const needEarlyBreak =
+      (params.cognitiveFatigue ?? 0) >= 0.5 ||
+      phase === "relief_needed" ||
+      phase === "study_aversion";
+    const skipMidBreak = (params.focusScore ?? 75) >= 88 && (params.cognitiveFatigue ?? 0) < 0.35;
+    plan = [
+      { slot: "exploit", targetArchetype: isConfidence ? "stealth_learning" : "pure_study" },
+      { slot: "exploit", targetArchetype: "pure_study" },
+      { slot: "exploit", targetArchetype: isConfidence ? "stealth_learning" : "pure_study" },
+      needEarlyBreak
+        ? { slot: "relief", targetArchetype: "motivation_bridge", isFocusMicroBreak: true }
+        : { slot: "explore", targetArchetype: "pure_study" },
+      { slot: "exploit", targetArchetype: "pure_study" },
+      { slot: "exploit", targetArchetype: "pure_study" },
+      { slot: "exploit", targetArchetype: "stealth_learning" },
+      skipMidBreak
+        ? { slot: "exploit", targetArchetype: "pure_study" }
+        : { slot: "relief", targetArchetype: "motivation_bridge", isFocusMicroBreak: true },
+      { slot: "explore", targetArchetype: "pure_study" },
+      { slot: "fresh", targetArchetype: "pure_study" },
+    ];
+    const counts = { exploit: 0, relief: 0, explore: 0, fresh: 0 };
+    for (const item of plan) counts[item.slot] += 10;
+    return { plan, slotMix: counts };
+  }
+
+  if (phase === "study_aversion") {
+    // Sweller CLT + Kaplan ART + Schultz RPE: 1-2 short dopamine micro-breaks (m_relief=0) -> stealth_learning -> study
+    plan = [
+      { slot: "relief", targetArchetype: "pure_relief" },
+      { slot: "exploit", targetArchetype: "stealth_learning" },
+      { slot: "relief", targetArchetype: "pure_relief" },
+      { slot: "explore", targetArchetype: "stealth_learning" },
+      { slot: "exploit", targetArchetype: "stealth_learning" },
+      { slot: "exploit", targetArchetype: "pure_study" },
+      { slot: "explore", targetArchetype: "stealth_learning" },
+      { slot: "exploit", targetArchetype: "pure_study" },
+      { slot: "relief", targetArchetype: "pure_relief" },
+      { slot: "fresh", targetArchetype: "stealth_learning" },
+    ];
+  } else if (phase === "hedonic_drift") {
+    // Hedonic Adaptation + Deci & Ryan SDT: 1 Motivation Bridge -> Stealth Learning -> Deep Learning
+    plan = [
+      { slot: "exploit", targetArchetype: "motivation_bridge" },
+      { slot: "exploit", targetArchetype: "stealth_learning" },
+      { slot: "exploit", targetArchetype: "pure_study" },
+      { slot: "explore", targetArchetype: "stealth_learning" },
+      { slot: "exploit", targetArchetype: "pure_study" },
+      { slot: "exploit", targetArchetype: "stealth_learning" },
+      { slot: "relief", targetArchetype: "pure_relief" },
+      { slot: "exploit", targetArchetype: "pure_study" },
+      { slot: "explore", targetArchetype: "pure_study" },
+      { slot: "fresh", targetArchetype: "pure_study" },
+    ];
+  } else if (phase === "confidence_boost") {
+    // Csikszentmihalyi Flow + Krashen Affective Filter: i-0.5..i wins via stealth + accessible pure_study
+    plan = [
+      { slot: "exploit", targetArchetype: "stealth_learning" },
+      { slot: "exploit", targetArchetype: "pure_study" },
+      { slot: "exploit", targetArchetype: "stealth_learning" },
+      { slot: "exploit", targetArchetype: "pure_study" },
+      { slot: "explore", targetArchetype: "stealth_learning" },
+      { slot: "exploit", targetArchetype: "pure_study" },
+      { slot: "relief", targetArchetype: "pure_relief" },
+      { slot: "exploit", targetArchetype: "pure_study" },
+      { slot: "explore", targetArchetype: "pure_study" },
+      { slot: "fresh", targetArchetype: "pure_study" },
+    ];
+  } else if (phase === "relief_needed") {
+    // ART Micro-Break: slot 0 is pure_relief, then bridge smoothly back into stealth -> study
+    plan = learningActive
+      ? [
+          { slot: "relief", targetArchetype: "pure_relief" },
+          { slot: "exploit", targetArchetype: "stealth_learning" },
+          { slot: "relief", targetArchetype: "pure_relief" },
+          { slot: "explore", targetArchetype: "stealth_learning" },
+          { slot: "exploit", targetArchetype: "pure_study" },
+          { slot: "exploit", targetArchetype: "stealth_learning" },
+          { slot: "explore", targetArchetype: "pure_study" },
+          { slot: "exploit", targetArchetype: "pure_study" },
+          { slot: "relief", targetArchetype: "pure_relief" },
+          { slot: "fresh", targetArchetype: "stealth_learning" },
+        ]
+      : (
+          [
+            "relief",
+            "exploit",
+            "relief",
+            "explore",
+            "exploit",
+            "relief",
+            "exploit",
+            "explore",
+            "relief",
+            "fresh",
+          ] as RecoSlotType[]
+        ).map((slot) => ({ slot, targetArchetype: null }));
   } else if (phase === "mood_pivot") {
-    if (pivotTargetTier === "high") {
-      pattern = [
-        "explore",
-        "exploit",
-        "explore",
-        "fresh",
-        "exploit",
-        "explore",
-        "exploit",
-        "relief",
-        "explore",
-        "exploit",
-      ];
-    } else {
-      pattern = [
-        "relief",
-        "explore",
-        "relief",
-        "explore",
-        "exploit",
-        "relief",
-        "explore",
-        "exploit",
-        "fresh",
-        "relief",
-      ];
-    }
+    const slots: RecoSlotType[] =
+      pivotTargetTier === "high"
+        ? [
+            "explore",
+            "exploit",
+            "explore",
+            "fresh",
+            "exploit",
+            "explore",
+            "exploit",
+            "relief",
+            "explore",
+            "exploit",
+          ]
+        : [
+            "relief",
+            "explore",
+            "relief",
+            "explore",
+            "exploit",
+            "relief",
+            "explore",
+            "exploit",
+            "fresh",
+            "relief",
+          ];
+    plan = slots.map((slot) => ({
+      slot,
+      targetArchetype: learningActive
+        ? slot === "relief"
+          ? "pure_relief"
+          : pivotTargetTier === "high"
+            ? "pure_study"
+            : "stealth_learning"
+        : null,
+    }));
   } else if (phase === "focus_flow") {
-    pattern = [
-      "exploit",
-      "exploit",
-      "exploit",
-      "exploit",
-      "explore",
-      "exploit",
-      "exploit",
-      "exploit",
-      "explore",
-      "fresh",
+    plan = [
+      { slot: "exploit", targetArchetype: learningActive ? "pure_study" : null },
+      { slot: "exploit", targetArchetype: learningActive ? "pure_study" : null },
+      { slot: "exploit", targetArchetype: learningActive ? "pure_study" : null },
+      { slot: "exploit", targetArchetype: learningActive ? "stealth_learning" : null },
+      { slot: "explore", targetArchetype: learningActive ? "pure_study" : null },
+      { slot: "exploit", targetArchetype: learningActive ? "pure_study" : null },
+      { slot: "exploit", targetArchetype: learningActive ? "pure_study" : null },
+      { slot: "exploit", targetArchetype: learningActive ? "pure_study" : null },
+      { slot: "explore", targetArchetype: learningActive ? "stealth_learning" : null },
+      { slot: "fresh", targetArchetype: learningActive ? "pure_study" : null },
     ];
   } else if (phase === "cold_start") {
-    pattern = [
-      "exploit",
-      "explore",
-      "exploit",
-      "relief",
-      "exploit",
-      "explore",
-      "exploit",
-      "explore",
-      "exploit",
-      "fresh",
-    ];
+    plan = learningActive
+      ? [
+          { slot: "exploit", targetArchetype: learningMode === "chill" ? "stealth_learning" : "pure_study" },
+          { slot: "exploit", targetArchetype: "stealth_learning" },
+          { slot: "explore", targetArchetype: "pure_study" },
+          { slot: "relief", targetArchetype: "pure_relief" },
+          { slot: "exploit", targetArchetype: "pure_study" },
+          { slot: "explore", targetArchetype: "stealth_learning" },
+          { slot: "exploit", targetArchetype: "pure_study" },
+          { slot: "explore", targetArchetype: "pure_study" },
+          { slot: "exploit", targetArchetype: "stealth_learning" },
+          { slot: "fresh", targetArchetype: "pure_study" },
+        ]
+      : (
+          [
+            "exploit",
+            "explore",
+            "exploit",
+            "relief",
+            "exploit",
+            "explore",
+            "exploit",
+            "explore",
+            "exploit",
+            "fresh",
+          ] as RecoSlotType[]
+        ).map((slot) => ({ slot, targetArchetype: null }));
+  } else if (learningActive) {
+    if (learningMode === "focus") {
+      plan = [
+        { slot: "exploit", targetArchetype: "pure_study" },
+        { slot: "exploit", targetArchetype: "pure_study" },
+        { slot: "exploit", targetArchetype: "stealth_learning" },
+        { slot: "exploit", targetArchetype: "pure_study" },
+        { slot: "explore", targetArchetype: "pure_study" },
+        { slot: "exploit", targetArchetype: "pure_study" },
+        { slot: "exploit", targetArchetype: "stealth_learning" },
+        { slot: "relief", targetArchetype: "pure_relief" },
+        { slot: "exploit", targetArchetype: "pure_study" },
+        { slot: "fresh", targetArchetype: "pure_study" },
+      ];
+    } else if (learningMode === "chill") {
+      plan = [
+        { slot: "exploit", targetArchetype: "stealth_learning" },
+        { slot: "exploit", targetArchetype: null },
+        { slot: "relief", targetArchetype: "pure_relief" },
+        { slot: "explore", targetArchetype: "stealth_learning" },
+        { slot: "exploit", targetArchetype: "pure_study" },
+        { slot: "relief", targetArchetype: "pure_relief" },
+        { slot: "exploit", targetArchetype: "stealth_learning" },
+        { slot: "explore", targetArchetype: null },
+        { slot: "exploit", targetArchetype: null },
+        { slot: "fresh", targetArchetype: "stealth_learning" },
+      ];
+    } else {
+      // Balanced mode: smooth neutral bridge (60% study/stealth exploit, 20% explore, 10% relief, 10% fresh)
+      plan = [
+        { slot: "exploit", targetArchetype: "pure_study" },
+        { slot: "exploit", targetArchetype: "stealth_learning" },
+        { slot: "exploit", targetArchetype: "pure_study" },
+        { slot: "explore", targetArchetype: "pure_study" },
+        { slot: "exploit", targetArchetype: "pure_study" },
+        { slot: "relief", targetArchetype: "pure_relief" },
+        { slot: "exploit", targetArchetype: "stealth_learning" },
+        { slot: "exploit", targetArchetype: "pure_study" },
+        { slot: "explore", targetArchetype: "stealth_learning" },
+        { slot: "fresh", targetArchetype: "pure_study" },
+      ];
+    }
+    if (exploreAppetite >= 0.4) {
+      plan[6] = { slot: "explore", targetArchetype: plan[6]?.targetArchetype ?? null };
+    } else if (exploreAppetite <= -0.4) {
+      plan[8] = { slot: "exploit", targetArchetype: plan[8]?.targetArchetype ?? null };
+    }
   } else {
-    pattern = [
+    const slots: RecoSlotType[] = [
       "exploit",
       "exploit",
       "exploit",
@@ -1305,29 +2082,34 @@ function resolveSlotPattern(
       "fresh",
     ];
     if (exploreAppetite >= 0.4) {
-      pattern[6] = "explore";
+      slots[6] = "explore";
     } else if (exploreAppetite <= -0.4) {
-      pattern[7] = "exploit";
+      slots[7] = "exploit";
     }
+    plan = slots.map((slot) => ({ slot, targetArchetype: null }));
   }
 
   const counts = { exploit: 0, relief: 0, explore: 0, fresh: 0 };
-  for (const s of pattern) counts[s] += 10;
-  return { pattern, slotMix: counts };
+  for (const item of plan) counts[item.slot] += 10;
+  return { plan, slotMix: counts };
 }
 
-function stableHashFloat(input: string): number {
-  let h = 2166136261;
+function extendHash(input: string, h = 2166136261): number {
   for (let i = 0; i < input.length; i += 1) {
     h ^= input.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
-  return ((h >>> 0) % 10000) / 10000;
+  return h >>> 0;
 }
 
 function buildReasonLabel(params: {
   slot: RecoSlotType;
   phase: RecoPhase;
+  targetArchetype: Exclude<VideoArchetype, "micro_exercise"> | null;
+  archetype: Exclude<VideoArchetype, "micro_exercise">;
+  learningUtility: number | null;
+  matchedReviewCount: number;
+  durationSec: number | null;
   session: number;
   longTerm: number;
   circadian: number;
@@ -1339,14 +2121,33 @@ function buildReasonLabel(params: {
 }): string {
   if (params.seenPenalty > 0.25) return "Quay vòng video cũ";
   if (params.slot === "relief") {
+    if (params.phase === "study_aversion") return "Vi-nghỉ nạp dopamine (m_relief=0)";
     if (params.phase === "mood_pivot") return "Đổi mood sang giải trí nhẹ";
-    if (params.phase === "relief_needed") return "Xả não đổi vị sau chuỗi nặng";
+    if (params.phase === "relief_needed") return "Vi-nghỉ xả não hồi phục (ART)";
     return "Đổi vị nhẹ nhàng";
+  }
+  if (params.targetArchetype === "motivation_bridge" && params.archetype === "motivation_bridge") {
+    return "Cầu nối động lực quay lại học";
+  }
+  if (params.phase === "confidence_boost" && params.learningUtility !== null && params.learningUtility >= 0.55) {
+    return "Video vừa sức (i-0.5..i) lấy lại đà";
+  }
+  if (params.matchedReviewCount > 0) {
+    return `Ôn ${params.matchedReviewCount} từ vựng OnlyDict trong ngữ cảnh`;
+  }
+  if (params.durationSec !== null && params.durationSec >= 180 && params.learningUtility !== null && params.learningUtility >= 0.55) {
+    return "Video dài luyện nghe sâu đúng trình độ";
+  }
+  if (params.targetArchetype === "stealth_learning" && params.archetype === "stealth_learning" && params.learningUtility !== null) {
+    return "Học ngoại ngữ lồng giải trí nhẹ";
   }
   if (params.slot === "explore") {
     return params.phase === "mood_pivot" ? "Thăm dò mood mới" : "Khám phá chủ đề/kênh mới";
   }
   if (params.slot === "fresh") return "Video mới vào kho";
+  if (params.learningUtility !== null && params.learningUtility >= 0.62) {
+    return params.phase === "focus_flow" ? "Học sâu đúng bậc i+1 (Flow)" : "Khớp trình độ ngoại ngữ (i+1)";
+  }
   if (params.isColdStart) {
     return params.demoPrior >= 0.1 ? "Gợi ý khởi đầu theo hồ sơ" : "Top chất lượng khởi đầu";
   }
@@ -1472,7 +2273,14 @@ function buildAiSummaryVi(params: {
   if (posCreators.length > 0) {
     parts.push(`Kênh hợp gu: ${posCreators.map((c) => `@${c.label}`).join(", ")}.`);
   }
-  if (params.phase === "mood_pivot" || params.phase === "relief_needed" || params.phase === "focus_flow") {
+  if (
+    params.phase === "mood_pivot" ||
+    params.phase === "relief_needed" ||
+    params.phase === "focus_flow" ||
+    params.phase === "hedonic_drift" ||
+    params.phase === "study_aversion" ||
+    params.phase === "confidence_boost"
+  ) {
     parts.push(params.phaseReasonVi);
   } else if (posSessionTopics.length > 0) {
     parts.push(
@@ -1524,7 +2332,10 @@ function compileEntryReco(
     };
   }
   const topicKey = entry.video.primaryTopic;
+  const reference = entry.video.ingestedAt || entry.video.publishedAt;
   return {
+    referenceMs: reference ? Date.parse(reference) : NaN,
+    defaultArchetype: classifyVideoArchetype(entry, psych, null),
     features,
     compiledFeatures,
     psych,
@@ -1567,17 +2378,59 @@ function getOrBuildCatalogIndex(allCatalog: readonly IndexedVideo[]): CatalogRec
   return index;
 }
 
+// Warm only catalog-derived values. All viewer signals are still read per request.
+export function prepareRecommendationIndex(catalog: readonly IndexedVideo[]): void {
+  getOrBuildCatalogIndex(catalog);
+}
+
+function resolveCandidateLangInfo(
+  entry: IndexedVideo,
+  learning: LiveLearningCandidateScore | null,
+  learningStore: LearningShadowStore | null,
+): { lang: string | null; isBilingualMixed: boolean } {
+  if (learning) {
+    return { lang: learning.language, isBilingualMixed: learning.isBilingualMixed };
+  }
+  const ling = learningStore?.getVideoLinguistics(entry.video.key);
+  if (ling) {
+    return { lang: ling.language, isBilingualMixed: ling.isBilingualMixed };
+  }
+  const raw = (entry.video.videoLanguage ?? "").trim().toLowerCase().split(/[-_]/)[0] ?? "";
+  return { lang: raw.length >= 2 ? raw : null, isBilingualMixed: false };
+}
+
 export class RecommendationEngine {
   private readonly store: RecoStore;
+  private readonly learningStore: LearningShadowStore | null;
+  private readonly featureFlags: RubFeatureFlags;
 
-  constructor(store: RecoStore) {
+  constructor(
+    store: RecoStore,
+    learningStore?: LearningShadowStore | null,
+    featureFlags?: Partial<RubFeatureFlags>,
+  ) {
     this.store = store;
+    this.learningStore = learningStore ?? null;
+    this.featureFlags = resolveFeatureFlags(process.env, featureFlags);
+  }
+
+  getFeatureFlags(): RubFeatureFlags {
+    return { ...this.featureFlags };
+  }
+
+  getFormulaVersion(): string {
+    return this.featureFlags.focusV4Enabled ? FORMULA_VERSION : LEGACY_FORMULA_VERSION;
   }
 
   private buildRuntimeContext(params: {
     userId: string;
     allCatalog: readonly IndexedVideo[];
+    candidates?: readonly IndexedVideo[];
+    excludeKeys?: ReadonlySet<string>;
     recentShownEntries?: readonly IndexedVideo[];
+    durationTier?: FeedDurationTier;
+    learningModeOverride?: LearningMode;
+    focusLanguageOverride?: FocusLanguage;
     eventLimit?: number;
     nowMs: number;
   }) {
@@ -1612,19 +2465,108 @@ export class RecommendationEngine {
     const circadianTargetLoad = resolveCircadianTargetLoad(currentTimeBucket, bucketSamples);
     const isColdStart = profile.eventCount < 3;
     const tastePrefs = profile.tastePrefs ?? DEFAULT_PROFILE_TASTE_PREFS;
+    const availableFocusLanguages: FocusLanguage[] = profile.learningProfiles
+      .filter((lp): lp is typeof lp & { code: FocusLanguage } => lp.code === "en" || lp.code === "zh")
+      .map((lp) => lp.code);
+    const defaultFocusLanguage = this.store.resolveDefaultFocusLanguage(profile);
+
+    // Pure-read evaluation of persistent viewer_focus_state (NEVER mutates storage on GET!)
+    const focusV4Enabled = this.featureFlags.focusV4Enabled;
+    const dbFocusState = focusV4Enabled ? this.store.getFocusState(params.userId) : null;
+    const rawEvaluatedFocus = focusV4Enabled
+      ? evaluateEffectiveFocus(dbFocusState, {
+          nowMs: params.nowMs,
+          timezone: profile.timezone,
+          learnVsFunSlider: tastePrefs.learnVsFun,
+          learningActive: availableFocusLanguages.length > 0,
+          defaultFocusLanguage,
+        })
+      : null;
+    const effectiveFocusLanguage: FocusLanguage | null =
+      params.focusLanguageOverride ??
+      rawEvaluatedFocus?.focusLanguage ??
+      defaultFocusLanguage;
+    const evaluatedFocus: EvaluatedFocusState | null = rawEvaluatedFocus
+      ? { ...rawEvaluatedFocus, focusLanguage: effectiveFocusLanguage }
+      : null;
+
+    // Language-scoped exercise history so mistakes in one language don't skew another
+    const recentExerciseSubmissions = this.store.getRecentExerciseSubmissions(
+      params.userId,
+      8,
+      focusV4Enabled && effectiveFocusLanguage ? { language: effectiveFocusLanguage } : undefined,
+    );
+
+    // Build live learning context from Stage 7 warehouse_linguistics.sqlite3 + synced OnlyDict review cache
+    let liveLearningCtx: LiveLearningContext | null = null;
+    if (this.learningStore && profile.learningProfiles.length > 0) {
+      const learnerCache = this.store.getLearnerSyncCache(params.userId);
+      const cachedTerms = learnerCache
+        ? extractReviewTermsFromLearnerCache(learnerCache, undefined, 60).map((term) => ({
+            term,
+            urgency: 0.9,
+          }))
+        : [];
+      liveLearningCtx = this.learningStore.buildLiveLearningContext({
+        learningProfiles: profile.learningProfiles,
+        reviewTerms: cachedTerms,
+        bandShift: 0,
+        focusLanguageOverride: effectiveFocusLanguage,
+      });
+    }
+
+    const watchedKeys = new Set<string>();
+    let reliefExposureCount = 0;
+    for (const [vk, inter] of interactions.entries()) {
+      if (inter.watchCount > 0) {
+        watchedKeys.add(vk);
+        const compiledWatched = compiledByKey.get(vk);
+        if (
+          compiledWatched &&
+          (compiledWatched.psych.cognitiveTier === "low" ||
+            compiledWatched.defaultArchetype === "pure_relief")
+        ) {
+          reliefExposureCount += inter.watchCount;
+        }
+      }
+    }
+    const activeCandidates = params.candidates ?? params.allCatalog;
+    const preliminaryZone = params.learningModeOverride ?? evaluatedFocus?.zone ?? "balanced";
+    const easyCandidateCount = liveLearningCtx
+      ? liveLearningCtx.countEasyCandidates(
+          activeCandidates,
+          params.excludeKeys,
+          watchedKeys,
+          focusV4Enabled && preliminaryZone === "focus" ? effectiveFocusLanguage : null,
+        )
+      : 0;
 
     const sessionState = buildSessionState({
       recentEvents,
       recentShownEntries: params.recentShownEntries,
+      recentExerciseSubmissions,
       featuresByKey,
       psychByKey,
       catalogByKey,
       affinities,
+      currentTimeBucket,
       circadianTargetLoad,
       learnVsFunSlider: tastePrefs.learnVsFun,
+      nudgedMode: tastePrefs.learningMode ?? null,
+      nudgedAtIso: tastePrefs.learningModeNudgedAt ?? null,
+      explicitModeOverride: params.learningModeOverride,
+      liveLearningCtx,
+      easyCandidateCount,
       isColdStart,
       nowMs: params.nowMs,
+      focusV4Enabled,
+      evaluatedFocus,
     });
+    const learningMode = sessionState.learningMode;
+    const focusScore = sessionState.focusScore;
+    const languagePolicy: LanguagePolicyMode = focusV4Enabled
+      ? resolveLanguagePolicy(learningMode, focusScore, effectiveFocusLanguage !== null)
+      : "none";
 
     const demoCtx = buildDemographicContext({
       birthDate: profile.birthDate,
@@ -1635,11 +2577,22 @@ export class RecommendationEngine {
     });
 
     const weights = resolveEffectiveWeights(demoCtx.priorWeight, sessionState.phase);
-    const { pattern: slotPattern, slotMix } = resolveSlotPattern(
-      sessionState.phase,
-      sessionState.pivotTargetTier,
-      tastePrefs.exploreAppetite,
-    );
+    const { plan: slotPlan, slotMix } = resolveSlotPlan({
+      phase: sessionState.phase,
+      pivotTargetTier: sessionState.pivotTargetTier,
+      exploreAppetite: tastePrefs.exploreAppetite,
+      learningMode,
+      learningActive: liveLearningCtx !== null,
+      durationTier: params.durationTier,
+      focusV4Enabled,
+      focusScore,
+      cognitiveFatigue: sessionState.cognitiveFatigue,
+    });
+
+    const lambdaModePhase =
+      liveLearningCtx !== null
+        ? resolveLambdaModePhase(learningMode, sessionState.phase, tastePrefs.learnVsFun)
+        : 0;
 
     return {
       profile,
@@ -1655,10 +2608,20 @@ export class RecommendationEngine {
       compiledByKey,
       platformStats,
       isColdStart,
+      focusV4Enabled,
+      learningMode,
+      focusScore,
+      focusLanguage: effectiveFocusLanguage,
+      availableFocusLanguages,
+      languagePolicy,
+      reliefExposureCount,
+      liveLearningCtx,
+      lambdaModePhase,
+      durationTier: params.durationTier,
       sessionState,
       demoCtx,
       weights,
-      slotPattern,
+      slotPlan,
       slotMix,
     };
   }
@@ -1670,6 +2633,11 @@ export class RecommendationEngine {
     limit: number;
     excludeKeys?: ReadonlySet<string>;
     recentShownEntries?: readonly IndexedVideo[];
+    durationTier?: FeedDurationTier;
+    learningModeOverride?: LearningMode;
+    focusLanguageOverride?: FocusLanguage;
+    planOffset?: number;
+    previousPlan?: { phase: RecoPhase; activeMode: LearningMode; planIndex: number };
     sessionSalt?: string;
     nowMs?: number;
     deterministic?: boolean;
@@ -1683,7 +2651,12 @@ export class RecommendationEngine {
       this.buildRuntimeContext({
         userId: params.userId,
         allCatalog,
+        candidates: params.candidates,
+        excludeKeys,
         recentShownEntries: params.recentShownEntries,
+        durationTier: params.durationTier,
+        learningModeOverride: params.learningModeOverride,
+        focusLanguageOverride: params.focusLanguageOverride,
         eventLimit: 45,
         nowMs,
       });
@@ -1695,6 +2668,8 @@ export class RecommendationEngine {
     }
     const windowBucket = Math.floor(nowMs / (15 * 60 * 1000));
     const saltBase = params.sessionSalt || `${params.userId}:${windowBucket}`;
+    // FNV-1a is incremental. Hash the common prefix once without changing tie breaks.
+    const saltHash = extendHash(`${saltBase}:`);
 
     interface ScoredCandidate {
       entry: IndexedVideo;
@@ -1702,6 +2677,11 @@ export class RecommendationEngine {
       topicKey: string | null;
       bigTopicKey: string | null;
       psych: VideoPsychologyProfile;
+      archetype: Exclude<VideoArchetype, "micro_exercise">;
+      learning: LiveLearningCandidateScore | null;
+      lang: string | null;
+      isBilingualMixed: boolean;
+      learningSignal: number;
       session: number;
       longTerm: number;
       circadian: number;
@@ -1712,6 +2692,8 @@ export class RecommendationEngine {
       explore: number;
       seenPenalty: number;
       satiationPenalty: number;
+      directCoolingPenalty: number;
+      slotCoolingPenalty: number;
       jitter: number;
       exploitScore: number;
       reliefRankScore: number;
@@ -1723,6 +2705,8 @@ export class RecommendationEngine {
     const pool: ScoredCandidate[] = [];
     const hasSessionEvents = ctx.sessionState.recentEventCount > 0;
     const hasDecayedAffinities = decayedAffinities.size > 0;
+    const learningActive = ctx.liveLearningCtx !== null;
+    const effectiveBandShift = ctx.sessionState.effectiveBandShift;
 
     for (const entry of params.candidates) {
       if (excludeKeys.has(entry.video.key)) continue;
@@ -1733,6 +2717,19 @@ export class RecommendationEngine {
       const creatorKey = compiled.creatorKey;
       const topicKey = entry.video.primaryTopic;
       const bigTopicKey = entry.video.bigTopic;
+      const learning = ctx.liveLearningCtx
+        ? ctx.liveLearningCtx.scoreCandidate(entry, psych, effectiveBandShift)
+        : null;
+      const langInfo = resolveCandidateLangInfo(entry, learning, this.learningStore);
+      // ADR-0014 Strict Single-Language Immersion: in Focus, exclude null and non-target languages across ALL slots & fallbacks!
+      if (ctx.languagePolicy === "strict" && ctx.focusLanguage && langInfo.lang !== ctx.focusLanguage) {
+        continue;
+      }
+      const archetype = learning?.archetype ?? compiled.defaultArchetype;
+      // Center learning signal in [-0.24, +1.0] ONLY applied on slots with m_slot > 0 (never on relief!)
+      const learningSignal = learning
+        ? clamp((learning.learningUtility - 0.3) * 1.4, -0.32, 1.0)
+        : -0.24;
 
       // 1. Short-term session score + immediate quick-skip cooling
       const isCreatorCooled = ctx.sessionState.cooledCreators.has(creatorKey);
@@ -1779,7 +2776,11 @@ export class RecommendationEngine {
       // 4. Cognitive Load & Mood Pacing fit
       const loadDiff = Math.abs(psych.cognitiveLoad - ctx.sessionState.targetCognitiveLoad);
       let pacingScore = clamp(1 - 2.1 * loadDiff, -1, 1);
-      if (ctx.sessionState.phase === "relief_needed" || ctx.sessionState.phase === "mood_pivot") {
+      if (
+        ctx.sessionState.phase === "relief_needed" ||
+        ctx.sessionState.phase === "mood_pivot" ||
+        ctx.sessionState.phase === "study_aversion"
+      ) {
         if (ctx.sessionState.cooledCognitiveTiers.has(psych.cognitiveTier)) {
           pacingScore = clamp(pacingScore - 0.35, -1, 1);
         }
@@ -1798,7 +2799,7 @@ export class RecommendationEngine {
       const prior = compiled.priorQuality;
 
       // 7. Freshness
-      const freshness = computeFreshness(entry.video, nowMs);
+      const freshness = computeFreshness(compiled.referenceMs, nowMs);
 
       // 8. UCB-inspired exploration bonus
       const creatorExp = ctx.affinities.get(compiled.creatorAffinityKey)?.exposureCount ?? 0;
@@ -1824,11 +2825,12 @@ export class RecommendationEngine {
         satiationPenalty += Math.min(0.28, (bigCount - 1) * 0.09);
       }
       if (
-        ctx.sessionState.phase === "relief_needed" &&
+        (ctx.sessionState.phase === "relief_needed" ||
+          ctx.sessionState.phase === "study_aversion") &&
         !ctx.sessionState.flowLock &&
         psych.cognitiveTier === "high"
       ) {
-        satiationPenalty += 0.24 * ctx.sessionState.cognitiveFatigue;
+        satiationPenalty += 0.24 * Math.max(0.5, ctx.sessionState.cognitiveFatigue);
       }
       satiationPenalty = clamp(satiationPenalty, 0, 0.72);
 
@@ -1841,7 +2843,7 @@ export class RecommendationEngine {
       // 11. Gentle tie-breaking jitter (kept small so behavioral deltas always dominate)
       const jitter = params.deterministic
         ? 0
-        : (stableHashFloat(`${saltBase}:${entry.video.key}`) - 0.5) * 0.038;
+        : ((extendHash(entry.video.key, saltHash) % 10000) / 10000 - 0.5) * 0.038;
 
       const exploitScore =
         ctx.weights.session * sessionScore +
@@ -1857,20 +2859,38 @@ export class RecommendationEngine {
         satiationPenalty -
         directCoolingPenalty;
 
-      // Relief / Palate-Cleanser ranking: strongly prefers low-load light videos matching secondary personal taste + high quality
+      // Relief / Palate-Cleanser ranking (Contract 5.2: m_relief = 0.0 -> ZERO learning penalty!)
+      // 3-tier personalized relaxation: personal relief taste (long-term + session) + universal baseline
+      // (dance / biến hình / comedy / pets) + soft gender-calibrated prior decaying by reliefExposureCount.
       const reliefBase = 1 - psych.cognitiveLoad;
       const reliefTierBonus =
         psych.cognitiveTier === "low" ? 0.28 : psych.cognitiveTier === "medium" ? -0.02 : -0.45;
+      const reliefArchetypeBonus =
+        archetype === "pure_relief" ? 0.22 : archetype === "pure_study" ? -0.26 : 0;
+      const durSec = entry.video.durationSec ?? 0;
+      const reliefShortMicroBreakBonus =
+        durSec > 0 && durSec <= 45 ? 0.1 : durSec >= 180 ? -0.25 : 0;
+      const reliefPrior = scoreReliefCandidatePrior({
+        entry,
+        psych,
+        gender: ctx.profile.gender,
+        reliefExposureCount: ctx.reliefExposureCount,
+      });
+      const personalReliefTaste =
+        0.28 * longTermScore + (hasSessionEvents ? 0.16 * sessionScore : 0);
       const slotCoolingPenalty =
         (isCreatorCooled ? 0.42 : 0) +
         (isTopicCooled ? (topicSkipStreak >= 2 ? 0.4 : 0.28) : 0) +
         (isBigTopicCooled ? 0.28 : 0) +
         (isTierCooled ? 0.28 : 0);
       const reliefRankScore =
-        0.44 * reliefBase +
+        0.4 * reliefBase +
         reliefTierBonus +
-        0.24 * Math.max(-0.2, longTermScore) +
-        0.22 * prior +
+        reliefArchetypeBonus +
+        reliefShortMicroBreakBonus +
+        reliefPrior +
+        personalReliefTaste +
+        0.2 * prior +
         0.1 * explore +
         (unwatched ? 0.18 : -0.5) +
         jitter -
@@ -1904,6 +2924,11 @@ export class RecommendationEngine {
         topicKey,
         bigTopicKey,
         psych,
+        archetype,
+        learning,
+        lang: langInfo.lang,
+        isBilingualMixed: langInfo.isBilingualMixed,
+        learningSignal,
         session: sessionScore,
         longTerm: longTermScore,
         circadian: circadianScore,
@@ -1914,6 +2939,8 @@ export class RecommendationEngine {
         explore,
         seenPenalty,
         satiationPenalty,
+        directCoolingPenalty,
+        slotCoolingPenalty,
         jitter,
         exploitScore,
         reliefRankScore,
@@ -1923,7 +2950,7 @@ export class RecommendationEngine {
       });
     }
 
-    // Stage 4: Dynamic Waveform Slot-Mixed Diversity Re-Ranking
+    // Stage 4: Dynamic Waveform Slot-Mixed Diversity & Learning-Modulated Re-Ranking (rub-reco-v3.0)
     const selected: RankedVideoResult[] = [];
     const usedKeys = new Set<string>();
 
@@ -1932,6 +2959,7 @@ export class RecommendationEngine {
     const recentBigTopics: Array<string | null> = [];
     const recentTiers: CognitiveTier[] = [];
     const recentPlatforms: Platform[] = [];
+    const recentWasLong: boolean[] = [];
     for (const prev of params.recentShownEntries ?? []) {
       const slug = (prev.video.accountHandle || prev.video.creator || "unknown")
         .trim()
@@ -1944,12 +2972,78 @@ export class RecommendationEngine {
         (ctx.psychByKey.get(prev.video.key) ?? profileVideoPsychology(prev)).cognitiveTier,
       );
       recentPlatforms.push(prev.video.platform);
+      recentWasLong.push((prev.video.durationSec ?? 0) >= 180);
     }
 
     const targetCount = Math.min(params.limit, pool.length);
+    const isLongFeedMode = ctx.durationTier === "long";
 
+    // ADR-0014 Focus Duration Fallback Ladder (>=600s -> >=300s -> >=180s) + Micro-Break supply check
+    let focusFallbackMinDurationSec = 600;
+    let hasShortMicroBreak = false;
+    let hasRelaxedMicroBreak = false;
+    if (ctx.focusV4Enabled && ctx.learningMode === "focus") {
+      let unwatched600 = 0;
+      let unwatched300 = 0;
+      let unwatched180 = 0;
+      let shortMb = 0;
+      let relaxedMb = 0;
+      for (const c of pool) {
+        const d = c.entry.video.durationSec ?? 0;
+        if (c.unwatched) {
+          if (d >= 600) unwatched600 += 1;
+          if (d >= 300) unwatched300 += 1;
+          if (d >= 180) unwatched180 += 1;
+        }
+        const isMbKind =
+          c.archetype === "motivation_bridge" || c.archetype === "stealth_learning";
+        if (isMbKind && c.entry.video.hasTranscript && d > 0) {
+          if (d <= 90) shortMb += 1;
+          if (d <= 150) relaxedMb += 1;
+        }
+      }
+      focusFallbackMinDurationSec =
+        unwatched600 >= 3 ? 600 : unwatched300 >= 3 ? 300 : unwatched180 >= 3 ? 180 : 0;
+      hasShortMicroBreak = shortMb >= 1;
+      hasRelaxedMicroBreak = relaxedMb >= 1;
+    }
+
+    // Continue after the pinned video prefix. Exercises and discarded prefetch
+    // consume no positions. Enter a new phase at its first intervention.
+    const prev = params.previousPlan;
+    const offset = prev
+      ? prev.phase === ctx.sessionState.phase && prev.activeMode === ctx.learningMode
+        ? prev.planIndex + 1 : 0
+      : params.planOffset ?? 0;
     for (let pos = 0; pos < targetCount; pos += 1) {
-      const slot = ctx.slotPattern[pos % ctx.slotPattern.length] ?? "exploit";
+      const planIndex = (offset + pos) % ctx.slotPlan.length;
+      const planItem = ctx.slotPlan[planIndex] ?? {
+        slot: "exploit" as RecoSlotType,
+        targetArchetype: null,
+      };
+      const isFocusMicroBreak = Boolean(
+        planItem.isFocusMicroBreak &&
+          ctx.focusV4Enabled &&
+          ctx.learningMode === "focus" &&
+          (hasShortMicroBreak || (ctx.focusLanguage === "zh" && hasRelaxedMicroBreak)),
+      );
+      const slot: RecoSlotType =
+        planItem.isFocusMicroBreak && !isFocusMicroBreak ? "exploit" : planItem.slot;
+      const targetArchetype =
+        planItem.isFocusMicroBreak && !isFocusMicroBreak
+          ? "stealth_learning"
+          : planItem.targetArchetype;
+      const mSlot = isFocusMicroBreak
+        ? 0.25
+        : resolveSlotLearningMultiplier(slot, targetArchetype);
+      const lambdaEff = learningActive
+        ? Number(
+            (
+              (isLongFeedMode ? Math.max(ctx.lambdaModePhase, 0.56) : ctx.lambdaModePhase) *
+              mSlot
+            ).toFixed(3),
+          )
+        : 0;
 
       const last4Creators = new Set(recentCreators.slice(-4));
       const last2Topics = recentTopics.slice(-2);
@@ -1968,8 +3062,12 @@ export class RecommendationEngine {
           ? last2BigTopics[0]
           : null;
       const last3Tiers = recentTiers.slice(-3);
+      // ADR-0014: Lift consecutiveHighLoad penalty in Focus (fatigue drives micro-breaks cleanly instead)
       const consecutiveHighLoad =
+        !(ctx.focusV4Enabled && ctx.learningMode === "focus") &&
         !ctx.sessionState.flowLock &&
+        ctx.sessionState.phase !== "focus_flow" &&
+        !isLongFeedMode &&
         last3Tiers.length === 3 &&
         last3Tiers.every((t) => t === "high");
       const last4Platforms = recentPlatforms.slice(-4);
@@ -1977,6 +3075,22 @@ export class RecommendationEngine {
         last4Platforms.length === 4 && last4Platforms.every((p) => p === last4Platforms[0])
           ? last4Platforms[0]
           : null;
+
+      // Selective inline long-form spacing (lifted in v4 Focus & upper Balanced >= 50 so long streaks flow naturally)
+      const liftLongSpacingPenalty =
+        ctx.focusV4Enabled && (ctx.learningMode === "focus" || ctx.focusScore >= 50);
+      const longSpacingWindow =
+        ctx.sessionState.phase === "focus_flow" || ctx.learningMode === "focus" ? 2 : 4;
+      const recentlyShowedLong =
+        !liftLongSpacingPenalty && recentWasLong.slice(-longSpacingWindow).some(Boolean);
+      const wantSelectiveLongHere =
+        !isLongFeedMode &&
+        learningActive &&
+        !recentlyShowedLong &&
+        targetArchetype === "pure_study" &&
+        (ctx.sessionState.phase === "focus_flow" ||
+          ctx.learningMode === "focus" ||
+          (ctx.learningMode === "balanced" && planIndex >= 2));
 
       let best: ScoredCandidate | null = null;
       let bestAdjusted = -Infinity;
@@ -1990,16 +3104,154 @@ export class RecommendationEngine {
             if (topicBlocked && cand.topicKey === topicBlocked) continue;
           }
 
-          let base =
-            slot === "relief"
-              ? cand.reliefRankScore
-              : slot === "explore"
-                ? cand.exploreRankScore
-                : slot === "fresh"
-                  ? cand.freshRankScore
-                  : cand.exploitScore;
+          const rawSlotScore =
+            isFocusMicroBreak
+              ? cand.exploitScore
+              : slot === "relief"
+                ? cand.reliefRankScore
+                : slot === "explore"
+                  ? cand.exploreRankScore
+                  : slot === "fresh"
+                    ? cand.freshRankScore
+                    : cand.exploitScore;
 
-          if (last4Creators.has(cand.creatorKey)) base -= 0.4;
+          // Contract 5.2: Blend taste & learning utility via slot-modulated lambda_eff (m_relief = 0.0!)
+          let base =
+            lambdaEff > 0
+              ? (1 - lambdaEff) * rawSlotScore +
+                lambdaEff * (cand.learningSignal - cand.seenPenalty - cand.directCoolingPenalty)
+              : rawSlotScore;
+
+          // ADR-0014: Language alignment for Balanced (soft_low 30-49, soft_high 50-69) & bilingual-mixed guard in Focus
+          if (ctx.focusV4Enabled && ctx.focusLanguage) {
+            if (ctx.languagePolicy === "strict") {
+              if (cand.isBilingualMixed && targetArchetype === "pure_study") {
+                base -= 0.28;
+              }
+            } else if (ctx.languagePolicy === "soft_high") {
+              if (slot !== "relief") {
+                if (cand.lang === ctx.focusLanguage) {
+                  base += 0.38;
+                  if (cand.isBilingualMixed) base -= 0.1;
+                } else {
+                  base -= 0.34;
+                }
+              } else if (cand.lang === ctx.focusLanguage) {
+                base += 0.08;
+              }
+            } else if (ctx.languagePolicy === "soft_low" && slot !== "relief") {
+              if (cand.lang === ctx.focusLanguage) {
+                base += 0.16;
+              } else if (cand.lang && cand.lang !== ctx.focusLanguage) {
+                base -= 0.08;
+              }
+            }
+          }
+
+          // Role alignment bonus for VideoArchetype targets (Contract 5.1) + Focus Micro-Break
+          if (isFocusMicroBreak) {
+            const dur = cand.entry.video.durationSec ?? 0;
+            const maxBreakSec =
+              !hasShortMicroBreak && ctx.focusLanguage === "zh" ? 150 : 90;
+            if (
+              (cand.archetype === "motivation_bridge" || cand.archetype === "stealth_learning") &&
+              cand.entry.video.hasTranscript &&
+              dur > 0 &&
+              dur <= maxBreakSec
+            ) {
+              base += cand.archetype === "motivation_bridge" ? 0.62 : 0.48;
+            } else if (dur >= 180) {
+              base -= 0.55;
+            }
+          } else if (targetArchetype === "motivation_bridge") {
+            if (cand.archetype === "motivation_bridge") {
+              const dur = cand.entry.video.durationSec ?? 0;
+              base += 0.68 + (dur > 0 && dur <= 120 ? 0.1 : 0);
+            } else if (cand.archetype === "pure_relief") {
+              base -= 0.25;
+            }
+          } else if (targetArchetype === "stealth_learning") {
+            if (cand.archetype === "stealth_learning") {
+              base += 0.36;
+            } else if (cand.archetype === "pure_relief") {
+              base -= 0.28;
+            } else if (
+              cand.archetype === "pure_study" &&
+              (ctx.sessionState.phase === "study_aversion" ||
+                ctx.sessionState.phase === "hedonic_drift")
+            ) {
+              base -= 0.22;
+            }
+          } else if (targetArchetype === "pure_study") {
+            if (cand.archetype === "pure_study") {
+              base += 0.22;
+            } else if (cand.archetype === "stealth_learning") {
+              base += 0.08;
+            } else if (cand.archetype === "pure_relief") {
+              base -= 0.34;
+            }
+          }
+
+          // Confidence boost extra boost for verified easy target-band wins
+          if (ctx.sessionState.phase === "confidence_boost" && slot !== "relief") {
+            if (cand.learning?.isEasyConfidenceCandidate) {
+              base += 0.26;
+            }
+          }
+
+          // Duration progression: v4 continuous log-duration curve vs legacy binary >=180s
+          const candDur = cand.entry.video.durationSec ?? 0;
+          const candIsLong = candDur >= 180;
+          if (ctx.focusV4Enabled) {
+            if (isLongFeedMode) {
+              if (candIsLong) base += 0.35;
+            } else {
+              const slotRole = isFocusMicroBreak
+                ? "focus_micro_break"
+                : slot === "relief"
+                  ? "relief"
+                  : "normal";
+              const durFit = scoreDurationCurve({
+                durationSec: cand.entry.video.durationSec,
+                focusScore: ctx.focusScore,
+                slotRole,
+                language: ctx.focusLanguage,
+                fallbackMinDurationSec:
+                  ctx.learningMode === "focus" && !isFocusMicroBreak
+                    ? focusFallbackMinDurationSec
+                    : undefined,
+              });
+              const isTransitionPhase =
+                ctx.sessionState.phase === "hedonic_drift" ||
+                ctx.sessionState.phase === "study_aversion" ||
+                ctx.sessionState.phase === "relief_needed";
+              base += durFit * (isTransitionPhase ? 0.5 : 0.9);
+              if (
+                ctx.learningMode === "focus" &&
+                !isFocusMicroBreak &&
+                focusFallbackMinDurationSec > 0 &&
+                candDur >= focusFallbackMinDurationSec
+              ) {
+                base += 0.22;
+              }
+            }
+          } else if (isLongFeedMode) {
+            if (candIsLong) base += 0.35;
+          } else if (slot !== "relief") {
+            if (wantSelectiveLongHere && candIsLong && cand.learning) {
+              base += 0.16;
+            } else if (recentlyShowedLong && candIsLong) {
+              base -= 0.22;
+            } else if (
+              ctx.learningMode === "chill" &&
+              candIsLong &&
+              ctx.sessionState.phase !== "focus_flow"
+            ) {
+              base -= 0.18;
+            }
+          }
+
+          if (!enforceHardDiversity && last4Creators.has(cand.creatorKey)) base -= 0.4;
           if (lastTopic && cand.topicKey === lastTopic) base -= 0.12;
           if (bigTopicRepeated && cand.bigTopicKey === bigTopicRepeated) base -= 0.14;
           if (consecutiveHighLoad) {
@@ -2029,11 +3281,14 @@ export class RecommendationEngine {
       recentBigTopics.push(chosen.bigTopicKey);
       recentTiers.push(chosen.psych.cognitiveTier);
       recentPlatforms.push(chosen.entry.video.platform);
+      recentWasLong.push((chosen.entry.video.durationSec ?? 0) >= 180);
 
       selected.push({
+        planIndex,
         entry: chosen.entry,
+        learningBadge: chosen.learning?.badge ?? null,
         breakdown: {
-          total: Number(chosen.exploitScore.toFixed(4)),
+          total: Number(bestAdjusted.toFixed(4)),
           session: Number(chosen.session.toFixed(4)),
           longTerm: Number(chosen.longTerm.toFixed(4)),
           circadian: Number(chosen.circadian.toFixed(4)),
@@ -2048,9 +3303,18 @@ export class RecommendationEngine {
           cognitiveLoad: chosen.psych.cognitiveLoad,
           cognitiveTier: chosen.psych.cognitiveTier,
           slot,
+          learningScore:
+            chosen.learning !== null ? Number(chosen.learning.learningUtility.toFixed(4)) : 0,
+          lambdaEff,
+          archetype: chosen.archetype,
           reason: buildReasonLabel({
             slot,
             phase: ctx.sessionState.phase,
+            targetArchetype,
+            archetype: chosen.archetype,
+            learningUtility: chosen.learning?.learningUtility ?? null,
+            matchedReviewCount: chosen.learning?.matchedReviewCount ?? 0,
+            durationSec: chosen.entry.video.durationSec,
             session: chosen.session,
             longTerm: chosen.longTerm,
             circadian: chosen.circadian,
@@ -2067,11 +3331,75 @@ export class RecommendationEngine {
     return selected;
   }
 
+  rankCandidatesWithMeta(params: {
+    userId: string;
+    candidates: readonly IndexedVideo[];
+    allCatalog?: readonly IndexedVideo[];
+    limit: number;
+    excludeKeys?: ReadonlySet<string>;
+    recentShownEntries?: readonly IndexedVideo[];
+    durationTier?: FeedDurationTier;
+    learningModeOverride?: LearningMode;
+    focusLanguageOverride?: FocusLanguage;
+    planOffset?: number;
+    previousPlan?: { phase: RecoPhase; activeMode: LearningMode; planIndex: number };
+    sessionSalt?: string;
+    nowMs?: number;
+    deterministic?: boolean;
+  }): {
+    items: RankedVideoResult[];
+    activeMode: LearningMode;
+    activeModeSource: LearningModeSource;
+    focusMomentum: number;
+    focusScore: number;
+    focusZone: LearningMode;
+    focusLanguage: FocusLanguage | null;
+    availableFocusLanguages: FocusLanguage[];
+    exerciseIntensity: number;
+    midVideoMuted: boolean;
+    modeReasonVi: string;
+    phase: RecoPhase;
+  } {
+    const nowMs = params.nowMs ?? Date.now();
+    const allCatalog = params.allCatalog ?? params.candidates;
+    const excludeKeys = params.excludeKeys ?? new Set<string>();
+    const ctx = this.buildRuntimeContext({
+      userId: params.userId,
+      allCatalog,
+      candidates: params.candidates,
+      excludeKeys,
+      recentShownEntries: params.recentShownEntries,
+      durationTier: params.durationTier,
+      learningModeOverride: params.learningModeOverride,
+      focusLanguageOverride: params.focusLanguageOverride,
+      eventLimit: 45,
+      nowMs,
+    });
+    const items = this.rankCandidates({ ...params, nowMs, precomputedCtx: ctx });
+    return {
+      items,
+      activeMode: ctx.learningMode,
+      activeModeSource: ctx.sessionState.learningModeSource,
+      focusMomentum: ctx.sessionState.focusMomentum,
+      focusScore: ctx.sessionState.focusScore,
+      focusZone: ctx.sessionState.focusZone,
+      focusLanguage: ctx.focusLanguage,
+      availableFocusLanguages: ctx.availableFocusLanguages,
+      exerciseIntensity: ctx.sessionState.exerciseIntensity,
+      midVideoMuted: ctx.sessionState.midVideoMuted,
+      modeReasonVi: ctx.sessionState.modeReasonVi,
+      phase: ctx.sessionState.phase,
+    };
+  }
+
   inspectUser(params: {
     userId: string;
     catalog: readonly IndexedVideo[];
     topLimit?: number;
     eventLimit?: number;
+    learningModeOverride?: LearningMode;
+    focusLanguageOverride?: FocusLanguage;
+    durationTier?: FeedDurationTier;
     nowMs?: number;
   }): InspectProfileSnapshot {
     const nowMs = params.nowMs ?? Date.now();
@@ -2079,6 +3407,10 @@ export class RecommendationEngine {
     const ctx = this.buildRuntimeContext({
       userId: params.userId,
       allCatalog: params.catalog,
+      candidates: params.catalog,
+      learningModeOverride: params.learningModeOverride,
+      focusLanguageOverride: params.focusLanguageOverride,
+      durationTier: params.durationTier,
       eventLimit: Math.max(45, requestedEventLimit),
       nowMs,
     });
@@ -2134,18 +3466,35 @@ export class RecommendationEngine {
     });
 
     return {
-      formulaVersion: FORMULA_VERSION,
+      formulaVersion: this.getFormulaVersion(),
       weights: ctx.weights,
       slotMix: ctx.slotMix,
       psychology: {
         phase: ctx.sessionState.phase,
         phaseLabel: PHASE_LABELS_VI[ctx.sessionState.phase],
         phaseReasonVi: ctx.sessionState.phaseReasonVi,
+        scienceNoteVi: ctx.sessionState.scienceNoteVi,
+        learningMode: ctx.learningMode,
+        learningModeSource: ctx.sessionState.learningModeSource,
+        focusMomentum: ctx.sessionState.focusMomentum,
+        focusScore: ctx.sessionState.focusScore,
+        focusZone: ctx.sessionState.focusZone,
+        focusLanguage: ctx.focusLanguage,
+        exerciseIntensity: ctx.sessionState.exerciseIntensity,
+        softAnchorScore: ctx.sessionState.softAnchorScore,
+        softAnchorWeight: ctx.sessionState.softAnchorWeight,
+        modeReasonVi: ctx.sessionState.modeReasonVi,
         cognitiveFatigue: ctx.sessionState.cognitiveFatigue,
         targetCognitiveLoad: ctx.sessionState.targetCognitiveLoad,
         inTasteSkipCount: ctx.sessionState.inTasteSkipCount,
         recentSkipCount: ctx.sessionState.recentSkipCount,
         flowLock: ctx.sessionState.flowLock,
+        hedonicStreak: ctx.sessionState.hedonicStreak,
+        studyAversionSkips: ctx.sessionState.studyAversionSkips,
+        deepLearningStreak: ctx.sessionState.deepLearningStreak,
+        motivationBridgeCooldown: ctx.sessionState.motivationBridgeCooldown,
+        confidenceBoostRemaining: ctx.sessionState.confidenceBoostRemaining,
+        effectiveBandShift: ctx.sessionState.effectiveBandShift,
         currentTimeBucket: ctx.currentTimeBucket,
         currentTimeBucketLabel: TIME_BUCKET_META[ctx.currentTimeBucket].label,
         satiatedTopics: ctx.sessionState.satiatedTopics,
@@ -2418,7 +3767,7 @@ export class RecommendationEngine {
       const psych = profileVideoPsychology(entry);
       if (psych.cognitiveTier === "high") {
         highLoadCount += 1;
-        if (ev.watchRatio >= 0.7) highLoadCompleted += 1;
+        if (ev.watchRatio >= 0.92) highLoadCompleted += 1;
       }
       if (ev.reward > 0.1) {
         const w = Math.min(2, ev.reward);
@@ -2485,7 +3834,7 @@ export class RecommendationEngine {
       watchEvents.length > 0
         ? Number(
             (
-              watchEvents.filter((ev) => ev.watchRatio >= 0.85).length / watchEvents.length
+              watchEvents.filter((ev) => ev.watchRatio >= 0.92).length / watchEvents.length
             ).toFixed(2),
           )
         : null;
@@ -2493,7 +3842,7 @@ export class RecommendationEngine {
       watchEvents.length > 0
         ? Number(
             (
-              watchEvents.filter((ev) => ev.reward <= -0.45).length / watchEvents.length
+              watchEvents.filter((ev) => ev.outcome?.isQuickSkip ?? ev.reward <= -0.45).length / watchEvents.length
             ).toFixed(2),
           )
         : null;
@@ -2537,6 +3886,7 @@ export class RecommendationEngine {
         gender: params.profile.gender,
         timezone: params.profile.timezone,
         tastePrefs: params.profile.tastePrefs,
+        learningProfiles: params.profile.learningProfiles,
         createdAt: params.profile.createdAt,
         updatedAt: params.profile.updatedAt,
         watchedVideos: params.profile.watchedVideos,

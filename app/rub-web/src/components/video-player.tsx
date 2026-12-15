@@ -1,3 +1,4 @@
+import { PlaybackCoverage } from "../lib/playback-coverage";
 import {
   ArrowLeft,
   Captions,
@@ -23,6 +24,8 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  type ClozeExerciseCard,
+  type ExerciseAttemptResponse,
   type Orientation,
   resolveVideoTargetLanguage,
   type SubtitleCue,
@@ -31,9 +34,17 @@ import {
   type WatchExitDirection,
   type WatchMicroSignals,
 } from "../../shared/contracts";
+import { api } from "../lib/api";
 import { isDocumentFullscreen } from "../lib/feed-scroller";
 import { formatPlaybackTime } from "../lib/format";
-import type { SlidePreloadMode } from "../lib/preload";
+import {
+  exceededMobileLongPressSlop,
+  isInteractiveLongPressTarget,
+  isLongPressEligibleNow,
+  MOBILE_SETTINGS_LONG_PRESS_MS,
+  triggerMobileHaptic,
+} from "../lib/mobile-long-press";
+import { canPrimeNextHls, isVideoElementPlayable, type SlidePreloadMode } from "../lib/preload";
 import { useSubtitleSettings } from "../lib/subtitle-settings-context";
 import { useMediaSession } from "../lib/use-media-session";
 import { useSubtitleTimeline } from "../lib/use-subtitle-timeline";
@@ -45,6 +56,10 @@ import {
   isVideoHlsReady,
   loadHlsModule,
   loadVideoQualityMode,
+  preferNativeHls,
+  reportActivePlaybackPosition,
+  reportObservedHlsHeight,
+  resolveHlsLevelIndex,
   resolveHlsMasterUrl,
   resolvePosterImageUrl,
   resolveVideoStreamUrl,
@@ -53,6 +68,8 @@ import {
   type VideoQualityMode,
 } from "../lib/video-accelerator";
 import type { PlaybackSnapshot } from "../providers/playback";
+import { MidVideoCheckOverlay } from "./mid-video-check-overlay";
+import { MobilePlaybackSheet } from "./mobile-playback-sheet";
 import { SubtitleOverlay } from "./subtitle-overlay";
 import { VolumeControl } from "./volume-control";
 
@@ -64,7 +81,7 @@ const SubtitleSettingsModal = lazy(() =>
 );
 
 const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
-const QUALITY_MODES: readonly VideoQualityMode[] = ["auto", "1080p", "540p", "original"];
+const QUALITY_MODES: readonly VideoQualityMode[] = ["auto", "1440p", "1080p", "540p", "original"];
 
 interface HlsControllerLike {
   loadSource(url: string): void;
@@ -87,7 +104,8 @@ function readBufferedEnd(element: HTMLVideoElement): number {
       return element.buffered.end(i);
     }
   }
-  return element.buffered.end(element.buffered.length - 1);
+  // A disjoint range after seeking cannot keep the current position playing.
+  return 0;
 }
 
 interface ScreenOrientationWithLock extends ScreenOrientation {
@@ -141,10 +159,12 @@ export interface SlideNavigationTracker {
 }
 
 export interface WatchTelemetryPayload {
+  decisionId?: string;
   videoKey: string;
   watchSec: number;
   durationSec: number | null;
   maxProgress: number;
+  coveredSec?: number;
   replays: number;
   signals?: WatchMicroSignals;
   isBeacon?: boolean;
@@ -176,8 +196,10 @@ export function VideoPlayer({
   onPrev,
   onNext,
   onReady,
+  onPlayableChange,
   onBufferHealthChange,
   onDispose,
+  preloadDemandTick = 0,
   onWatchCommit,
   navigationTracker,
   onIntrinsicSize,
@@ -186,8 +208,12 @@ export function VideoPlayer({
   onLandscapeFullscreenChange,
   cleanView,
   onCleanViewChange,
+  onDetails,
   onOpenCreator,
   getFullscreenTarget,
+  midVideoEnabled = false,
+  onMidVideoExerciseResult,
+  onMuteMidVideoForSession,
 }: {
   video: WarehouseVideo;
   active: boolean;
@@ -214,8 +240,10 @@ export function VideoPlayer({
   onPrev?: () => void;
   onNext?: () => void;
   onReady?: () => void;
-  onBufferHealthChange?: (healthy: boolean, buffering: boolean) => void;
+  onPlayableChange?: (playable: boolean) => void;
+  onBufferHealthChange?: (healthy: boolean, buffering: boolean, primeNextHls: boolean) => void;
   onDispose?: () => void;
+  preloadDemandTick?: number;
   onWatchCommit?: (payload: WatchTelemetryPayload) => void;
   navigationTracker?: SlideNavigationTracker;
   onIntrinsicSize?: (width: number, height: number) => void;
@@ -224,15 +252,25 @@ export function VideoPlayer({
   onLandscapeFullscreenChange: (value: boolean) => void;
   cleanView: boolean;
   onCleanViewChange: (value: boolean) => void;
+  onDetails?: () => void;
   onOpenCreator?: () => void;
   getFullscreenTarget: () => HTMLElement | null;
+  midVideoEnabled?: boolean;
+  onMidVideoExerciseResult?: (res: ExerciseAttemptResponse) => void;
+  onMuteMidVideoForSession?: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const optionsMenu = useRef<HTMLDetailsElement>(null);
   const readyNotifiedRef = useRef(false);
-  const lastBufferHealthRef = useRef<{ healthy: boolean; buffering: boolean }>({
+  const playableReportedRef = useRef(false);
+  const onPlayableChangeRef = useRef(onPlayableChange);
+  onPlayableChangeRef.current = onPlayableChange;
+  const backgroundRetryCountRef = useRef(0);
+  const backgroundRetryTimerRef = useRef<number | null>(null);
+  const lastBufferHealthRef = useRef({
     healthy: false,
     buffering: false,
+    primeNextHls: false,
   });
   const onBufferHealthChangeRef = useRef(onBufferHealthChange);
   onBufferHealthChangeRef.current = onBufferHealthChange;
@@ -253,6 +291,7 @@ export function VideoPlayer({
     activeSegmentStartMs: 0,
     accumulatedDwellMs: 0,
     watchedSec: 0,
+    coverage: new PlaybackCoverage(),
     lastTime: 0,
     maxProgress: 0,
     replays: 0,
@@ -294,6 +333,14 @@ export function VideoPlayer({
   const [creatorPullPx, setCreatorPullPx] = useState(0);
   const [subtitleListOpen, setSubtitleListOpen] = useState(false);
   const [subtitleSettingsOpen, setSubtitleSettingsOpen] = useState(false);
+  const [mobileSettingsOpen, setMobileSettingsOpen] = useState(false);
+  const [checkpoints, setCheckpoints] = useState<ClozeExerciseCard[]>([]);
+  const [activeCheckpoint, setActiveCheckpoint] = useState<ClozeExerciseCard | null>(null);
+  const [replayingCheckpoint, setReplayingCheckpoint] = useState(false);
+  const fetchedCheckpointsKeyRef = useRef<string | null>(null);
+  const triggeredCheckpointIdsRef = useRef<Set<string>>(new Set());
+  const pausedByCheckpointRef = useRef(false);
+  const checkpointReplayEndRef = useRef<number | null>(null);
   const [activeCue, setActiveCue] = useState<SubtitleCue | null>(null);
   const [autoplayMutedFallback, setAutoplayMutedFallback] = useState(false);
   const [showBufferingBadge, setShowBufferingBadge] = useState(false);
@@ -320,10 +367,13 @@ export function VideoPlayer({
   const autoRecoveryAttemptRef = useRef(0);
   const resumeTimeAfterRecoveryRef = useRef<number | null>(null);
   const networkRetryTimerRef = useRef<number | null>(null);
+  const pausedByTabHideRef = useRef(false);
   const baseVideoSrc = resolveVideoStreamUrl(video);
   const effectiveVideoSrc = bypassSw ? buildSwBypassMediaUrl(baseVideoSrc) : baseVideoSrc;
   const activeUseHls =
     !hlsFallbackToMp4 && qualityMode !== "original" && Boolean(hlsMasterUrl) && useHlsSession;
+  const nativeHls = activeUseHls && preferNativeHls(qualityMode);
+  const mediaSrc = activeUseHls ? (nativeHls ? hlsMasterUrl : null) : effectiveVideoSrc;
   const {
     settings: subtitleSettings,
     updateSettings: updateSubtitleSettings,
@@ -331,6 +381,19 @@ export function VideoPlayer({
   } = useSubtitleSettings();
   const viewportRef = useRef<HTMLDivElement>(null);
   const suppressClickRef = useRef(false);
+  const suppressClickUntilRef = useRef(0);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressStateRef = useRef<{
+    pointerId: number | null;
+    startX: number;
+    startY: number;
+    triggered: boolean;
+  }>({
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    triggered: false,
+  });
   const swipeStateRef = useRef<{
     pointerId: number | null;
     startX: number;
@@ -404,11 +467,22 @@ export function VideoPlayer({
     needsReloadOnActiveRef.current = false;
     autoRecoveryAttemptRef.current = 0;
     resumeTimeAfterRecoveryRef.current = null;
+    readyNotifiedRef.current = false;
+    playableReportedRef.current = false;
+    backgroundRetryCountRef.current = 0;
+    if (backgroundRetryTimerRef.current !== null) {
+      window.clearTimeout(backgroundRetryTimerRef.current);
+      backgroundRetryTimerRef.current = null;
+    }
     if (networkRetryTimerRef.current !== null) {
       window.clearTimeout(networkRetryTimerRef.current);
       networkRetryTimerRef.current = null;
     }
     return () => {
+      if (backgroundRetryTimerRef.current !== null) {
+        window.clearTimeout(backgroundRetryTimerRef.current);
+        backgroundRetryTimerRef.current = null;
+      }
       if (networkRetryTimerRef.current !== null) {
         window.clearTimeout(networkRetryTimerRef.current);
         networkRetryTimerRef.current = null;
@@ -423,6 +497,8 @@ export function VideoPlayer({
     const maybeAdoptHls = () => {
       if (qualityModeRef.current === "original") return;
       if (activeRef.current && playbackReadyRef.current) return;
+      // Keep an already-playable off-screen MP4 intact so scrolling down stays 0ms instant
+      if (!activeRef.current && playableReportedRef.current) return;
       if (isVideoHlsReady(video)) {
         setUseHlsSession(true);
       }
@@ -431,10 +507,10 @@ export function VideoPlayer({
     return subscribeHlsReady(maybeAdoptHls);
   }, [hlsMasterUrl, useHlsSession, video]);
 
-  // Attach dynamically-loaded hls.js (or native Safari HLS) when ABR cache is ready
+  // Auto mode uses the native src directly when available. Manual tiers still use hls.js.
   useEffect(() => {
     const element = videoRef.current;
-    if (!element || !activeUseHls || !hlsMasterUrl) {
+    if (!element || !activeUseHls || nativeHls || !hlsMasterUrl) {
       if (hlsInstanceRef.current) {
         hlsInstanceRef.current.destroy();
         hlsInstanceRef.current = null;
@@ -457,7 +533,7 @@ export function VideoPlayer({
           const shouldStartLoadNow = activeRef.current || preloadModeRef.current === "auto";
           hlsStartedLoadRef.current = shouldStartLoadNow;
           const hls = new HlsCtor({
-            startLevel: initialMode === "1080p" ? -1 : 0,
+            startLevel: initialMode === "1440p" || initialMode === "1080p" ? -1 : 0,
             autoStartLoad: shouldStartLoadNow,
             enableWorker: true,
             lowLatencyMode: false,
@@ -474,19 +550,17 @@ export function VideoPlayer({
           hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
             if (cancelled) return;
             const curMode = qualityModeRef.current;
-            if (curMode === "540p") {
-              hls.currentLevel = 0;
-            } else if (curMode === "1080p") {
-              hls.currentLevel = Math.max(0, hls.levels.length - 1);
-            } else {
-              hls.currentLevel = -1;
-            }
+            hls.currentLevel = resolveHlsLevelIndex(hls.levels, curMode);
             if ((activeRef.current || preloadModeRef.current === "auto") && !hlsStartedLoadRef.current) {
               hlsStartedLoadRef.current = true;
               hls.startLoad();
             }
             if (activeRef.current) {
-              void element.play().catch(() => {});
+              if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+                pausedByTabHideRef.current = true;
+              } else {
+                void element.play().catch(() => {});
+              }
             }
           });
 
@@ -494,9 +568,12 @@ export function VideoPlayer({
             if (cancelled) return;
             const lvl = hls.levels[data.level];
             if (lvl?.width && lvl?.height) {
-              setHlsActiveHeight(Math.min(lvl.width, lvl.height));
+              const shortSide = Math.min(lvl.width, lvl.height);
+              setHlsActiveHeight(shortSide);
+              reportObservedHlsHeight(shortSide);
             } else if (lvl?.height) {
               setHlsActiveHeight(lvl.height);
+              reportObservedHlsHeight(lvl.height);
             }
           });
 
@@ -535,7 +612,11 @@ export function VideoPlayer({
           element.src = hlsMasterUrl;
           element.load();
           if (activeRef.current) {
-            void element.play().catch(() => {});
+            if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+              pausedByTabHideRef.current = true;
+            } else {
+              void element.play().catch(() => {});
+            }
           }
           return;
         }
@@ -560,7 +641,7 @@ export function VideoPlayer({
       setHlsActiveHeight(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeUseHls, hlsMasterUrl]);
+  }, [activeUseHls, hlsMasterUrl, nativeHls]);
 
   // Expand HLS buffer budget and start loading when an off-screen/metadata slide activates or upgrades to "auto"
   useEffect(() => {
@@ -576,17 +657,11 @@ export function VideoPlayer({
     }
   }, [active, activeUseHls, preloadMode]);
 
-  // Apply in-place ABR tier switches (auto / 1080p / 540p) without reloading the video
+  // Apply in-place ABR tier switches (auto / 1440p / 1080p / 540p) without reloading the video
   useEffect(() => {
     const hls = hlsInstanceRef.current;
     if (!hls || !activeUseHls) return;
-    if (qualityMode === "540p") {
-      hls.nextLevel = 0;
-    } else if (qualityMode === "1080p") {
-      hls.nextLevel = Math.max(0, hls.levels.length - 1);
-    } else if (qualityMode === "auto") {
-      hls.nextLevel = -1;
-    }
+    hls.nextLevel = resolveHlsLevelIndex(hls.levels, qualityMode);
   }, [activeUseHls, qualityMode]);
 
   useEffect(() => {
@@ -595,6 +670,7 @@ export function VideoPlayer({
     if (!active) {
       setSubtitleListOpen(false);
       setSubtitleSettingsOpen(false);
+      setMobileSettingsOpen(false);
     }
   }, [active, video.key]);
 
@@ -670,6 +746,34 @@ export function VideoPlayer({
     }
   }, [onReady]);
 
+  const syncPlayableState = useCallback((playable: boolean) => {
+    if (playableReportedRef.current === playable) return;
+    playableReportedRef.current = playable;
+    onPlayableChangeRef.current?.(playable);
+  }, []);
+
+  const evaluateElementPlayable = useCallback(
+    (element: HTMLVideoElement | null): boolean => {
+      if (!element) return false;
+      const dur =
+        Number.isFinite(element.duration) && element.duration > 0
+          ? element.duration
+          : (video.durationSec ?? 0);
+      const playable = isVideoElementPlayable({
+        readyState: element.readyState,
+        bufferedEnd: readBufferedEnd(element),
+        durationSec: dur,
+        currentTime: element.currentTime,
+        hasError: element.error !== null,
+      });
+      if (playable) {
+        syncPlayableState(true);
+      }
+      return playable;
+    },
+    [syncPlayableState, video.durationSec],
+  );
+
   const reportBufferHealth = useCallback(
     (element: HTMLVideoElement | null, buffering: boolean) => {
       if (!active || !element) return;
@@ -686,15 +790,25 @@ export function VideoPlayer({
         buffering,
       });
       const prev = lastBufferHealthRef.current;
-      if (prev.healthy !== healthy || prev.buffering !== buffering) {
-        lastBufferHealthRef.current = { healthy, buffering };
-        onBufferHealthChangeRef.current?.(healthy, buffering);
+      const primeNextHls =
+        !healthy &&
+        !buffering &&
+        qualityModeRef.current === "auto" &&
+        canPrimeNextHls(element, bufEnd, prev.primeNextHls || prev.healthy);
+      if (
+        prev.healthy !== healthy ||
+        prev.buffering !== buffering ||
+        prev.primeNextHls !== primeNextHls
+      ) {
+        lastBufferHealthRef.current = { healthy, buffering, primeNextHls };
+        onBufferHealthChangeRef.current?.(healthy, buffering, primeNextHls);
       }
       if (healthy) {
         notifyReady();
+        syncPlayableState(true);
       }
     },
-    [active, notifyReady, video.durationSec],
+    [active, notifyReady, syncPlayableState, video.durationSec],
   );
 
   const displayedVolume =
@@ -770,6 +884,7 @@ export function VideoPlayer({
         activeSegmentStartMs: document.visibilityState === "visible" ? performance.now() : 0,
         accumulatedDwellMs: 0,
         watchedSec: 0,
+        coverage: new PlaybackCoverage(),
         lastTime: videoRef.current?.currentTime ?? 0,
         maxProgress: 0,
         replays: 0,
@@ -858,9 +973,11 @@ export function VideoPlayer({
       };
 
       onWatchCommitRef.current?.({
+        decisionId: video.decisionId,
         videoKey: video.key,
         watchSec: Number(Math.min(effectiveWatchSec, 7200).toFixed(2)),
         durationSec: st.durationSec,
+        coveredSec: Number(Math.min(st.coverage.seconds, 7200).toFixed(3)),
         maxProgress: Number(Math.min(1, Math.max(0, st.maxProgress)).toFixed(3)),
         replays: st.replays,
         signals,
@@ -896,7 +1013,7 @@ export function VideoPlayer({
       };
     }
     return undefined;
-  }, [active, video.key, video.durationSec]);
+  }, [active, video.key, video.durationSec, video.decisionId]);
 
   const closeOptions = () => {
     if (optionsMenu.current?.open) optionsMenu.current.open = false;
@@ -974,6 +1091,10 @@ export function VideoPlayer({
   useEffect(() => {
     const element = videoRef.current;
     return () => {
+      if (backgroundRetryTimerRef.current !== null) {
+        window.clearTimeout(backgroundRetryTimerRef.current);
+        backgroundRetryTimerRef.current = null;
+      }
       onDisposeRef.current?.();
       if (hlsInstanceRef.current) {
         hlsInstanceRef.current.destroy();
@@ -986,14 +1107,102 @@ export function VideoPlayer({
     };
   }, []);
 
-  // When a metadata-preloaded slide upgrades to "auto", ensure ready state notifies cascade if frame 0 is already decoded
+  // When a metadata-preloaded slide upgrades to "auto" (or activates), sync ready & playable state
   useEffect(() => {
     const element = videoRef.current;
-    if (!element || active || preloadMode !== "auto") return;
-    if (element.readyState >= 2) {
+    if (!element) return;
+    if (!active && preloadMode === "auto" && element.readyState >= 2) {
       notifyReady();
     }
-  }, [active, notifyReady, preloadMode]);
+    if (active || preloadMode === "auto") {
+      evaluateElementPlayable(element);
+    }
+  }, [active, evaluateElementPlayable, notifyReady, preloadMode]);
+
+  // User explicitly tried to scroll down onto this preloading slide: kick-start or retry fetch immediately,
+  // and guard against strict power-saving browsers (e.g., iOS Low Power Mode) that refuse off-screen preload.
+  useEffect(() => {
+    if (active || !preloadDemandTick || preloadMode !== "auto") return;
+    const el = videoRef.current;
+    if (!el) return;
+    if (evaluateElementPlayable(el)) return;
+
+    const hls = hlsInstanceRef.current;
+    if (hls && activeUseHls) {
+      hlsStartedLoadRef.current = true;
+      hls.startLoad();
+      return;
+    }
+
+    if (needsReloadOnActiveRef.current || el.error !== null) {
+      needsReloadOnActiveRef.current = false;
+      backgroundRetryCountRef.current = 0;
+      if (!bypassSw && !activeUseHls) {
+        setBypassSw(true);
+      } else {
+        el.load();
+      }
+      return;
+    }
+
+    if (el.readyState < 2 && el.networkState !== HTMLMediaElement.NETWORK_LOADING) {
+      el.load();
+    }
+
+    // Only unlock if the browser itself stays completely idle (NETWORK_IDLE, 0 bytes, 0 errors)
+    // after an explicit load() — never while NETWORK_LOADING on a genuinely slow connection.
+    const idleTimer = window.setTimeout(() => {
+      const cur = videoRef.current;
+      if (!cur || activeRef.current || playableReportedRef.current) return;
+      if (evaluateElementPlayable(cur)) return;
+      if (
+        cur.readyState === 0 &&
+        cur.buffered.length === 0 &&
+        cur.networkState === HTMLMediaElement.NETWORK_IDLE &&
+        cur.error === null &&
+        !needsReloadOnActiveRef.current
+      ) {
+        syncPlayableState(true);
+      }
+    }, 2500);
+    return () => window.clearTimeout(idleTimer);
+  }, [
+    active,
+    activeUseHls,
+    bypassSw,
+    evaluateElementPlayable,
+    preloadDemandTick,
+    preloadMode,
+    syncPlayableState,
+  ]);
+
+  // Automatically retry a stalled/failed background preload as soon as browser connectivity recovers
+  useEffect(() => {
+    if (active || preloadMode !== "auto") return;
+    const onOnline = () => {
+      if (playableReportedRef.current || activeRef.current) return;
+      const el = videoRef.current;
+      if (!el) return;
+      if (evaluateElementPlayable(el)) return;
+      const hls = hlsInstanceRef.current;
+      if (hls && activeUseHls) {
+        hlsStartedLoadRef.current = true;
+        hls.startLoad();
+        return;
+      }
+      if (
+        needsReloadOnActiveRef.current ||
+        el.error !== null ||
+        (el.readyState < 2 && el.networkState !== HTMLMediaElement.NETWORK_LOADING)
+      ) {
+        needsReloadOnActiveRef.current = false;
+        backgroundRetryCountRef.current = 0;
+        el.load();
+      }
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [active, activeUseHls, evaluateElementPlayable, preloadMode]);
 
   // Transition smoothly between preloaded (paused, muted) and active (playing) without remounting
   useEffect(() => {
@@ -1001,6 +1210,7 @@ export function VideoPlayer({
     if (!element) return;
 
     if (!active) {
+      pausedByTabHideRef.current = false;
       if (networkRetryTimerRef.current !== null) {
         window.clearTimeout(networkRetryTimerRef.current);
         networkRetryTimerRef.current = null;
@@ -1010,6 +1220,12 @@ export function VideoPlayer({
       setAutoplayMutedFallback(false);
       closeOptions();
       return;
+    }
+
+    // Cancel any queued off-screen retry timer once this slide becomes active
+    if (backgroundRetryTimerRef.current !== null) {
+      window.clearTimeout(backgroundRetryTimerRef.current);
+      backgroundRetryTimerRef.current = null;
     }
 
     // If a background preload hit a transient network/SW error off-screen, recover cleanly on activation
@@ -1024,7 +1240,7 @@ export function VideoPlayer({
     }
 
     // Re-fire readiness & real buffer health immediately when promoting an already-buffered slide to active
-    lastBufferHealthRef.current = { healthy: false, buffering: false };
+    lastBufferHealthRef.current = { healthy: false, buffering: false, primeNextHls: false };
     if (element.readyState >= 2) {
       setPlayback((prev) => ({
         ...prev,
@@ -1046,6 +1262,11 @@ export function VideoPlayer({
 
     let cancelled = false;
     const startPlay = async () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        pausedByTabHideRef.current = true;
+        return;
+      }
+      pausedByTabHideRef.current = false;
       try {
         await element.play();
         if (!cancelled) {
@@ -1079,11 +1300,58 @@ export function VideoPlayer({
 
     return () => {
       cancelled = true;
+      pausedByTabHideRef.current = false;
       element.pause();
     };
     // Only re-trigger autoplay when active state or resolved video source (including SW-bypass / ABR mode) changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, activeUseHls, effectiveVideoSrc]);
+  }, [active, activeUseHls, effectiveVideoSrc, nativeHls]);
+
+  // Auto-pause active video when user switches to another tab & seamlessly resume on return
+  // (without counting tab switches as user pauses in recommendation watch telemetry).
+  useEffect(() => {
+    if (!active) {
+      pausedByTabHideRef.current = false;
+      return;
+    }
+    const onTabVisibilityChange = () => {
+      const el = videoRef.current;
+      if (!el) return;
+      if (document.visibilityState === "hidden") {
+        const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : video.durationSec;
+        reportActivePlaybackPosition(video.key, el.currentTime, dur);
+        if (!el.paused && !el.ended) {
+          pausedByTabHideRef.current = true;
+          el.pause();
+        }
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        if (activeUseHls && hlsInstanceRef.current) {
+          hlsInstanceRef.current.startLoad();
+        } else if (!activeUseHls && el.error) {
+          el.load();
+        }
+        if (pausedByTabHideRef.current) {
+          pausedByTabHideRef.current = false;
+          void el.play().catch((err) => {
+            const name = err instanceof DOMException ? err.name : "";
+            if (name === "NotAllowedError" && !el.muted) {
+              el.muted = true;
+              setAutoplayMutedFallback(true);
+              setPlayback((prev) => ({ ...prev, muted: true }));
+              void el.play().catch(() => {});
+            }
+          });
+        }
+        reportBufferHealth(el, el.readyState < 3 && !el.paused);
+      }
+    };
+    document.addEventListener("visibilitychange", onTabVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onTabVisibilityChange);
+    };
+  }, [active, activeUseHls, reportBufferHealth, video.durationSec, video.key]);
 
   useEffect(() => {
     const element = videoRef.current;
@@ -1304,10 +1572,93 @@ export function VideoPlayer({
     }
   }, [active]);
 
+  // Phase 2: Reset & fetch Mid-Video Quick Checkpoints once per eligible active video (>= 90s)
+  useEffect(() => {
+    setCheckpoints([]);
+    setActiveCheckpoint(null);
+    setReplayingCheckpoint(false);
+    fetchedCheckpointsKeyRef.current = null;
+    triggeredCheckpointIdsRef.current = new Set();
+    pausedByCheckpointRef.current = false;
+    checkpointReplayEndRef.current = null;
+  }, [video.key]);
+
+  useEffect(() => {
+    if (!active || !midVideoEnabled) {
+      setActiveCheckpoint(null);
+      setReplayingCheckpoint(false);
+      pausedByCheckpointRef.current = false;
+      checkpointReplayEndRef.current = null;
+      if (!midVideoEnabled) {
+        setCheckpoints([]);
+        fetchedCheckpointsKeyRef.current = null;
+      }
+      return;
+    }
+    if ((video.durationSec ?? 0) < 90) return;
+    if (fetchedCheckpointsKeyRef.current === video.key) return;
+
+    const controller = new AbortController();
+    void api
+      .requestExerciseCheckpoints(video.key, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        fetchedCheckpointsKeyRef.current = video.key;
+        setCheckpoints(res.muted ? [] : res.checkpoints);
+      })
+      .catch(() => {
+        // Mid-video check fetch failure must never disturb playback
+      });
+    return () => controller.abort();
+  }, [active, midVideoEnabled, video.durationSec, video.key]);
+
+  const handleReplayCheckpointSnippet = useCallback(() => {
+    const el = videoRef.current;
+    const cp = activeCheckpoint;
+    if (!el || !cp) return;
+    const stopAt = cp.triggerAtSec ?? cp.cueEndSec;
+    const replayStart = Math.max(0, Math.min(cp.cueStartSec - 0.3, stopAt - 4));
+    checkpointReplayEndRef.current = stopAt;
+    watchStatsRef.current.lastTime = replayStart;
+    el.currentTime = replayStart;
+    setReplayingCheckpoint(true);
+    void el.play().catch(() => {
+      checkpointReplayEndRef.current = null;
+      setReplayingCheckpoint(false);
+    });
+  }, [activeCheckpoint]);
+
+  const handleResumeFromCheckpoint = useCallback(() => {
+    checkpointReplayEndRef.current = null;
+    pausedByCheckpointRef.current = false;
+    setReplayingCheckpoint(false);
+    setActiveCheckpoint(null);
+    const el = videoRef.current;
+    if (el && activeRef.current) {
+      void el.play().catch(() => {});
+    }
+  }, []);
+
+  const handleMidVideoOverlayResult = useCallback(
+    (res: ExerciseAttemptResponse) => {
+      if (res.midVideoMuted) {
+        setCheckpoints([]);
+      }
+      onMidVideoExerciseResult?.(res);
+    },
+    [onMidVideoExerciseResult],
+  );
+
+  const handleMuteMidVideo = useCallback(() => {
+    setCheckpoints([]);
+    onMuteMidVideoForSession?.();
+  }, [onMuteMidVideoForSession]);
+
   const togglePlayback = useCallback(() => {
-    if (!active) return;
+    if (!active || activeCheckpoint !== null) return;
     const element = videoRef.current;
     if (!element) return;
+    pausedByTabHideRef.current = false;
     if (!element.paused && !element.ended) {
       recordUserPause();
       element.pause();
@@ -1440,7 +1791,9 @@ export function VideoPlayer({
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (
+        activeCheckpoint !== null ||
         subtitleSettingsOpen ||
+        mobileSettingsOpen ||
         target?.closest(
           'input, textarea, select, [contenteditable="true"], [role="slider"], dialog, [role="dialog"]',
         )
@@ -1480,12 +1833,14 @@ export function VideoPlayer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     active,
+    activeCheckpoint,
     applyVolumeLevel,
     captionsEnabled,
     exitLandscapeFullscreen,
     handleToggleMute,
     hasSubtitles,
     landscapeFullscreen,
+    mobileSettingsOpen,
     seekBy,
     subtitleSettingsOpen,
     toggleFullscreen,
@@ -1493,9 +1848,7 @@ export function VideoPlayer({
     toggleSubtitlesMaster,
   ]);
 
-  const cycleRate = () => {
-    const idx = PLAYBACK_RATES.indexOf(playbackRate as (typeof PLAYBACK_RATES)[number]);
-    const next = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length] ?? 1;
+  const selectRate = (next: number) => {
     if (active) {
       if (next < 1) watchStatsRef.current.slowdownUsed = true;
       else if (next > 1) watchStatsRef.current.speedupUsed = true;
@@ -1503,13 +1856,19 @@ export function VideoPlayer({
     onPlaybackRateChange(next);
   };
 
-  const cycleQualityMode = () => {
-    const idx = QUALITY_MODES.indexOf(qualityMode);
-    const next = QUALITY_MODES[(idx + 1) % QUALITY_MODES.length] ?? "auto";
+  const cycleRate = () => {
+    const idx = PLAYBACK_RATES.indexOf(playbackRate as (typeof PLAYBACK_RATES)[number]);
+    const next = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length] ?? 1;
+    selectRate(next);
+  };
+
+  const selectQualityMode = (next: VideoQualityMode) => {
+    if (next === qualityMode) return;
     saveVideoQualityMode(next);
     const el = videoRef.current;
     const crossingHlsBoundary = (qualityMode === "original") !== (next === "original");
-    if (crossingHlsBoundary && el && el.currentTime > 0.2) {
+    const switchingPlayer = activeUseHls && nativeHls !== preferNativeHls(next);
+    if ((crossingHlsBoundary || switchingPlayer) && el && el.currentTime > 0.2) {
       resumeTimeAfterRecoveryRef.current = el.currentTime;
     }
     setQualityMode(next);
@@ -1517,6 +1876,12 @@ export function VideoPlayer({
       setHlsFallbackToMp4(false);
       setUseHlsSession(true);
     }
+  };
+
+  const cycleQualityMode = () => {
+    const idx = QUALITY_MODES.indexOf(qualityMode);
+    const next = QUALITY_MODES[(idx + 1) % QUALITY_MODES.length] ?? "auto";
+    selectQualityMode(next);
   };
 
   const qualityLabel =
@@ -1530,11 +1895,15 @@ export function VideoPlayer({
           ? activeUseHls
             ? "1080p HD (ABR)"
             : "1080p (Đang chuẩn bị…)"
-          : activeUseHls
-            ? hlsActiveHeight
-              ? `Tự động (ABR · ${hlsActiveHeight}p)`
-              : "Tự động (ABR)"
-            : "Tự động (Đang tối ưu…)";
+          : qualityMode === "1440p"
+            ? activeUseHls
+              ? "2K 1440p (ABR)"
+              : "2K 1440p (Đang chuẩn bị…)"
+            : activeUseHls
+              ? hlsActiveHeight
+                ? `Tự động (ABR · ${hlsActiveHeight}p)`
+                : "Tự động (ABR)"
+              : "Tự động (Đang tối ưu…)";
 
   const position = seek ?? Math.min(playback.currentTime, playback.duration || playback.currentTime);
   const progress = playback.duration > 0 ? Math.min(100, (position / playback.duration) * 100) : 0;
@@ -1569,44 +1938,98 @@ export function VideoPlayer({
     setDragging(false);
   }
 
+  const clearLongPressTimer = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressStateRef.current.pointerId = null;
+  }, []);
+
   useEffect(() => {
+    clearLongPressTimer();
+    longPressStateRef.current.triggered = false;
     if (!active) {
       setCreatorPullPx(0);
       swipeStateRef.current.pointerId = null;
       swipeStateRef.current.axis = "none";
     }
-  }, [active, video.key]);
+    return () => {
+      clearLongPressTimer();
+    };
+  }, [active, clearLongPressTimer, video.key]);
 
   const canSwipeCreator = Boolean(active && onOpenCreator && !landscapeFullscreen);
   const creatorSwipeThreshold = Math.min(84, (viewportRef.current?.clientWidth || 340) * 0.22);
 
   const handleViewportPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!canSwipeCreator || event.button > 0) return;
-    if (
-      (event.target as HTMLElement | null)?.closest(
-        "button, a, summary, input, [role='slider'], .od-subtitle-overlay, .od-subtitle-list-panel, .od-mobile-sub-rail",
-      )
-    ) {
-      return;
-    }
-    swipeStateRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      startTime: performance.now(),
-      axis: "none",
-    };
+    if (!active || event.button > 0 || !event.isPrimary) return;
+    if (isInteractiveLongPressTarget(event.target)) return;
+
     suppressClickRef.current = false;
+    longPressStateRef.current.triggered = false;
+    clearLongPressTimer();
+
+    if (canSwipeCreator) {
+      swipeStateRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        startTime: performance.now(),
+        axis: "none",
+      };
+    }
+
+    if (
+      isLongPressEligibleNow(event.pointerType) &&
+      !mobileSettingsOpen &&
+      !subtitleSettingsOpen &&
+      !subtitleListOpen
+    ) {
+      longPressStateRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        triggered: false,
+      };
+      longPressTimerRef.current = window.setTimeout(() => {
+        longPressTimerRef.current = null;
+        if (longPressStateRef.current.pointerId !== event.pointerId) return;
+        longPressStateRef.current.triggered = true;
+        suppressClickRef.current = true;
+        suppressClickUntilRef.current = performance.now() + 650;
+        swipeStateRef.current.pointerId = null;
+        swipeStateRef.current.axis = "none";
+        setCreatorPullPx(0);
+        triggerMobileHaptic("medium");
+        setMobileSettingsOpen(true);
+      }, MOBILE_SETTINGS_LONG_PRESS_MS);
+    }
   };
 
   const handleViewportPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const lp = longPressStateRef.current;
+    if (
+      lp.pointerId === event.pointerId &&
+      !lp.triggered &&
+      exceededMobileLongPressSlop({
+        startX: lp.startX,
+        startY: lp.startY,
+        clientX: event.clientX,
+        clientY: event.clientY,
+      })
+    ) {
+      clearLongPressTimer();
+    }
+
     const st = swipeStateRef.current;
-    if (st.pointerId !== event.pointerId || !canSwipeCreator) return;
+    if (st.pointerId !== event.pointerId || !canSwipeCreator || lp.triggered) return;
     const dx = event.clientX - st.startX;
     const dy = event.clientY - st.startY;
 
     if (st.axis === "none") {
       if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      clearLongPressTimer();
       if (dx < 0 && Math.abs(dx) > Math.abs(dy) * 1.25) {
         st.axis = "horizontal";
         suppressClickRef.current = true;
@@ -1627,6 +2050,15 @@ export function VideoPlayer({
   };
 
   const finishViewportPointer = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const lp = longPressStateRef.current;
+    if (lp.pointerId === event.pointerId) {
+      if (lp.triggered) {
+        suppressClickRef.current = true;
+        suppressClickUntilRef.current = performance.now() + 500;
+      }
+      clearLongPressTimer();
+    }
+
     const st = swipeStateRef.current;
     if (st.pointerId !== event.pointerId) return;
     const dx = event.clientX - st.startX;
@@ -1637,7 +2069,7 @@ export function VideoPlayer({
     st.axis = "none";
     setCreatorPullPx(0);
 
-    if (wasHorizontal && canSwipeCreator) {
+    if (wasHorizontal && canSwipeCreator && !lp.triggered) {
       const fastFlick = dx < -34 && Math.abs(dx) / dt > 0.4;
       if (dx <= -creatorSwipeThreshold || fastFlick) {
         onOpenCreator?.();
@@ -1699,6 +2131,11 @@ export function VideoPlayer({
         onPointerMove={handleViewportPointerMove}
         onPointerUp={finishViewportPointer}
         onPointerCancel={finishViewportPointer}
+        onContextMenu={(event) => {
+          if (longPressStateRef.current.triggered || isLongPressEligibleNow("mouse")) {
+            event.preventDefault();
+          }
+        }}
       >
         <div
           className={`native-video-surface ${creatorPullPx > 0 ? "is-creator-pulling" : ""}`}
@@ -1713,7 +2150,7 @@ export function VideoPlayer({
           <video
             ref={videoRef}
             className={`native-video-element ${hasSubtitles ? "has-custom-subtitles" : ""}`}
-            src={activeUseHls ? undefined : (effectiveVideoSrc ?? undefined)}
+            src={mediaSrc ?? undefined}
             poster={resolvePosterImageUrl(video) ?? undefined}
             playsInline
             preload={htmlPreload}
@@ -1722,7 +2159,10 @@ export function VideoPlayer({
             onClick={
               active
                 ? () => {
-                    if (suppressClickRef.current) {
+                    if (
+                      suppressClickRef.current ||
+                      performance.now() < suppressClickUntilRef.current
+                    ) {
                       suppressClickRef.current = false;
                       return;
                     }
@@ -1762,17 +2202,21 @@ export function VideoPlayer({
             }}
             onLoadedData={(event) => {
               // Background preloaded slide (active+1) notifies cascade as soon as frame 0 is decoded;
-              // active slide waits for a healthy buffer (onCanPlay/onProgress) so background preloads never starve it.
+              // instant-scroll playable readiness still requires sufficient runway / canplay.
+              const el = event.currentTarget;
               if (!active && preloadMode === "auto") {
                 notifyReady();
+                evaluateElementPlayable(el);
               } else if (active) {
-                reportBufferHealth(event.currentTarget, false);
+                reportBufferHealth(el, false);
+                evaluateElementPlayable(el);
               }
             }}
             onCanPlay={(event) => {
               const el = event.currentTarget;
               if (!active) notifyReady();
               else reportBufferHealth(el, false);
+              evaluateElementPlayable(el);
               setPlayback((prev) => ({
                 ...prev,
                 ready: true,
@@ -1786,8 +2230,10 @@ export function VideoPlayer({
               }));
             }}
             onCanPlayThrough={(event) => {
+              const el = event.currentTarget;
               if (!active) notifyReady();
-              else reportBufferHealth(event.currentTarget, false);
+              else reportBufferHealth(el, false);
+              evaluateElementPlayable(el);
             }}
             onPlay={() => {
               if (active) {
@@ -1806,6 +2252,7 @@ export function VideoPlayer({
               autoRecoveryAttemptRef.current = 0;
               setMediaErrorCode(null);
               reportBufferHealth(event.currentTarget, false);
+              evaluateElementPlayable(event.currentTarget);
               setPlayback((prev) => ({ ...prev, status: "playing", ready: true }));
             }}
             onPause={() =>
@@ -1826,13 +2273,15 @@ export function VideoPlayer({
               reportBufferHealth(el, false);
               const cur = el.currentTime;
               const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : video.durationSec;
+              reportActivePlaybackPosition(video.key, cur, dur);
               const st = watchStatsRef.current;
               if (dur && dur > 0) {
                 st.durationSec = dur;
                 st.maxProgress = Math.max(st.maxProgress, Math.min(1, cur / dur));
               }
               const delta = cur - st.lastTime;
-              if (delta > 0 && delta <= 2.5) {
+              if (delta > 0 && delta <= 2.5 && !el.seeking && document.visibilityState === "visible") {
+                st.coverage.add(st.lastTime, cur);
                 st.watchedSec += delta;
               } else if (
                 !dragging &&
@@ -1846,6 +2295,37 @@ export function VideoPlayer({
                 st.replays += 1;
               }
               st.lastTime = cur;
+              if (checkpointReplayEndRef.current !== null && cur >= checkpointReplayEndRef.current) {
+                checkpointReplayEndRef.current = null;
+                setReplayingCheckpoint(false);
+                pausedByCheckpointRef.current = true;
+                el.pause();
+              } else if (
+                delta > 0 &&
+                delta <= 2.5 &&
+                !el.seeking &&
+                !dragging &&
+                seek === null &&
+                activeCheckpoint === null &&
+                checkpointReplayEndRef.current === null &&
+                checkpoints.length > 0 &&
+                document.visibilityState === "visible"
+              ) {
+                const due = checkpoints.find(
+                  (cp) =>
+                    cp.triggerAtSec !== null &&
+                    cp.triggerAtSec !== undefined &&
+                    !triggeredCheckpointIdsRef.current.has(cp.instanceId) &&
+                    cur >= cp.triggerAtSec &&
+                    cur <= cp.triggerAtSec + 1.8,
+                );
+                if (due) {
+                  triggeredCheckpointIdsRef.current.add(due.instanceId);
+                  pausedByCheckpointRef.current = true;
+                  el.pause();
+                  setActiveCheckpoint(due);
+                }
+              }
               const nextDur = Number.isFinite(el.duration) ? el.duration : undefined;
               const nextBuf = readBufferedEnd(el);
               setPlayback((prev) => {
@@ -1868,8 +2348,14 @@ export function VideoPlayer({
               });
             }}
             onProgress={(event) => {
-              if (!active) return;
               const el = event.currentTarget;
+              if (!active) {
+                if (preloadMode === "auto") {
+                  evaluateElementPlayable(el);
+                }
+                return;
+              }
+              evaluateElementPlayable(el);
               reportBufferHealth(el, el.readyState < 3 && !el.paused);
               const nextBuf = readBufferedEnd(el);
               setPlayback((prev) =>
@@ -1894,15 +2380,47 @@ export function VideoPlayer({
                 if (el.currentTime > 0.2) {
                   resumeTimeAfterRecoveryRef.current = el.currentTime;
                 }
+                syncPlayableState(false);
                 setHlsFallbackToMp4(true);
                 return;
               }
 
-              // Background preloaded slide errored off-screen (e.g., tunnel reset or aborted preload):
-              // never lock the slide in error state — reload cleanly if/when user swipes to it!
+              // Background preloaded slide errored off-screen:
               if (!active) {
-                needsReloadOnActiveRef.current = true;
+                // MEDIA_ERR_ABORTED (1) is benign cancellation
+                if (errCode === 1) return;
                 notifyReady();
+                // Permanent codec/404 failure: unlock so broken files never trap forward scrolling
+                if (errCode === 3 || errCode === 4) {
+                  needsReloadOnActiveRef.current = true;
+                  syncPlayableState(true);
+                  return;
+                }
+                // Transient network/SW/tunnel blip while lagging: keep scroll gated & retry off-screen
+                needsReloadOnActiveRef.current = true;
+                syncPlayableState(false);
+                if (preloadModeRef.current === "auto" && backgroundRetryCountRef.current < 2) {
+                  const attempt = backgroundRetryCountRef.current;
+                  backgroundRetryCountRef.current += 1;
+                  if (backgroundRetryTimerRef.current !== null) {
+                    window.clearTimeout(backgroundRetryTimerRef.current);
+                  }
+                  if (attempt === 0 && !bypassSw) {
+                    backgroundRetryTimerRef.current = window.setTimeout(() => {
+                      backgroundRetryTimerRef.current = null;
+                      needsReloadOnActiveRef.current = false;
+                      setBypassSw(true);
+                    }, 600);
+                  } else {
+                    backgroundRetryTimerRef.current = window.setTimeout(() => {
+                      backgroundRetryTimerRef.current = null;
+                      const cur = videoRef.current;
+                      if (!cur || activeRef.current) return;
+                      needsReloadOnActiveRef.current = false;
+                      cur.load();
+                    }, 1800);
+                  }
+                }
                 return;
               }
 
@@ -1955,14 +2473,18 @@ export function VideoPlayer({
 
               // Do not stall lookahead cascade if a video genuinely fails after direct retries
               notifyReady();
-              onBufferHealthChangeRef.current?.(true, false);
+              syncPlayableState(true);
+              onBufferHealthChangeRef.current?.(true, false, false);
               setMediaErrorCode(errCode);
               setPlayback((prev) => ({ ...prev, status: "error", ready: false }));
             }}
           >
           </video>
 
-          {active && playback.ready && (playback.status === "paused" || (landscapeFullscreen && hudVisible)) && (
+          {active &&
+            activeCheckpoint === null &&
+            playback.ready &&
+            (playback.status === "paused" || (landscapeFullscreen && hudVisible)) && (
             <div className="player-center-overlay" aria-hidden={!landscapeFullscreen}>
               {landscapeFullscreen ? (
                 <button
@@ -2023,10 +2545,22 @@ export function VideoPlayer({
           />
         )}
 
-        {active && hasSubtitles && (
+        {active && activeCheckpoint && (
+          <MidVideoCheckOverlay
+            checkpoint={activeCheckpoint}
+            replaying={replayingCheckpoint}
+            onReplaySnippet={handleReplayCheckpointSnippet}
+            onResult={handleMidVideoOverlayResult}
+            onResume={handleResumeFromCheckpoint}
+            onMuteForSession={handleMuteMidVideo}
+          />
+        )}
+
+        {active && hasSubtitles && !cleanView && (
           <div
             className="od-mobile-sub-rail"
             onPointerDown={(event) => event.stopPropagation()}
+            onTouchStart={(event) => event.stopPropagation()}
             onClick={(event) => event.stopPropagation()}
           >
             <button
@@ -2034,31 +2568,11 @@ export function VideoPlayer({
               className={`od-mobile-rail-btn ${subtitlesOn ? "is-active" : ""}`}
               aria-pressed={subtitlesOn}
               aria-label={subtitlesOn ? "Tắt phụ đề" : "Bật phụ đề"}
+              title={subtitlesOn ? "Tắt phụ đề (nhấn giữ video để mở cài đặt)" : "Bật phụ đề"}
               onClick={toggleSubtitlesMaster}
             >
-              <Captions size={17} />
-              <span>{subtitlesOn ? "BẬT" : "TẮT"}</span>
-            </button>
-            {subtitleSettings.videoShowSubtitleList && (
-              <button
-                type="button"
-                className={`od-mobile-rail-btn ${subtitleListOpen ? "is-active" : ""}`}
-                aria-pressed={subtitleListOpen}
-                aria-label="Mở danh sách phụ đề"
-                onClick={() => setSubtitleListOpen((prev) => !prev)}
-              >
-                <List size={17} />
-                <span>Sub</span>
-              </button>
-            )}
-            <button
-              type="button"
-              className="od-mobile-rail-btn"
-              aria-label="Mở cài đặt phụ đề"
-              onClick={() => setSubtitleSettingsOpen(true)}
-            >
-              <Settings size={17} />
-              <span>Cài đặt</span>
+              <Captions size={16} />
+              <span>{subtitlesOn ? "CC" : "Tắt"}</span>
             </button>
           </div>
         )}
@@ -2136,6 +2650,48 @@ export function VideoPlayer({
             }
           />
         </Suspense>
+      )}
+
+      {active && mobileSettingsOpen && (
+        <MobilePlaybackSheet
+          open={mobileSettingsOpen}
+          onClose={() => setMobileSettingsOpen(false)}
+          creatorName={video.creator}
+          cleanView={cleanView}
+          onCleanViewChange={onCleanViewChange}
+          autoNext={autoNext}
+          onAutoNextChange={onAutoNextChange}
+          hasAudio
+          muted={playback.muted || autoplayMutedFallback}
+          audioDisabled={!playback.ready}
+          onToggleMute={handleToggleMute}
+          canFullscreen={Boolean(document.fullscreenEnabled || effectiveOrientation === "landscape")}
+          isFullscreen={isFullscreenActive}
+          onToggleFullscreen={() => void toggleFullscreen()}
+          playbackRate={playbackRate}
+          playbackReady={playback.ready}
+          onSelectPlaybackRate={selectRate}
+          hasHls={Boolean(video.hlsUrl)}
+          qualityMode={qualityMode}
+          activeUseHls={activeUseHls}
+          hlsActiveHeight={hlsActiveHeight}
+          onSelectQualityMode={selectQualityMode}
+          hasSubtitles={hasSubtitles}
+          subtitlesOn={subtitlesOn}
+          subtitleTrackLabel={video.subtitles[effectiveTrackIndex]?.label}
+          subtitleTrackIndex={effectiveTrackIndex}
+          subtitleTrackCount={video.subtitles.length}
+          showSubtitleList={subtitleSettings.videoShowSubtitleList}
+          subtitleListOpen={subtitleListOpen}
+          onToggleSubtitles={toggleSubtitlesMaster}
+          onCycleSubtitleTrack={() =>
+            setActiveTrackIndex((prev) => (prev + 1) % video.subtitles.length)
+          }
+          onToggleSubtitleList={() => setSubtitleListOpen((prev) => !prev)}
+          onOpenSubtitleSettings={() => setSubtitleSettingsOpen(true)}
+          onOpenDetails={onDetails}
+          onOpenCreator={onOpenCreator}
+        />
       )}
 
       {active &&
@@ -2266,6 +2822,15 @@ export function VideoPlayer({
                 }}
                 onDragEnd={commitVolumeDragGesture}
               />
+
+              <button
+                type="button"
+                className="mobile-options-trigger"
+                aria-label="Mở cài đặt phát"
+                onClick={() => setMobileSettingsOpen(true)}
+              >
+                <Ellipsis size={19} />
+              </button>
 
               <details className="player-options" ref={optionsMenu}>
                 <summary aria-label="Tùy chọn video">

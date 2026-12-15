@@ -55,8 +55,37 @@ function precompressBuildAssets(): Plugin {
   };
 }
 
+function earlyFeedBootstrap(): Plugin {
+  return {
+    name: "rub-early-bootstrap",
+    apply: "build",
+    transformIndexHtml(_html, { bundle }) {
+      const chunks = Object.values(bundle ?? {}).filter((chunk) => chunk.type === "chunk");
+      const bootstrap = chunks.find((chunk) => chunk.name === "bootstrap-request");
+      if (!bootstrap || bootstrap.imports.length) {
+        throw new Error("The early bootstrap module must be a standalone chunk");
+      }
+      // main.tsx always imports FeedScreen. Let the HTML parser start its download too.
+      const feed = chunks.find((chunk) => chunk.name === "feed-screen");
+      if (!feed) throw new Error("Missing FeedScreen preload target");
+      return [
+        {
+          tag: "script",
+          attrs: { type: "module", async: true, crossorigin: true, src: "/" + bootstrap.fileName },
+          injectTo: "head",
+        },
+        {
+          tag: "link",
+          attrs: { rel: "modulepreload", crossorigin: true, href: "/" + feed.fileName },
+          injectTo: "head",
+        },
+      ];
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), precompressBuildAssets()],
+  plugins: [react(), earlyFeedBootstrap(), precompressBuildAssets()],
   build: {
     outDir: "dist/web",
     emptyOutDir: true,
@@ -64,6 +93,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (id.endsWith("/src/lib/bootstrap-request.ts")) return "bootstrap-request";
           if (id.includes("node_modules/react/") || id.includes("node_modules/react-dom/")) {
             return "react-vendor";
           }

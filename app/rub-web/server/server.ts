@@ -1,3 +1,5 @@
+import { DecisionRegistry } from "./reco-decisions.js";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -13,17 +15,26 @@ import Fastify, {
 import {
   abrWarmRequestSchema,
   creatorQuerySchema,
+  deleteAccountRequestSchema,
   type DesktopOs,
   desktopOsSchema,
   detailsEventRequestSchema,
+  exerciseAttemptRequestSchema,
+  exerciseCheckpointsRequestSchema,
+  exerciseForVideoRequestSchema,
   feedNextRequestSchema,
   feedQuerySchema,
+  focusAnchorRequestSchema,
+  type FocusLanguage,
   getBaseLanguageCode,
   interactionToggleRequestSchema,
+  type LearningBadge,
   platformSchema,
   playbackPreferencesPatchSchema,
   postIdSchema,
   profileUpdateRequestSchema,
+  type RubFeatureFlags,
+  type SsoMode,
   subtitleAlignRequestSchema,
   subtitleLookupRequestSchema,
   type SubtitleLookupResponse,
@@ -34,7 +45,9 @@ import {
   SYSTEM_VOLUME_BRIDGE_PORT,
   systemVolumeUpdateSchema,
   userIdSchema,
+  userLearningLanguageProfileSchema,
   type WarehouseVideo,
+  impressionRequestSchema,
   watchEventRequestSchema,
 } from "../shared/contracts.js";
 import {
@@ -45,15 +58,28 @@ import {
 } from "./abr.js";
 import {
   type AuthAccountConfig,
-  authenticateRequest,
   buildAccountSessionSetCookie,
   buildClearSessionCookie,
+  type DualAuthResolution,
   isDirectLoopbackRequest,
   isRequestSecure,
   isSameOriginMutation,
   matchAccountByToken,
   resolveAccountsList,
+  resolveDualAuthRequest,
 } from "./auth.js";
+import {
+  buildClearOnlyDictBearerCookie,
+  DEFAULT_ONLYDICT_API_BASE_URL,
+  DEFAULT_ONLYDICT_PUBLIC_URL,
+  extractReviewTermsFromLearnerCache,
+  OnlyDictBridge,
+} from "./onlydict-bridge.js";
+import {
+  buildAppleAppSiteAssociation,
+  DEFAULT_RUB_PUBLIC_URL,
+  renderComplianceHtmlPage,
+} from "./compliance-pages.js";
 import {
   convertSrtToVtt,
   matchesIfRange,
@@ -65,13 +91,30 @@ import {
   STATIC_MEDIA_CACHE_MAX_FILE_BYTES,
 } from "./media.js";
 import {
+  buildFocusModeReasonVi,
+  computeWatchFocusDelta,
+  evaluateEffectiveFocus,
+  resolveFeatureFlags,
+} from "./focus-state.js";
+import {
   computeWatchReward,
   extractVideoFeatures,
   profileVideoPsychology,
   RecommendationEngine,
 } from "./reco.js";
-import { isValidTimezone, parseValidBirthDate } from "./reco-psychology.js";
-import { DEFAULT_USER_ID, RecoStore } from "./reco-store.js";
+import { classifyVideoArchetype, isValidTimezone, parseValidBirthDate } from "./reco-psychology.js";
+import {
+  generateMidVideoCheckpointsForVideo,
+  generateRecallPairForVideo,
+  interleaveExercisesIntoFeedV4,
+} from "./reco-exercises.js";
+import { LearningShadowStore } from "./reco-learning.js";
+import {
+  DEFAULT_USER_ID,
+  deriveUnlinkedOnlyDictUserId,
+  ONLYDICT_PROVIDER,
+  RecoStore,
+} from "./reco-store.js";
 import {
   createHostSystemVolumeAdapter,
   detectDesktopClientOs,
@@ -127,6 +170,7 @@ const CONTENT_SECURITY_POLICY = [
 export interface CreateServerOptions {
   store: WarehouseStore;
   recoStore?: RecoStore;
+  learningStore?: LearningShadowStore | null;
   abrCache?: AbrCacheManager | null;
   resolveUserId?: (req: FastifyRequest) => string | null;
   staticDir?: string;
@@ -135,6 +179,14 @@ export interface CreateServerOptions {
   accounts?: readonly AuthAccountConfig[];
   publicAppUrl?: string;
   bypassLoopbackAuth?: boolean;
+  ssoMode?: SsoMode;
+  onlydictBridge?: OnlyDictBridge | null;
+  onlydictApiBaseUrl?: string;
+  onlydictPublicUrl?: string;
+  allowedLinkOrigins?: readonly string[];
+  linkCsrfSecret?: string;
+  appleTeamId?: string;
+  appleBundleId?: string;
   translateSubtitlesFn?: typeof translateLinesBatch;
   translateSubtitlesStreamFn?: typeof translateLinesStream;
   lookupSubtitleTokenFn?: typeof lookupSubtitleToken;
@@ -142,12 +194,20 @@ export interface CreateServerOptions {
   localDict?: LocalDictionaryLookup | null;
   systemVolumeAdapter?: SystemVolumeAdapter;
   hostDesktopOs?: DesktopOs | null;
+  featureFlags?: Partial<RubFeatureFlags>;
 }
 
 export async function createServer(options: CreateServerOptions): Promise<FastifyInstance> {
   const ownsRecoStore = !options.recoStore;
   const recoStore = options.recoStore ?? new RecoStore(":memory:");
-  const recoEngine = new RecommendationEngine(recoStore);
+  const ownsLearningStore = options.learningStore === undefined;
+  const learningStore =
+    options.learningStore !== undefined
+      ? options.learningStore
+      : new LearningShadowStore(options.store.warehouseDir);
+  const featureFlags = resolveFeatureFlags(process.env, options.featureFlags);
+  const decisions = new DecisionRegistry();
+  const recoEngine = new RecommendationEngine(recoStore, learningStore, featureFlags);
   const subtitleCache = recoStore.getSubtitleCacheAdapter();
   const localDict = options.localDict ?? null;
   const abrCache = options.abrCache ?? null;
@@ -163,9 +223,30 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     accessToken: options.accessToken,
     accounts: options.accounts,
   });
-  const authEnabled = accounts.length > 0;
-  const bypassLoopbackAuth = options.bypassLoopbackAuth ?? true;
+  const ssoMode: SsoMode = options.ssoMode ?? "off";
   const publicAppUrl = (options.publicAppUrl ?? process.env.PUBLIC_APP_URL ?? "").trim() || undefined;
+  const derivedLinkOrigins = [
+    ...(options.allowedLinkOrigins ?? []),
+    ...(publicAppUrl ? [publicAppUrl] : []),
+  ];
+  const onlydictBridge =
+    options.onlydictBridge !== undefined
+      ? options.onlydictBridge
+      : new OnlyDictBridge({
+          ssoMode,
+          apiBaseUrl: options.onlydictApiBaseUrl ?? DEFAULT_ONLYDICT_API_BASE_URL,
+          publicUrl: options.onlydictPublicUrl ?? DEFAULT_ONLYDICT_PUBLIC_URL,
+          allowedLinkOrigins: derivedLinkOrigins,
+          csrfSecret:
+            options.linkCsrfSecret ??
+            accounts.map((a) => `${a.userId}:${a.token}`).join("|") ??
+            undefined,
+        });
+  // Contract 1.2: When RUB_SSO_MODE in {dual, sso_required}, force authRequired = true
+  // and disable subjectless loopback bypass on protected /api/v1/* user APIs.
+  const authEnabled = accounts.length > 0 || ssoMode !== "off";
+  const bypassLoopbackAuth =
+    ssoMode === "off" ? (options.bypassLoopbackAuth ?? true) : false;
   const mediaCacheControl = authEnabled ? "private, max-age=86400" : "public, max-age=86400";
   const immutableMediaCacheControl = authEnabled
     ? "private, max-age=31536000, immutable"
@@ -209,23 +290,27 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     }
   }
 
-  const decorateVideoWithAbr = (video: WarehouseVideo): WarehouseVideo => {
-    if (!abrCache?.enabled || !video.videoUrl) return video;
-    const entry = options.store.getIndexedByKey(video.key);
-    if (!entry?.videoAssetSha256) return video;
+  const decorateVideoWithAbr = (
+    video: WarehouseVideo,
+    learningBadge?: LearningBadge | null,
+  ): WarehouseVideo => {
+    const withBadge: WarehouseVideo = learningBadge ? { ...video, learningBadge } : video;
+    if (!abrCache?.enabled || !withBadge.videoUrl) return withBadge;
+    const entry = options.store.getIndexedByKey(withBadge.key);
+    if (!entry?.videoAssetSha256) return withBadge;
     const eligible = isEligibleForAbr({
-      sizeBytes: video.videoSizeBytes ?? null,
-      durationSec: video.durationSec,
-      width: video.width,
-      height: video.height,
-      videoCodec: video.videoCodec,
+      sizeBytes: withBadge.videoSizeBytes ?? null,
+      durationSec: withBadge.durationSec,
+      width: withBadge.width,
+      height: withBadge.height,
+      videoCodec: withBadge.videoCodec,
     });
-    if (!eligible) return video;
-    const hlsUrl = `/api/v1/media/${encodeURIComponent(video.platform)}/${encodeURIComponent(video.postId)}/hls/master.m3u8`;
+    if (!eligible) return withBadge;
+    const hlsUrl = `/api/v1/media/${encodeURIComponent(withBadge.platform)}/${encodeURIComponent(withBadge.postId)}/hls/${entry.videoAssetSha256.slice(0, 12)}/master.m3u8`;
     return {
-      ...video,
+      ...withBadge,
       hlsUrl,
-      hlsReady: abrCache.hasReady(entry.videoAssetSha256),
+      hlsReady: abrCache.hasReady(entry.videoAssetSha256, withBadge),
     };
   };
 
@@ -234,7 +319,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     priority: "high" | "background",
   ): Promise<boolean> => {
     if (!abrCache?.enabled || !entry.videoAssetRelpath || !entry.videoAssetSha256) return false;
-    if (abrCache.hasReady(entry.videoAssetSha256)) return false;
+    if (abrCache.hasReady(entry.videoAssetSha256, entry.video)) return false;
     const sizeBytes = entry.video.videoSizeBytes ?? 0;
     if (
       !isEligibleForAbr({
@@ -288,6 +373,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     parsedTimelineCache.clear();
     if (abrCache) await abrCache.close();
     if (ownsSystemVolume) await systemVolume.close?.();
+    if (ownsLearningStore) learningStore?.close();
     if (ownsRecoStore) recoStore.close();
   });
 
@@ -350,32 +436,146 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     }
   });
 
-  const authCache = new WeakMap<FastifyRequest, ReturnType<typeof authenticateRequest>>();
-  const getRequestAuth = (req: FastifyRequest) => {
+  // Allow form-urlencoded body ONLY on /api/auth/mobile-pkce-redeem (WKWebView POST fallback).
+  app.addContentTypeParser(
+    "application/x-www-form-urlencoded",
+    { parseAs: "string" },
+    (req, body, done) => {
+      const pathname = req.url.split("?", 1)[0] ?? req.url;
+      if (pathname !== "/api/auth/mobile-pkce-redeem") {
+        done(null, {});
+        return;
+      }
+      const params = new URLSearchParams(typeof body === "string" ? body : "");
+      done(null, {
+        code: params.get("code") ?? "",
+        verifier: params.get("verifier") ?? "",
+      });
+    },
+  );
+
+  const authCache = new WeakMap<FastifyRequest, Promise<DualAuthResolution>>();
+  const getRequestAuth = (req: FastifyRequest): Promise<DualAuthResolution> => {
     let cached = authCache.get(req);
     if (!cached) {
-      cached = authenticateRequest(req, accounts, bypassLoopbackAuth);
+      cached = resolveDualAuthRequest(req, {
+        accounts,
+        ssoMode,
+        bypassLoopback: bypassLoopbackAuth,
+        onlydictBridge,
+        recoStore,
+      });
       authCache.set(req, cached);
     }
     return cached;
   };
 
-  const resolveViewerId = (req: FastifyRequest): string => {
+  const inFlightSyncUsers = new Set<string>();
+  const AUTO_SYNC_STALE_MS = 90_000;
+
+  const maybeAutoSyncOnlyDict = async (
+    canonicalUserId: string,
+    auth: DualAuthResolution,
+    mode: "await_if_empty" | "await_if_stale" | "background",
+  ): Promise<void> => {
+    if (!onlydictBridge || !onlydictBridge.enabled) return;
+    if (!auth.onlydictCookie || !auth.onlydictIdentity) return;
+    void onlydictBridge.flushClozeEvents(
+      recoStore, auth.onlydictCookie, canonicalUserId, auth.onlydictIdentity.subjectId,
+    ).catch(() => app.log.warn("OnlyDict queue unavailable"));
+    const existing = recoStore.getLearnerSyncCache(canonicalUserId);
+    if (existing?.syncedAt) {
+      const ageMs = Date.now() - Date.parse(existing.syncedAt);
+      if (Number.isFinite(ageMs) && ageMs < AUTO_SYNC_STALE_MS) return;
+    }
+    if (inFlightSyncUsers.has(canonicalUserId)) return;
+    const run = (async () => {
+      inFlightSyncUsers.add(canonicalUserId);
+      try {
+        await onlydictBridge.pullLearnerSnapshot(
+          auth.onlydictCookie!,
+          canonicalUserId,
+          auth.onlydictIdentity!,
+          recoStore,
+        );
+      } finally {
+        inFlightSyncUsers.delete(canonicalUserId);
+      }
+    })();
+    if (mode === "await_if_stale" || (mode === "await_if_empty" && !existing)) {
+      await run;
+    } else {
+      void run;
+    }
+  };
+
+  const buildAuthStatusPayload = (auth: DualAuthResolution, user: { userId: string; displayName: string; description: string } | null) => {
+    const canLink = Boolean(
+      onlydictBridge?.enabled &&
+        auth.canLink &&
+        auth.rubAccount &&
+        auth.onlydictIdentity,
+    );
+    const linkCsrfToken =
+      canLink && onlydictBridge && auth.rubAccount && auth.onlydictIdentity
+        ? onlydictBridge.mintLinkCsrfToken(auth.rubAccount.userId, auth.onlydictIdentity.sessionId)
+        : null;
+    return {
+      authRequired: authEnabled,
+      authenticated: auth.authenticated,
+      isLoopback: auth.isLoopback,
+      accountCount: accounts.length,
+      user,
+      authMethod: auth.method,
+      ssoMode,
+      onlydictPublicUrl: onlydictBridge?.publicUrl ?? DEFAULT_ONLYDICT_PUBLIC_URL,
+      conflict: auth.conflict,
+      conflictMessageVi: auth.conflict ? auth.errorMessage : null,
+      upstreamUnavailable: auth.upstreamUnavailable,
+      canLink,
+      linkCsrfToken,
+      rubSession: auth.rubAccount
+        ? { userId: auth.rubAccount.userId, displayName: auth.rubAccount.displayName }
+        : null,
+      onlydictSession: auth.onlydictIdentity
+        ? {
+            authenticated: true,
+            subjectId: auth.onlydictIdentity.subjectId,
+            email: auth.onlydictIdentity.email,
+            name: auth.onlydictIdentity.name,
+            isLinked: Boolean(auth.onlydictLinkedCanonicalUserId),
+            linkedCanonicalUserId: auth.onlydictLinkedCanonicalUserId,
+          }
+        : null,
+    };
+  };
+
+  const resolveViewerIdFromAuth = (req: FastifyRequest, auth: DualAuthResolution): string => {
     const external = options.resolveUserId?.(req)?.trim();
     if (external && userIdSchema.safeParse(external).success) {
       recoStore.ensureProfileExists(external);
       return external;
     }
-    const auth = getRequestAuth(req);
     if (auth.userId && userIdSchema.safeParse(auth.userId).success) {
-      recoStore.ensureProfileExists(
-        auth.userId,
-        auth.account?.displayName,
-        auth.account?.description,
-      );
+      const displayName =
+        auth.account?.displayName ??
+        auth.onlydictIdentity?.name ??
+        auth.onlydictIdentity?.email ??
+        undefined;
+      const description =
+        auth.account?.description ??
+        (auth.onlydictIdentity
+          ? `Tài khoản OnlyDict (${auth.onlydictIdentity.email ?? auth.onlydictIdentity.subjectId})`
+          : undefined);
+      recoStore.ensureProfileExists(auth.userId, displayName, description);
       return auth.userId;
     }
     return recoStore.getActiveDefaultUserId();
+  };
+
+  const resolveViewerId = async (req: FastifyRequest): Promise<string> => {
+    const auth = await getRequestAuth(req);
+    return resolveViewerIdFromAuth(req, auth);
   };
 
   const LOOPBACK_REMOTE = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
@@ -415,7 +615,9 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       req.method === "PATCH" ||
       req.method === "DELETE";
 
-    if (isMutating && pathname.startsWith("/api/")) {
+    const isLinkOnlyDictRoute = pathname === "/api/v1/auth/link-onlydict";
+
+    if (isMutating && pathname.startsWith("/api/") && !isLinkOnlyDictRoute) {
       if (!isSameOriginMutation(req, publicAppUrl)) {
         reply.header("Cache-Control", "no-store");
         return reply
@@ -424,15 +626,36 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       }
     }
 
-    if (authEnabled && pathname.startsWith("/api/v1/")) {
-      const auth = getRequestAuth(req);
+    if (authEnabled && pathname.startsWith("/api/v1/") && !isLinkOnlyDictRoute) {
+      const auth = await getRequestAuth(req);
       if (!auth.authenticated) {
         reply.header("Cache-Control", "no-store");
         return reply
-          .code(401)
-          .send(fail("UNAUTHORIZED", "Vui lòng đăng nhập để truy cập kho video."));
+          .code(auth.statusCode)
+          .send(
+            fail(
+              auth.errorCode ?? "UNAUTHORIZED",
+              auth.errorMessage ?? "Vui lòng đăng nhập để truy cập kho video.",
+            ),
+          );
       }
     }
+  });
+
+  // Transparently rotate the encrypted rub_od_bearer cookie whenever OnlyDict refreshes an expired 15m accessToken.
+  app.addHook("onSend", async (req, reply, payload) => {
+    if (!onlydictBridge?.enabled) return payload;
+    const cached = authCache.get(req);
+    if (!cached) return payload;
+    const auth = await cached.catch(() => null);
+    if (!auth?.refreshedOnlyDictBearer) return payload;
+    if (reply.getHeader("set-cookie")) return payload;
+    const secure = isRequestSecure(req, publicAppUrl);
+    reply.header(
+      "Set-Cookie",
+      onlydictBridge.buildBearerSetCookie(auth.refreshedOnlyDictBearer, secure),
+    );
+    return payload;
   });
 
   app.setErrorHandler((error, request, reply) => {
@@ -459,13 +682,13 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
 
   app.get("/api/auth/status", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
-    const auth = authenticateRequest(req, accounts, bypassLoopbackAuth);
+    const auth = await getRequestAuth(req);
     let user: { userId: string; displayName: string; description: string } | null = null;
     if (auth.authenticated) {
-      const uid = resolveViewerId(req);
+      const uid = resolveViewerIdFromAuth(req, auth);
       const profile = recoStore.ensureProfile(
         uid,
-        auth.account?.displayName,
+        auth.account?.displayName ?? auth.onlydictIdentity?.name ?? undefined,
         auth.account?.description,
       );
       user = {
@@ -474,38 +697,27 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
         description: profile.description,
       };
     }
-    return {
-      authRequired: authEnabled,
-      authenticated: auth.authenticated,
-      isLoopback: auth.isLoopback,
-      accountCount: accounts.length,
-      user,
-    };
+    return buildAuthStatusPayload(auth, user);
   });
 
   // Single-RTT cold-start bootstrap: collapses auth/status + topics + interactions + settings + initial feed into 1 compressed request
   app.get("/api/bootstrap", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
-    const auth = getRequestAuth(req);
+    const auth = await getRequestAuth(req);
     if (authEnabled && !auth.authenticated) {
       return {
-        auth: {
-          authRequired: authEnabled,
-          authenticated: false,
-          isLoopback: auth.isLoopback,
-          accountCount: accounts.length,
-          user: null,
-        },
+        auth: buildAuthStatusPayload(auth, null),
       };
     }
 
-    const uid = resolveViewerId(req);
+    const uid = resolveViewerIdFromAuth(req, auth);
     const profile = recoStore.ensureProfile(
       uid,
-      auth.account?.displayName,
+      auth.account?.displayName ?? auth.onlydictIdentity?.name ?? undefined,
       auth.account?.description,
     );
-    const q = req.query as { sessionId?: string; limit?: string };
+    void maybeAutoSyncOnlyDict(uid, auth, "background");
+    const q = req.query as { sessionId?: string; limit?: string; includeExercises?: string };
     const limitRaw = Number(q.limit);
     const limit =
       Number.isFinite(limitRaw) && limitRaw >= 1 && limitRaw <= 30 ? Math.trunc(limitRaw) : 12;
@@ -513,38 +725,90 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       typeof q.sessionId === "string" && q.sessionId.trim().length > 0 && q.sessionId.trim().length <= 80
         ? q.sessionId.trim()
         : undefined;
+    const includeExercises = q.includeExercises === "1" || q.includeExercises === "true";
 
     const allCatalog = options.store.getAllIndexedVideos();
-    const ranked = recoEngine.rankCandidates({
+    const rankedMeta = recoEngine.rankCandidatesWithMeta({
       userId: uid,
       candidates: allCatalog,
       allCatalog,
       limit,
       sessionSalt: sessionId ? `${uid}:${sessionId}` : undefined,
     });
+    const ranked = rankedMeta.items;
     const hasMore = ranked.length < allCatalog.length;
+    const decoratedRanked = ranked.map((item) => {
+      enqueueEntryForAbr(item.entry, "background");
+      return {
+        entry: item.entry,
+        video: {
+          ...decorateVideoWithAbr(item.entry.video, item.learningBadge),
+          decisionId: decisions.issue(uid, sessionId, rankedMeta, item),
+        },
+      };
+    });
+    const suppressCloze =
+      rankedMeta.activeMode === "chill" &&
+      (rankedMeta.activeModeSource === "user_nudge" ||
+        rankedMeta.phase === "study_aversion" ||
+        rankedMeta.phase === "relief_needed" ||
+        rankedMeta.phase === "mood_pivot");
+    const interleaved =
+      includeExercises && !suppressCloze
+        ? await interleaveExercisesIntoFeedV4({
+            userId: uid,
+            entries: decoratedRanked,
+            learningStore,
+            recoStore,
+            warehouseStore: options.store,
+            focusScore: rankedMeta.focusScore,
+            focusZone: rankedMeta.focusZone,
+            focusLanguage: rankedMeta.focusLanguage,
+            exerciseIntensity: rankedMeta.exerciseIntensity,
+            recallPairEnabled: featureFlags.recallPairEnabled,
+            focusV4Enabled: featureFlags.focusV4Enabled,
+          })
+        : null;
 
     return {
-      auth: {
-        authRequired: authEnabled,
-        authenticated: true,
-        isLoopback: auth.isLoopback,
-        accountCount: accounts.length,
-        user: {
-          userId: profile.userId,
-          displayName: profile.displayName,
-          description: profile.description,
-        },
-      },
+      auth: buildAuthStatusPayload(auth, {
+        userId: profile.userId,
+        displayName: profile.displayName,
+        description: profile.description,
+      }),
       topics: options.store.getTopics(),
       interactions: recoStore.getInteractionState(uid),
       subtitleSettings: recoStore.getSubtitleSettings(uid),
       playbackPreferences: recoStore.getPlaybackPreferences(uid),
+      learningMode: rankedMeta.activeMode,
+      learningModeSource: rankedMeta.activeModeSource,
+      focusScore: rankedMeta.focusScore,
+      focusZone: rankedMeta.focusZone,
+      focusLanguage: rankedMeta.focusLanguage,
+      availableFocusLanguages: rankedMeta.availableFocusLanguages,
+      exerciseIntensity: rankedMeta.exerciseIntensity,
+      midVideoMuted: rankedMeta.midVideoMuted,
+      featureFlags,
+      modeReasonVi: rankedMeta.modeReasonVi,
       feed: {
-        items: ranked.map((item) => {
-          enqueueEntryForAbr(item.entry, "background");
-          return decorateVideoWithAbr(item.entry.video);
-        }),
+        items: decoratedRanked.map((d) => d.video),
+        ...(interleaved
+          ? {
+              slides: interleaved.slides,
+              exerciseCooldownVideos: interleaved.cooldownVideos,
+            }
+          : {}),
+        activeMode: rankedMeta.activeMode,
+        activeModeSource: rankedMeta.activeModeSource,
+        focusMomentum: rankedMeta.focusMomentum,
+        focusScore: rankedMeta.focusScore,
+        focusZone: rankedMeta.focusZone,
+        focusLanguage: rankedMeta.focusLanguage,
+        availableFocusLanguages: rankedMeta.availableFocusLanguages,
+        exerciseIntensity: rankedMeta.exerciseIntensity,
+        midVideoMuted: rankedMeta.midVideoMuted,
+        featureFlags,
+        modeReasonVi: rankedMeta.modeReasonVi,
         total: allCatalog.length,
         nextCursor: hasMore ? ranked.length : null,
         sort: "recommended" as const,
@@ -552,6 +816,262 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       },
     };
   });
+
+  // Contract 1.4: Explicit OnlyDict <-> Rub-Web account linking with dedicated strict Origin + CSRF + live dual-session check.
+  app.post(
+    "/api/v1/auth/link-onlydict",
+    { config: { rateLimit: { max: 10, timeWindow: "15 minutes" } } },
+    async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
+      if (!onlydictBridge || !onlydictBridge.enabled) {
+        return reply
+          .code(400)
+          .send(fail("SSO_DISABLED", "Tính năng đồng bộ OnlyDict SSO hiện chưa được bật."));
+      }
+
+      // Live dual-session verification (bypassCache: true — NEVER trusts auth-cache at link time!).
+      const liveAuth = await resolveDualAuthRequest(req, {
+        accounts,
+        ssoMode: "dual",
+        bypassLoopback: false,
+        onlydictBridge,
+        recoStore,
+        bypassSsoCache: true,
+      });
+
+      if (liveAuth.upstreamUnavailable) {
+        return reply
+          .code(503)
+          .send(
+            fail(
+              "AUTH_UPSTREAM_UNAVAILABLE",
+              "Không thể xác thực trực tiếp phiên OnlyDict lúc này. Không thực hiện liên kết.",
+            ),
+          );
+      }
+
+      const rubAccount = liveAuth.rubAccount;
+      const onlydictIdentity = liveAuth.onlydictIdentity;
+      const onlydictCookie = liveAuth.onlydictCookie;
+      if (!rubAccount || !onlydictIdentity || !onlydictCookie) {
+        return reply
+          .code(401)
+          .send(
+            fail(
+              "DUAL_SESSION_REQUIRED",
+              "Cần đồng thời phiên đăng nhập Rub-Web và phiên OnlyDict hợp lệ để thực hiện liên kết.",
+            ),
+          );
+      }
+
+      const body = (req.body ?? {}) as { csrfToken?: unknown };
+      const bodyCsrf = typeof body.csrfToken === "string" ? body.csrfToken : undefined;
+      const strictCheck = onlydictBridge.validateStrictLinkRequest(
+        req,
+        rubAccount.userId,
+        onlydictIdentity.sessionId,
+        bodyCsrf,
+      );
+      if (!strictCheck.ok) {
+        return reply
+          .code(403)
+          .send(
+            fail(
+              "FORBIDDEN_LINK_REQUEST",
+              "Yêu cầu liên kết tài khoản không vượt qua kiểm tra Origin/CSRF nghiêm ngặt.",
+            ),
+          );
+      }
+
+      const linkRes = recoStore.linkExternalIdentityAtomic({
+        provider: ONLYDICT_PROVIDER,
+        subjectId: onlydictIdentity.subjectId,
+        canonicalUserId: rubAccount.userId,
+        externalEmail: onlydictIdentity.email,
+        externalName: onlydictIdentity.name,
+      });
+
+      if (!linkRes.ok) {
+        return reply.code(409).send(fail(linkRes.code, linkRes.message));
+      }
+
+      const pullRes = await onlydictBridge.pullLearnerSnapshot(
+        onlydictCookie,
+        rubAccount.userId,
+        onlydictIdentity,
+        recoStore,
+      );
+
+      const profile = recoStore.ensureProfile(
+        rubAccount.userId,
+        rubAccount.displayName,
+        rubAccount.description,
+      );
+
+      return {
+        ok: true,
+        canonicalUserId: profile.userId,
+        subjectId: onlydictIdentity.subjectId,
+        alreadyLinkedToSame: linkRes.alreadyLinkedToSame,
+        synced: pullRes.ok,
+        syncError: pullRes.errorMessage,
+        user: {
+          userId: profile.userId,
+          displayName: profile.displayName,
+          description: profile.description,
+        },
+      };
+    },
+  );
+
+  app.post("/api/v1/auth/unlink-onlydict", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const userId = await resolveViewerId(req);
+    const removed = recoStore.unlinkExternalIdentity(ONLYDICT_PROVIDER, userId);
+    return { ok: true, unlinked: removed, userId };
+  });
+
+  app.get("/api/v1/onlydict/sync", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const auth = await getRequestAuth(req);
+    const userId = resolveViewerIdFromAuth(req, auth);
+    if (!onlydictBridge) {
+      return reply.code(400).send(fail("SSO_DISABLED", "OnlyDict bridge chưa được cấu hình."));
+    }
+    return onlydictBridge.buildSyncSummary({
+      canonicalUserId: userId,
+      recoStore,
+      activeOnlyDictIdentity: auth.onlydictIdentity,
+    });
+  });
+
+  app.post(
+    "/api/v1/onlydict/sync",
+    { config: { rateLimit: { max: 20, timeWindow: "5 minutes" } } },
+    async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
+      if (!onlydictBridge) {
+        return reply.code(400).send(fail("SSO_DISABLED", "OnlyDict bridge chưa được cấu hình."));
+      }
+      const auth = await getRequestAuth(req);
+      const userId = resolveViewerIdFromAuth(req, auth);
+      const body = (req.body ?? {}) as { direction?: unknown };
+      const direction =
+        body.direction === "push" || body.direction === "both" ? body.direction : "pull";
+
+      const onlydictCookie =
+        auth.onlydictCookie ??
+        onlydictBridge.extractAuthCredential(
+          typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
+        );
+      if (!onlydictCookie) {
+        return reply
+          .code(401)
+          .send(
+            fail(
+              "ONLYDICT_SESSION_REQUIRED",
+              `Chưa phát hiện phiên đăng nhập trên ${onlydictBridge.publicUrl}. Hãy đăng nhập OnlyDict trên cùng trình duyệt rồi thử lại.`,
+            ),
+          );
+      }
+
+      const verifyRes = auth.onlydictIdentity
+        ? { status: "valid" as const, identity: auth.onlydictIdentity, fromCache: true }
+        : await onlydictBridge.verifySession(onlydictCookie);
+      if (verifyRes.status === "unavailable") {
+        return reply
+          .code(503)
+          .send(fail("AUTH_UPSTREAM_UNAVAILABLE", "Máy chủ OnlyDict đang tạm gián đoạn."));
+      }
+      if (verifyRes.status !== "valid") {
+        return reply
+          .code(401)
+          .send(fail("ONLYDICT_SESSION_EXPIRED", "Phiên OnlyDict đã hết hạn. Vui lòng đăng nhập lại."));
+      }
+
+      const linked = recoStore.findExternalLinkBySubject(
+        ONLYDICT_PROVIDER,
+        verifyRes.identity.subjectId,
+      );
+      if (linked && linked.canonicalUserId !== userId) {
+        return reply
+          .code(409)
+          .send(
+            fail(
+              "AUTH_SUBJECT_CONFLICT",
+              "Phiên OnlyDict hiện tại thuộc về một hồ sơ Rub-Web khác.",
+            ),
+          );
+      }
+
+      let pushed = false;
+      let pushError: string | null = null;
+      if (direction === "push" || direction === "both") {
+        const currentProfile = recoStore.ensureProfile(userId);
+        const existingCache = recoStore.getLearnerSyncCache(userId);
+        const pushRes = await onlydictBridge.pushLanguageProfilesToOnlyDict(onlydictCookie, {
+          nativeLanguage: existingCache?.nativeLanguage ?? "vi",
+          learningProfiles: currentProfile.learningProfiles,
+        });
+        pushed = pushRes.ok;
+        pushError = pushRes.errorMessage;
+      }
+
+      let pulled = false;
+      let mergedLearningProfiles: ReturnType<typeof recoStore.mergeOnlyDictProfilesIntoViewer> | undefined;
+      if (direction === "pull" || direction === "both") {
+        const pullRes = await onlydictBridge.pullLearnerSnapshot(
+          onlydictCookie,
+          userId,
+          verifyRes.identity,
+          recoStore,
+        );
+        pulled = pullRes.ok;
+        if (pullRes.mergedProfiles) {
+          mergedLearningProfiles = pullRes.mergedProfiles;
+        }
+        if (!pullRes.ok && !pushed) {
+          return reply
+            .code(502)
+            .send(fail("ONLYDICT_SYNC_FAILED", pullRes.errorMessage ?? "Đồng bộ OnlyDict thất bại."));
+        }
+      }
+
+      const summary = onlydictBridge.buildSyncSummary({
+        canonicalUserId: userId,
+        recoStore,
+        activeOnlyDictIdentity: verifyRes.identity,
+      });
+
+      return {
+        ok: pulled || pushed,
+        pulled,
+        pushed,
+        pushError,
+        ...(mergedLearningProfiles ? { mergedLearningProfiles } : {}),
+        summary,
+      };
+    },
+  );
+
+  const mobileAuthTickets = new Map<
+    string,
+    { setCookies: string[]; expiresAtMs: number }
+  >();
+  const mintMobileAuthTicket = (setCookies: string[]): string => {
+    const now = Date.now();
+    for (const [k, v] of mobileAuthTickets) {
+      if (v.expiresAtMs <= now) mobileAuthTickets.delete(k);
+    }
+    while (mobileAuthTickets.size >= 128) {
+      const oldest = mobileAuthTickets.keys().next().value;
+      if (!oldest) break;
+      mobileAuthTickets.delete(oldest);
+    }
+    const ticket = crypto.randomBytes(32).toString("hex");
+    mobileAuthTickets.set(ticket, { setCookies, expiresAtMs: now + 60_000 });
+    return ticket;
+  };
 
   app.post(
     "/api/auth/login",
@@ -571,7 +1091,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
           },
         };
       }
-      const body = (req.body ?? {}) as { token?: unknown };
+      const body = (req.body ?? {}) as { token?: unknown; issueMobileTicket?: unknown };
       const supplied = typeof body.token === "string" ? body.token.trim() : "";
       const matched = matchAccountByToken(supplied, accounts);
       if (!matched) {
@@ -585,7 +1105,10 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
         matched.description,
       );
       const secure = isRequestSecure(req, publicAppUrl);
-      reply.header("Set-Cookie", buildAccountSessionSetCookie(matched, secure));
+      const sessionCookie = buildAccountSessionSetCookie(matched, secure);
+      reply.header("Set-Cookie", sessionCookie);
+      const mobileTicket =
+        body.issueMobileTicket === true ? mintMobileAuthTicket([sessionCookie]) : undefined;
       return {
         ok: true,
         authenticated: true,
@@ -594,20 +1117,351 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
           displayName: profile.displayName,
           description: profile.description,
         },
+        ...(mobileTicket ? { mobileTicket } : {}),
       };
+    },
+  );
+
+  // First-party OnlyDict ecosystem login (Guideline 4.8): authenticates directly against
+  // OnlyDict /api/native-auth and stores an encrypted HttpOnly rub_od_bearer session cookie.
+  app.post(
+    "/api/auth/onlydict-login",
+    { config: { rateLimit: { max: 10, timeWindow: "15 minutes" } } },
+    async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
+      if (!onlydictBridge?.enabled) {
+        return reply
+          .code(400)
+          .send(fail("SSO_DISABLED", "Đăng nhập OnlyDict chưa được bật trên máy chủ này."));
+      }
+      const body = (req.body ?? {}) as {
+        email?: unknown;
+        password?: unknown;
+        issueMobileTicket?: unknown;
+      };
+      const email = typeof body.email === "string" ? body.email.trim() : "";
+      const password = typeof body.password === "string" ? body.password : "";
+      if (!email || !email.includes("@") || !password) {
+        return reply
+          .code(400)
+          .send(fail("INVALID_INPUT", "Vui lòng nhập đầy đủ email và mật khẩu OnlyDict."));
+      }
+
+      const loginRes = await onlydictBridge.loginWithOnlyDictPassword(email, password);
+      if (!loginRes.ok || !loginRes.accessToken || !loginRes.user) {
+        return reply
+          .code(loginRes.statusCode)
+          .send(
+            fail(
+              loginRes.statusCode === 401
+                ? "INVALID_CREDENTIALS"
+                : loginRes.statusCode === 429
+                  ? "RATE_LIMITED"
+                  : "AUTH_UPSTREAM_UNAVAILABLE",
+              loginRes.errorMessage ?? "Không thể đăng nhập bằng tài khoản OnlyDict.",
+            ),
+          );
+      }
+
+      const existingLink = recoStore.findExternalLinkBySubject(ONLYDICT_PROVIDER, loginRes.user.id);
+      const canonicalUserId =
+        existingLink?.canonicalUserId ?? deriveUnlinkedOnlyDictUserId(loginRes.user.id);
+      const displayName = loginRes.user.name || loginRes.user.email || "OnlyDict Learner";
+      const description = `Tài khoản OnlyDict (${loginRes.user.email ?? loginRes.user.id})`;
+      const profile = recoStore.ensureProfile(canonicalUserId, displayName, description);
+
+      const secure = isRequestSecure(req, publicAppUrl);
+      const setCookies = [
+        onlydictBridge.buildBearerSetCookie(
+          {
+            accessToken: loginRes.accessToken,
+            refreshToken: loginRes.refreshToken,
+            expiresAtSec: loginRes.expiresAtSec,
+            clientOrigin: loginRes.clientOrigin ?? "onlydict://auth",
+          },
+          secure,
+        ),
+        buildClearSessionCookie(secure),
+      ];
+      reply.header("Set-Cookie", setCookies);
+      const mobileTicket =
+        body.issueMobileTicket === true ? mintMobileAuthTicket(setCookies) : undefined;
+
+      return {
+        ok: true,
+        authenticated: true,
+        user: {
+          userId: profile.userId,
+          displayName: profile.displayName,
+          description: profile.description,
+        },
+        ...(mobileTicket ? { mobileTicket } : {}),
+      };
+    },
+  );
+
+  // First-party PKCE exchange for Rub iOS app-to-app SSO handoff (OnlyDict app / onlydict.com -> rub://auth/callback)
+  app.post(
+    "/api/auth/onlydict-exchange",
+    { config: { rateLimit: { max: 20, timeWindow: "15 minutes" } } },
+    async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
+      if (!onlydictBridge?.enabled) {
+        return reply
+          .code(400)
+          .send(fail("SSO_DISABLED", "Đăng nhập OnlyDict chưa được bật trên máy chủ này."));
+      }
+      const body = (req.body ?? {}) as {
+        code?: unknown;
+        verifier?: unknown;
+        issueMobileTicket?: unknown;
+      };
+      const code = typeof body.code === "string" ? body.code.trim() : "";
+      const verifier = typeof body.verifier === "string" ? body.verifier.trim() : "";
+      if (!/^[A-Za-z0-9_-]{43}$/.test(code) || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) {
+        return reply
+          .code(400)
+          .send(fail("INVALID_INPUT", "Mã xác thực OnlyDict không hợp lệ."));
+      }
+
+      const exchangeRes = await onlydictBridge.exchangeOnlyDictAuthCode(code, verifier, "rub://auth");
+      if (!exchangeRes.ok || !exchangeRes.accessToken || !exchangeRes.user) {
+        return reply
+          .code(exchangeRes.statusCode)
+          .send(
+            fail(
+              exchangeRes.statusCode === 401
+                ? "INVALID_CREDENTIALS"
+                : exchangeRes.statusCode === 429
+                  ? "RATE_LIMITED"
+                  : "AUTH_UPSTREAM_UNAVAILABLE",
+              exchangeRes.errorMessage ?? "Không thể hoàn tất xác thực từ OnlyDict.",
+            ),
+          );
+      }
+
+      const existingLink = recoStore.findExternalLinkBySubject(
+        ONLYDICT_PROVIDER,
+        exchangeRes.user.id,
+      );
+      const canonicalUserId =
+        existingLink?.canonicalUserId ?? deriveUnlinkedOnlyDictUserId(exchangeRes.user.id);
+      const displayName = exchangeRes.user.name || exchangeRes.user.email || "OnlyDict Learner";
+      const description = `Tài khoản OnlyDict (${exchangeRes.user.email ?? exchangeRes.user.id})`;
+      const profile = recoStore.ensureProfile(canonicalUserId, displayName, description);
+
+      const secure = isRequestSecure(req, publicAppUrl);
+      const setCookies = [
+        onlydictBridge.buildBearerSetCookie(
+          {
+            accessToken: exchangeRes.accessToken,
+            refreshToken: exchangeRes.refreshToken,
+            expiresAtSec: exchangeRes.expiresAtSec,
+            clientOrigin: "rub://auth",
+          },
+          secure,
+        ),
+        buildClearSessionCookie(secure),
+      ];
+      reply.header("Set-Cookie", setCookies);
+      const mobileTicket =
+        body.issueMobileTicket === true ? mintMobileAuthTicket(setCookies) : undefined;
+
+      return {
+        ok: true,
+        authenticated: true,
+        user: {
+          userId: profile.userId,
+          displayName: profile.displayName,
+          description: profile.description,
+        },
+        ...(mobileTicket ? { mobileTicket } : {}),
+      };
+    },
+  );
+
+  // One-time 60s cookie handoff from native Expo iOS shell into WKWebView
+  app.get("/api/auth/mobile-redeem", async (req, reply) => {
+    reply
+      .header("Cache-Control", "no-store")
+      .header("Referrer-Policy", "no-referrer");
+    const rawTicket = String((req.query as { ticket?: unknown })?.ticket ?? "").trim();
+    const entry = /^[a-f0-9]{64}$/i.test(rawTicket) ? mobileAuthTickets.get(rawTicket) : undefined;
+    if (entry) {
+      mobileAuthTickets.delete(rawTicket);
+      if (entry.expiresAtMs > Date.now()) {
+        reply.header("Set-Cookie", entry.setCookies);
+      }
+    }
+    return reply.redirect("/");
+  });
+
+  // WKWebView POST fallback when iOS URLSession hits transient TLS errors during app-switch resume.
+  // Keeps PKCE code & verifier strictly inside the encrypted POST body (never in URL query/history).
+  app.post(
+    "/api/auth/mobile-pkce-redeem",
+    { config: { rateLimit: { max: 20, timeWindow: "15 minutes" } } },
+    async (req, reply) => {
+      reply
+        .header("Cache-Control", "no-store")
+        .header("Referrer-Policy", "no-referrer");
+      if (!onlydictBridge?.enabled) {
+        return reply.code(303).redirect("/");
+      }
+      const body = (req.body ?? {}) as { code?: unknown; verifier?: unknown };
+      const code = typeof body.code === "string" ? body.code.trim() : "";
+      const verifier = typeof body.verifier === "string" ? body.verifier.trim() : "";
+      if (!/^[A-Za-z0-9_-]{43}$/.test(code) || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) {
+        return reply.code(303).redirect("/");
+      }
+      const exchangeRes = await onlydictBridge.exchangeOnlyDictAuthCode(code, verifier, "rub://auth");
+      if (!exchangeRes.ok || !exchangeRes.accessToken || !exchangeRes.user) {
+        return reply.code(303).redirect("/");
+      }
+      const existingLink = recoStore.findExternalLinkBySubject(
+        ONLYDICT_PROVIDER,
+        exchangeRes.user.id,
+      );
+      const canonicalUserId =
+        existingLink?.canonicalUserId ?? deriveUnlinkedOnlyDictUserId(exchangeRes.user.id);
+      const displayName = exchangeRes.user.name || exchangeRes.user.email || "OnlyDict Learner";
+      const description = `Tài khoản OnlyDict (${exchangeRes.user.email ?? exchangeRes.user.id})`;
+      recoStore.ensureProfile(canonicalUserId, displayName, description);
+
+      const secure = isRequestSecure(req, publicAppUrl);
+      reply.header("Set-Cookie", [
+        onlydictBridge.buildBearerSetCookie(
+          {
+            accessToken: exchangeRes.accessToken,
+            refreshToken: exchangeRes.refreshToken,
+            expiresAtSec: exchangeRes.expiresAtSec,
+            clientOrigin: "rub://auth",
+          },
+          secure,
+        ),
+        buildClearSessionCookie(secure),
+      ]);
+      return reply.code(303).redirect("/");
     },
   );
 
   app.post("/api/auth/logout", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
+    const cred = onlydictBridge?.extractAuthCredential(
+      typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
+    );
+    if (cred) {
+      onlydictBridge?.invalidateCookieCache(cred.cacheKey);
+      if (cred.authKind === "bearer" && cred.bearerToken) {
+        void onlydictBridge?.revokeBearerSession(cred.bearerToken);
+      }
+    }
     const secure = isRequestSecure(req, publicAppUrl);
-    reply.header("Set-Cookie", buildClearSessionCookie(secure));
+    reply.header("Set-Cookie", [
+      buildClearSessionCookie(secure),
+      buildClearOnlyDictBearerCookie(secure),
+    ]);
     return { ok: true, authenticated: false, user: null };
   });
 
+  // Apple App Store Guideline 5.1.1(v): In-app permanent account & personal data deletion
+  const handleDeleteAccount = async (req: FastifyRequest, reply: FastifyReply) => {
+    reply.header("Cache-Control", "no-store");
+    const auth = await getRequestAuth(req);
+    let targetUserId: string | null = null;
+    if (authEnabled) {
+      if (!auth.authenticated) {
+        return reply
+          .code(auth.statusCode)
+          .send(
+            fail(
+              auth.errorCode ?? "UNAUTHORIZED",
+              auth.errorMessage ?? "Vui lòng đăng nhập để xóa dữ liệu tài khoản.",
+            ),
+          );
+      }
+      if (!auth.userId || !userIdSchema.safeParse(auth.userId).success) {
+        return reply
+          .code(401)
+          .send(fail("UNAUTHORIZED", "Cần xác thực tài khoản cụ thể trước khi xóa dữ liệu."));
+      }
+      targetUserId = auth.userId;
+    } else {
+      const resolved = options.resolveUserId?.(req)?.trim() ?? "";
+      if (!resolved || !userIdSchema.safeParse(resolved).success) {
+        return reply
+          .code(401)
+          .send(fail("UNAUTHORIZED", "Vui lòng đăng nhập để xóa dữ liệu tài khoản."));
+      }
+      targetUserId = resolved;
+    }
+
+    const parsedBody = deleteAccountRequestSchema.safeParse(req.body ?? {});
+    if (!parsedBody.success) {
+      return reply
+        .code(400)
+        .send(
+          fail(
+            "INVALID_CONFIRMATION",
+            "Vui lòng nhập chính xác DELETE để xác nhận xóa toàn bộ dữ liệu tài khoản.",
+          ),
+        );
+    }
+
+    const deletion = recoStore.deleteUserAccountData(targetUserId);
+    decisions.clearUser(targetUserId);
+    if (auth.onlydictCookie) {
+      onlydictBridge?.invalidateCookieCache(auth.onlydictCookie.cacheKey);
+      if (auth.onlydictCookie.authKind === "bearer" && auth.onlydictCookie.bearerToken) {
+        void onlydictBridge?.revokeBearerSession(auth.onlydictCookie.bearerToken);
+      }
+    }
+    const secure = isRequestSecure(req, publicAppUrl);
+    reply.header("Set-Cookie", [
+      buildClearSessionCookie(secure),
+      buildClearOnlyDictBearerCookie(secure),
+    ]);
+    const odOrigin = (onlydictBridge?.publicUrl ?? DEFAULT_ONLYDICT_PUBLIC_URL).replace(/\/+$/, "");
+    return {
+      ok: true,
+      deleted: true,
+      userId: targetUserId,
+      deletedProfileRow: deletion.deletedProfileRow,
+      unlinkedOnlyDict: deletion.unlinkedOnlyDict,
+      onlydictAccountUrl: `${odOrigin}/settings`,
+    };
+  };
+
+  app.delete("/api/account", handleDeleteAccount);
+  app.delete("/api/v1/account", handleDeleteAccount);
+
+  // Apple Universal Links & App Store public compliance routes
+  app.get("/.well-known/apple-app-site-association", async (_req, reply) => {
+    reply
+      .header("Content-Type", "application/json; charset=utf-8")
+      .header("Cache-Control", "public, max-age=3600");
+    return buildAppleAppSiteAssociation({
+      teamId: options.appleTeamId ?? process.env.APPLE_TEAM_ID,
+      bundleId: options.appleBundleId ?? process.env.APPLE_APP_BUNDLE_IDENTIFIER,
+    });
+  });
+
+  for (const kind of ["privacy", "terms", "support"] as const) {
+    app.get(`/${kind}`, async (_req, reply) => {
+      const html = renderComplianceHtmlPage(kind, {
+        publicAppUrl: publicAppUrl ?? DEFAULT_RUB_PUBLIC_URL,
+        onlydictPublicUrl: onlydictBridge?.publicUrl ?? DEFAULT_ONLYDICT_PUBLIC_URL,
+      });
+      reply
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Cache-Control", "public, max-age=300");
+      return reply.send(html);
+    });
+  }
+
   app.get("/api/health", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
-    const auth = authenticateRequest(req, accounts, bypassLoopbackAuth);
+    const auth = await getRequestAuth(req);
     if (authEnabled && !auth.authenticated) {
       return {
         status: "ok",
@@ -618,10 +1472,11 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     return {
       status: "ok",
       authRequired: authEnabled,
+      ssoMode,
       accountCount: accounts.length,
       warehouse: info,
       ...(abrCache ? { abr: abrCache.getStats() } : {}),
-      activeProfileId: resolveViewerId(req),
+      activeProfileId: resolveViewerIdFromAuth(req, auth),
     };
   });
 
@@ -645,13 +1500,8 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       };
     }
 
-    const userId = resolveViewerId(req);
-    const filtered = options.store.filterCatalog({
-      platform: query.platform,
-      format: query.format,
-      topic: query.topic,
-      q: query.q,
-    });
+    const userId = await resolveViewerId(req);
+    const filtered = options.store.filterCatalog(query);
     const excludeKeys = new Set<string>(
       (query.exclude ?? "")
         .split(",")
@@ -662,24 +1512,76 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     const remainingTotal = filtered.filter((entry) => !excludeKeys.has(entry.video.key)).length;
     const useExcludePaging = excludeKeys.size > 0;
     const needed = useExcludePaging ? query.limit : query.cursor + query.limit;
-    const ranked = recoEngine.rankCandidates({
+    const rankedMeta = recoEngine.rankCandidatesWithMeta({
       userId,
       candidates: filtered,
       allCatalog: options.store.getAllIndexedVideos(),
       limit: needed,
+      planOffset: excludeKeys.size,
       excludeKeys,
+      durationTier: query.durationTier,
+      learningModeOverride: query.learningMode,
+      focusLanguageOverride: query.focusLanguage,
       sessionSalt: query.sessionId ? `${userId}:${query.sessionId}` : undefined,
     });
+    const ranked = rankedMeta.items;
     const page = useExcludePaging ? ranked : ranked.slice(query.cursor, query.cursor + query.limit);
     const hasMore = useExcludePaging
       ? page.length < remainingTotal
       : query.cursor + page.length < remainingTotal;
 
+    const decoratedPage = page.map((item) => {
+      enqueueEntryForAbr(item.entry, "background");
+      return {
+        entry: item.entry,
+        video: {
+          ...decorateVideoWithAbr(item.entry.video, item.learningBadge),
+          decisionId: decisions.issue(userId, query.sessionId, rankedMeta, item),
+        },
+      };
+    });
+    const suppressCloze =
+      rankedMeta.activeMode === "chill" &&
+      (rankedMeta.activeModeSource === "user_nudge" ||
+        rankedMeta.phase === "study_aversion" ||
+        rankedMeta.phase === "relief_needed" ||
+        rankedMeta.phase === "mood_pivot");
+    const interleaved =
+      query.includeExercises && !suppressCloze
+        ? await interleaveExercisesIntoFeedV4({
+            userId,
+            entries: decoratedPage,
+            learningStore,
+            recoStore,
+            warehouseStore: options.store,
+            focusScore: rankedMeta.focusScore,
+            focusZone: rankedMeta.focusZone,
+            focusLanguage: rankedMeta.focusLanguage,
+            exerciseIntensity: rankedMeta.exerciseIntensity,
+            recallPairEnabled: featureFlags.recallPairEnabled,
+            focusV4Enabled: featureFlags.focusV4Enabled,
+          })
+        : null;
+
     return {
-      items: page.map((item) => {
-        enqueueEntryForAbr(item.entry, "background");
-        return decorateVideoWithAbr(item.entry.video);
-      }),
+      items: decoratedPage.map((d) => d.video),
+      ...(interleaved
+        ? {
+            slides: interleaved.slides,
+            exerciseCooldownVideos: interleaved.cooldownVideos,
+          }
+        : {}),
+      activeMode: rankedMeta.activeMode,
+      activeModeSource: rankedMeta.activeModeSource,
+      focusMomentum: rankedMeta.focusMomentum,
+      focusScore: rankedMeta.focusScore,
+      focusZone: rankedMeta.focusZone,
+      focusLanguage: rankedMeta.focusLanguage,
+      availableFocusLanguages: rankedMeta.availableFocusLanguages,
+      exerciseIntensity: rankedMeta.exerciseIntensity,
+      midVideoMuted: rankedMeta.midVideoMuted,
+      featureFlags,
+      modeReasonVi: rankedMeta.modeReasonVi,
       total: filtered.length,
       nextCursor: hasMore ? (useExcludePaging ? excludeKeys.size + page.length : query.cursor + page.length) : null,
       sort: "recommended" as const,
@@ -694,34 +1596,86 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       return reply.code(400).send(fail("INVALID_BODY", "Yêu cầu lấy video tiếp theo không hợp lệ."));
     }
     const body = parsed.data;
-    const userId = resolveViewerId(req);
-    const filtered = options.store.filterCatalog({
-      platform: body.platform,
-      format: body.format,
-      topic: body.topic,
-      q: body.q,
-    });
+    const userId = await resolveViewerId(req);
+    const filtered = options.store.filterCatalog(body);
     const excludeKeys = new Set(body.excludeKeys);
     const recentShownEntries = body.recentKeys
       .map((k) => options.store.getIndexedByKey(k))
       .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
 
     const remainingTotal = filtered.filter((entry) => !excludeKeys.has(entry.video.key)).length;
-    const ranked = recoEngine.rankCandidates({
+    const rankedMeta = recoEngine.rankCandidatesWithMeta({
       userId,
       candidates: filtered,
       allCatalog: options.store.getAllIndexedVideos(),
       limit: body.limit,
       excludeKeys,
       recentShownEntries,
+      planOffset: body.planOffset ?? excludeKeys.size,
+      previousPlan: decisions.resolve(userId, {
+        decisionId: body.previousDecisionId,
+        videoKey: body.recentKeys.at(-1) ?? "",
+        sessionId: body.sessionId,
+      }),
+      durationTier: body.durationTier,
+      learningModeOverride: body.learningMode,
+      focusLanguageOverride: body.focusLanguage,
       sessionSalt: body.sessionId ? `${userId}:${body.sessionId}` : undefined,
     });
+    const ranked = rankedMeta.items;
+
+    const decoratedRanked = ranked.map((item) => {
+      enqueueEntryForAbr(item.entry, "background");
+      return {
+        entry: item.entry,
+        video: {
+          ...decorateVideoWithAbr(item.entry.video, item.learningBadge),
+          decisionId: decisions.issue(userId, body.sessionId, rankedMeta, item),
+        },
+      };
+    });
+    const suppressCloze =
+      rankedMeta.activeMode === "chill" &&
+      (rankedMeta.activeModeSource === "user_nudge" ||
+        rankedMeta.phase === "study_aversion" ||
+        rankedMeta.phase === "relief_needed" ||
+        rankedMeta.phase === "mood_pivot");
+    const interleaved =
+      body.includeExercises && !suppressCloze
+        ? await interleaveExercisesIntoFeedV4({
+            userId,
+            entries: decoratedRanked,
+            learningStore,
+            recoStore,
+            warehouseStore: options.store,
+            focusScore: rankedMeta.focusScore,
+            focusZone: rankedMeta.focusZone,
+            focusLanguage: rankedMeta.focusLanguage,
+            exerciseIntensity: rankedMeta.exerciseIntensity,
+            recallPairEnabled: featureFlags.recallPairEnabled,
+            focusV4Enabled: featureFlags.focusV4Enabled,
+          })
+        : null;
 
     return {
-      items: ranked.map((item) => {
-        enqueueEntryForAbr(item.entry, "background");
-        return decorateVideoWithAbr(item.entry.video);
-      }),
+      items: decoratedRanked.map((d) => d.video),
+      ...(interleaved
+        ? {
+            slides: interleaved.slides,
+            exerciseCooldownVideos: interleaved.cooldownVideos,
+          }
+        : {}),
+      activeMode: rankedMeta.activeMode,
+      activeModeSource: rankedMeta.activeModeSource,
+      focusMomentum: rankedMeta.focusMomentum,
+      focusScore: rankedMeta.focusScore,
+      focusZone: rankedMeta.focusZone,
+      focusLanguage: rankedMeta.focusLanguage,
+      availableFocusLanguages: rankedMeta.availableFocusLanguages,
+      exerciseIntensity: rankedMeta.exerciseIntensity,
+      midVideoMuted: rankedMeta.midVideoMuted,
+      featureFlags,
+      modeReasonVi: rankedMeta.modeReasonVi,
       total: filtered.length,
       nextCursor: ranked.length < remainingTotal ? excludeKeys.size + ranked.length : null,
       sort: "recommended" as const,
@@ -729,15 +1683,212 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     };
   });
 
+  // Contract 2.1: Strictly server-graded Cloze attempt inside ONE SQLite BEGIN IMMEDIATE transaction + idempotent outbox.
+  app.post(
+    "/api/v1/exercises/attempt",
+    { config: { rateLimit: { max: 60, timeWindow: "1 minute" } } },
+    async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
+      const parsed = exerciseAttemptRequestSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return reply
+          .code(400)
+          .send(fail("INVALID_EXERCISE_ATTEMPT", "Dữ liệu nộp bài tập không hợp lệ."));
+      }
+      const body = parsed.data;
+      const hasOrderAnswer = Array.isArray(body.selectedOrder) && body.selectedOrder.length > 0;
+      if (!body.skipped && !body.selectedOptionId && !hasOrderAnswer) {
+        return reply
+          .code(400)
+          .send(fail("OPTION_REQUIRED", "Vui lòng chọn một đáp án hoặc bấm Bỏ qua."));
+      }
+
+      const auth = await getRequestAuth(req);
+      const userId = resolveViewerIdFromAuth(req, auth);
+      const graded = recoStore.gradeExerciseSubmissionAtomic({
+        userId,
+        instanceId: body.instanceId,
+        submissionId: body.submissionId,
+        exerciseVersion: body.exerciseVersion,
+        selectedOptionId: body.skipped ? null : (body.selectedOptionId ?? null),
+        selectedOrder: body.skipped ? null : (body.selectedOrder ?? null),
+        skipped: body.skipped,
+        responseMs: body.responseMs,
+        onlydictSubjectId: auth.onlydictIdentity?.subjectId ?? null,
+      });
+
+      if (!graded.ok) {
+        return reply.code(graded.statusCode).send(fail(graded.code, graded.message));
+      }
+
+      let outboxDelivered = graded.response.outboxDelivered;
+      if (
+        graded.outboxEvent &&
+        onlydictBridge?.enabled &&
+        auth.onlydictCookie &&
+        auth.onlydictIdentity?.subjectId === graded.outboxEvent.onlydictSubjectId
+      ) {
+        const EXERCISE_OUTBOX_FLUSH_BUDGET_MS = 1_200;
+        const flushPromise = onlydictBridge
+          .flushClozeEvents(
+            recoStore,
+            auth.onlydictCookie,
+            userId,
+            auth.onlydictIdentity.subjectId,
+            graded.outboxEvent.eventId,
+          )
+          .catch(() => false);
+        let budgetTimer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          outboxDelivered = await Promise.race([
+            flushPromise,
+            new Promise<boolean>((resolve) => {
+              budgetTimer = setTimeout(() => resolve(false), EXERCISE_OUTBOX_FLUSH_BUDGET_MS);
+              budgetTimer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (budgetTimer !== null) clearTimeout(budgetTimer);
+        }
+      }
+
+      return {
+        ...graded.response,
+        outboxDelivered,
+      };
+    },
+  );
+
+  // Phase 2: Mid-Video Quick Checkpoints anchored to clean cue boundaries & bestWindows
+  app.post(
+    "/api/v1/exercises/checkpoints",
+    { config: { rateLimit: { max: 60, timeWindow: "1 minute" } } },
+    async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
+      const parsed = exerciseCheckpointsRequestSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send(fail("INVALID_BODY", "Mã video không hợp lệ."));
+      }
+      if (!featureFlags.midVideoCheckEnabled) {
+        return { ok: true, checkpoints: [], muted: false, reason: "feature_disabled" };
+      }
+      if (!learningStore) {
+        return { ok: true, checkpoints: [], muted: false, reason: "learning_store_unavailable" };
+      }
+      const entry = options.store.getIndexedByKey(parsed.data.videoKey);
+      if (!entry) {
+        return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy video trong kho."));
+      }
+      const userId = await resolveViewerId(req);
+      const profile = recoStore.ensureProfile(userId);
+      const learnerCache = recoStore.getLearnerSyncCache(userId);
+      const focusState = evaluateEffectiveFocus(recoStore.getFocusState(userId), {
+        nowMs: Date.now(),
+        timezone: profile.timezone,
+        learnVsFunSlider: profile.tastePrefs.learnVsFun,
+        learningActive: profile.learningProfiles.some((p) => p.code === "en" || p.code === "zh"),
+        defaultFocusLanguage: recoStore.resolveDefaultFocusLanguage(profile),
+      });
+      const result = await generateMidVideoCheckpointsForVideo({
+        userId,
+        entry,
+        learningProfiles: profile.learningProfiles,
+        learnerCache,
+        learningStore,
+        recoStore,
+        warehouseStore: options.store,
+        focusScore: focusState.score,
+        focusZone: focusState.zone,
+        focusLanguage: focusState.focusLanguage,
+        exerciseIntensity: focusState.exerciseIntensity,
+        midVideoMuted: focusState.midVideoMuted,
+        midVideoCheckEnabled: featureFlags.midVideoCheckEnabled,
+        decoratedVideo: decorateVideoWithAbr(entry.video),
+      });
+      return {
+        ok: true,
+        checkpoints: result.checkpoints,
+        muted: result.muted,
+        reason: result.reason,
+      };
+    },
+  );
+
+  // On-demand Contextual Video Cloze / 2-Slide Rapid Recall Pair for long videos (> 3 min)
+  // after finishing or sustained watch. Preserves `exercise` for v3.1 clients and adds `exercises`.
+  app.post(
+    "/api/v1/exercises/for-video",
+    { config: { rateLimit: { max: 30, timeWindow: "1 minute" } } },
+    async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
+      const parsed = exerciseForVideoRequestSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send(fail("INVALID_BODY", "Mã video không hợp lệ."));
+      }
+      if (!learningStore) {
+        return { ok: true, exercise: null, exercises: [], reason: "learning_store_unavailable" };
+      }
+      const entry = options.store.getIndexedByKey(parsed.data.videoKey);
+      if (!entry) {
+        return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy video trong kho."));
+      }
+      const userId = await resolveViewerId(req);
+      const profile = recoStore.ensureProfile(userId);
+      const learnerCache = recoStore.getLearnerSyncCache(userId);
+      const focusState = evaluateEffectiveFocus(recoStore.getFocusState(userId), {
+        nowMs: Date.now(),
+        timezone: profile.timezone,
+        learnVsFunSlider: profile.tastePrefs.learnVsFun,
+        learningActive: profile.learningProfiles.some((p) => p.code === "en" || p.code === "zh"),
+        defaultFocusLanguage: recoStore.resolveDefaultFocusLanguage(profile),
+      });
+      const defaultPairEligible =
+        featureFlags.focusV4Enabled &&
+        featureFlags.recallPairEnabled &&
+        focusState.score >= 65 &&
+        focusState.exerciseIntensity >= 0.35;
+      const desiredCount: 1 | 2 =
+        parsed.data.count !== undefined
+          ? parsed.data.count >= 2 && featureFlags.recallPairEnabled
+            ? 2
+            : 1
+          : defaultPairEligible
+            ? 2
+            : 1;
+      const result = await generateRecallPairForVideo({
+        userId,
+        entry,
+        learningProfiles: profile.learningProfiles,
+        learnerCache,
+        learningStore,
+        recoStore,
+        warehouseStore: options.store,
+        decoratedVideo: decorateVideoWithAbr(entry.video),
+        desiredCount,
+        requiredLanguage:
+          featureFlags.focusV4Enabled && focusState.zone === "focus"
+            ? focusState.focusLanguage
+            : null,
+        allowRecentlySeen: true,
+      });
+      return {
+        ok: true,
+        exercise: result.exercises[0] ?? null,
+        exercises: result.exercises,
+        reason: result.reason,
+      };
+    },
+  );
+
   app.get("/api/v1/interactions/state", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
-    const userId = resolveViewerId(req);
+    const userId = await resolveViewerId(req);
     return recoStore.getInteractionState(userId);
   });
 
   app.get("/api/v1/settings/subtitles", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
-    const userId = resolveViewerId(req);
+    const userId = await resolveViewerId(req);
     return recoStore.getSubtitleSettings(userId);
   });
 
@@ -747,13 +1898,13 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     if (!parsed.success) {
       return reply.code(400).send(fail("INVALID_SETTINGS", "Cài đặt phụ đề không hợp lệ."));
     }
-    const userId = resolveViewerId(req);
+    const userId = await resolveViewerId(req);
     return recoStore.upsertSubtitleSettings(userId, parsed.data);
   });
 
   app.get("/api/v1/settings/playback", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
-    const userId = resolveViewerId(req);
+    const userId = await resolveViewerId(req);
     return recoStore.getPlaybackPreferences(userId);
   });
 
@@ -763,7 +1914,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     if (!parsed.success) {
       return reply.code(400).send(fail("INVALID_SETTINGS", "Cài đặt phát video không hợp lệ."));
     }
-    const userId = resolveViewerId(req);
+    const userId = await resolveViewerId(req);
     return recoStore.upsertPlaybackPreferences(userId, parsed.data);
   });
 
@@ -772,20 +1923,20 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
   // - Public tunnel allows authenticated `owner` when the client browser OS matches this server host OS.
   // - Other desktop computers (e.g. Windows/Linux visiting a Mac-hosted server) stay isolated from host
   //   speakers and can connect 2-way to their OWN speakers via the local loopback volume bridge (127.0.0.1:3221).
-  const canUseHostSystemVolume = (req: FastifyRequest): boolean => {
+  const canUseHostSystemVolume = async (req: FastifyRequest): Promise<boolean> => {
     const ua = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "";
     if (isMobileUserAgent(ua)) return false;
     if (isDirectLoopbackRequest(req)) return true;
     if (!hostDesktopOs || !authEnabled) return false;
-    const auth = getRequestAuth(req);
+    const auth = await getRequestAuth(req);
     if (!auth.authenticated || auth.method === "open") return false;
-    const viewerId = resolveViewerId(req);
+    const viewerId = resolveViewerIdFromAuth(req, auth);
     return viewerId === DEFAULT_USER_ID && detectDesktopClientOs(ua) === hostDesktopOs;
   };
 
   app.get("/api/v1/system/volume", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
-    if (!canUseHostSystemVolume(req)) {
+    if (!(await canUseHostSystemVolume(req))) {
       return { supported: false, volume: 1, muted: false, source: "browser" as const };
     }
     return systemVolume.read();
@@ -793,7 +1944,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
 
   app.put("/api/v1/system/volume", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
-    if (!canUseHostSystemVolume(req)) {
+    if (!(await canUseHostSystemVolume(req))) {
       return reply
         .code(403)
         .send(fail("SYSTEM_VOLUME_UNAVAILABLE", "Thiết bị này không đồng bộ trực tiếp âm lượng máy chủ."));
@@ -976,6 +2127,22 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
           cache: subtitleCache,
           localDict,
         });
+        // Auto 2-way sync: forward subtitle lookup events silently to OnlyDict (/api/lookup-events)
+        // when the viewer has an active OnlyDict session (never blocks popover latency!).
+        if (onlydictBridge?.enabled) {
+          const auth = await getRequestAuth(req);
+          if (auth.onlydictCookie && auth.onlydictIdentity) {
+            void onlydictBridge.recordLookupEventToOnlyDict(auth.onlydictCookie, {
+              query: result.text,
+              sourceLanguage: result.detectedSourceLang ?? body.sourceLang ?? null,
+              targetLanguage: body.targetLang ?? "vi",
+              meaning: result.translation,
+              phonetic: result.pronunciation ?? null,
+              provider: result.provider,
+              sourceUrl: publicAppUrl ?? DEFAULT_RUB_PUBLIC_URL,
+            });
+          }
+        }
         return result;
       } catch {
         return reply
@@ -987,15 +2154,27 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
 
   app.get("/api/v1/profile/me", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
-    const userId = resolveViewerId(req);
+    const auth = await getRequestAuth(req);
+    const userId = resolveViewerIdFromAuth(req, auth);
+    await maybeAutoSyncOnlyDict(userId, auth, "await_if_stale");
     const profile = recoStore.ensureProfile(userId);
-    return recoEngine.buildPersonalProfileInsights({
+    const insights = recoEngine.buildPersonalProfileInsights({
       userId,
       profile,
       warehouseStore: options.store,
       topLimit: 12,
       eventLimit: 20,
     });
+    return {
+      ...insights,
+      onlydictSync: onlydictBridge
+        ? onlydictBridge.buildSyncSummary({
+            canonicalUserId: userId,
+            recoStore,
+            activeOnlyDictIdentity: auth.onlydictIdentity,
+          })
+        : null,
+    };
   });
 
   app.put("/api/v1/profile/me", async (req, reply) => {
@@ -1023,15 +2202,44 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       return reply.code(400).send(fail("INVALID_TIMEZONE", "Múi giờ không hợp lệ."));
     }
 
-    const userId = resolveViewerId(req);
+    const auth = await getRequestAuth(req);
+    const userId = resolveViewerIdFromAuth(req, auth);
     const updated = recoStore.updateProfileMetadata(userId, patch);
-    return recoEngine.buildPersonalProfileInsights({
+
+    // Best-effort sync of language cert/level back to OnlyDict when linked & SSO session is active.
+    if (
+      patch.learningProfiles &&
+      patch.learningProfiles.length > 0 &&
+      onlydictBridge?.enabled &&
+      auth.onlydictCookie &&
+      auth.onlydictIdentity
+    ) {
+      const existingCache = recoStore.getLearnerSyncCache(userId);
+      await onlydictBridge
+        .pushLanguageProfilesToOnlyDict(auth.onlydictCookie, {
+          nativeLanguage: existingCache?.nativeLanguage ?? "vi",
+          learningProfiles: updated.learningProfiles,
+        })
+        .catch(() => undefined);
+    }
+
+    const insights = recoEngine.buildPersonalProfileInsights({
       userId,
       profile: updated,
       warehouseStore: options.store,
       topLimit: 12,
       eventLimit: 20,
     });
+    return {
+      ...insights,
+      onlydictSync: onlydictBridge
+        ? onlydictBridge.buildSyncSummary({
+            canonicalUserId: userId,
+            recoStore,
+            activeOnlyDictIdentity: auth.onlydictIdentity,
+          })
+        : null,
+    };
   });
 
   app.get("/api/v1/creator", async (req, reply) => {
@@ -1045,7 +2253,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     if (!creator) {
       return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy kênh này trong kho video."));
     }
-    const userId = resolveViewerId(req);
+    const userId = await resolveViewerId(req);
     const viewerAffinity = recoEngine.getCreatorViewerAffinity({
       userId,
       creator,
@@ -1084,6 +2292,65 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     };
   });
 
+  app.post("/api/v1/events/impression", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const parsed = impressionRequestSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send(fail("INVALID_EVENT", "Lượt hiển thị không hợp lệ."));
+    const decision = decisions.resolve(await resolveViewerId(req), parsed.data);
+    if (decision) recoStore.recordImpression(decision);
+    return { ok: true };
+  });
+
+  app.post(
+    "/api/v1/profile/focus-anchor",
+    { config: { rateLimit: { max: 60, timeWindow: "1 minute" } } },
+    async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
+      const parsed = focusAnchorRequestSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return reply
+          .code(400)
+          .send(fail("INVALID_FOCUS_ANCHOR", "Thông số điều chỉnh Tập trung không hợp lệ."));
+      }
+      const userId = await resolveViewerId(req);
+      const profile = recoStore.ensureProfile(userId);
+      const nowMs = Date.now();
+      const saved = recoStore.setFocusAnchor({
+        userId,
+        mode: parsed.data.mode,
+        targetScore: parsed.data.targetScore,
+        focusLanguage: parsed.data.focusLanguage,
+        muteMidVideoForSession: parsed.data.muteMidVideoForSession,
+        resetAnchor: parsed.data.resetAnchor,
+        nowMs,
+      });
+      const evaluated = evaluateEffectiveFocus(saved, {
+        nowMs,
+        timezone: profile.timezone,
+        learnVsFunSlider: profile.tastePrefs.learnVsFun,
+        learningActive: profile.learningProfiles.some((p) => p.code === "en" || p.code === "zh"),
+        defaultFocusLanguage: recoStore.resolveDefaultFocusLanguage(profile),
+      });
+      return {
+        ok: true,
+        focusScore: evaluated.score,
+        focusZone: evaluated.zone,
+        activeMode: evaluated.zone,
+        activeModeSource: evaluated.source,
+        focusMomentum: Number(Math.max(0.01, Math.min(0.99, evaluated.score / 100)).toFixed(3)),
+        focusLanguage: evaluated.focusLanguage,
+        exerciseIntensity: evaluated.exerciseIntensity,
+        midVideoMuted: evaluated.midVideoMuted,
+        modeReasonVi: buildFocusModeReasonVi({
+          score: evaluated.score,
+          zone: evaluated.zone,
+          source: evaluated.source,
+          focusLanguage: evaluated.focusLanguage,
+        }),
+      };
+    },
+  );
+
   app.post("/api/v1/events/watch", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
     const parsed = watchEventRequestSchema.safeParse(req.body ?? {});
@@ -1095,22 +2362,79 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     if (!entry) {
       return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy video trong kho."));
     }
-    const userId = resolveViewerId(req);
+    const userId = await resolveViewerId(req);
     const existing = recoStore.getInteraction(userId, body.videoKey);
     const effectiveDuration = body.durationSec ?? entry.video.durationSec;
-    const { watchRatio, reward, axisMultipliers } = computeWatchReward({
+    const features = extractVideoFeatures(entry);
+    const psych = profileVideoPsychology(entry);
+    const ling = learningStore?.getVideoLinguistics(entry.video.key) ?? null;
+    const archetype = classifyVideoArchetype(entry, psych, ling?.language ?? null);
+    const decision = decisions.resolve(userId, body);
+    const outcome = computeWatchReward({
       watchSec: body.watchSec,
       durationSec: effectiveDuration,
       maxProgress: body.maxProgress,
+      coveredSec: body.coveredSec,
       replays: body.replays,
       liked: existing?.liked,
       saved: existing?.saved,
       detailsOpened: Boolean(body.detailsOpened || existing?.detailsOpened),
       signals: body.signals,
+      videoContext: {
+        primaryTopic: entry.video.primaryTopic,
+        bigTopic: entry.video.bigTopic,
+        audioType: entry.audioType,
+        archetype,
+        hasTranscript: entry.video.hasTranscript,
+      },
     });
-    const features = extractVideoFeatures(entry);
-    const psych = profileVideoPsychology(entry);
-    recoStore.recordWatchEvent({
+    const { watchRatio, reward, axisMultipliers, longTermScale, isQuickSkip } = outcome;
+    let consecutiveStudySkips = 0;
+    if (isQuickSkip && (archetype === "pure_study" || psych.cognitiveTier === "high")) {
+      const recent = recoStore.getRecentEvents(userId, 5);
+      for (const ev of recent) {
+        if (ev.eventType !== "watch") continue;
+        const evEntry = options.store.getIndexedByKey(ev.videoKey);
+        const evLing = evEntry ? (learningStore?.getVideoLinguistics(evEntry.video.key) ?? null) : null;
+        const evPsych = evEntry ? profileVideoPsychology(evEntry) : null;
+        const evArch = evEntry ? classifyVideoArchetype(evEntry, evPsych ?? undefined, evLing?.language ?? null) : null;
+        const evSkipped = ev.outcome?.isQuickSkip ?? (ev.reward <= -0.35 && ev.watchRatio < 0.25);
+        if (evSkipped && (evArch === "pure_study" || evPsych?.cognitiveTier === "high")) {
+          consecutiveStudySkips += 1;
+        } else {
+          break;
+        }
+      }
+    }
+    const hasStudyMicro = Boolean(
+      outcome.learningIntent ||
+        (body.signals?.subtitleInteractions ?? 0) > 0 ||
+        (body.signals?.seekBackCount ?? 0) > 0 ||
+        body.signals?.slowdownUsed,
+    );
+    const focusDelta = featureFlags.focusV4Enabled
+      ? computeWatchFocusDelta({
+          archetype,
+          cognitiveTier: psych.cognitiveTier,
+          durationSec: effectiveDuration,
+          watchRatio,
+          dwellSec: body.signals?.dwellSec ?? body.watchSec,
+          reward,
+          replays: body.replays,
+          isQuickSkip,
+          exitDirection: body.signals?.exitDirection,
+          hasStudyMicro,
+          consecutiveStudySkips,
+        })
+      : undefined;
+    const rawLang = (ling?.language ?? entry.video.videoLanguage ?? "").trim().toLowerCase().slice(0, 2);
+    const videoLanguage: FocusLanguage | null =
+      rawLang === "en" || rawLang === "zh" ? rawLang : null;
+
+    const watchResult = recoStore.recordWatchEvent({
+      eventId: body.eventId,
+      decision,
+      outcome,
       userId,
       sessionId: body.sessionId,
       videoKey: body.videoKey,
@@ -1121,11 +2445,26 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       detailsOpened: body.detailsOpened,
       signals: body.signals,
       axisMultipliers,
+      longTermScale,
+      isQuickSkip,
       reward,
       features,
       cognitiveTier: psych.cognitiveTier,
+      focusDelta,
+      skipFocusUpdate: !featureFlags.focusV4Enabled,
+      videoLanguage,
+      countForExercisePacing: body.watchSec >= 4,
     });
-    return { ok: true, userId, reward };
+    return {
+      ok: true,
+      userId,
+      reward: watchResult.reward,
+      idempotentReplay: watchResult.idempotentReplay,
+      focusScore: watchResult.focusScore,
+      focusZone: watchResult.focusZone,
+      focusLanguage: watchResult.focusLanguage,
+      exerciseIntensity: watchResult.exerciseIntensity,
+    };
   });
 
   app.post("/api/v1/interactions/like", async (req, reply) => {
@@ -1139,7 +2478,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     if (!entry) {
       return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy video trong kho."));
     }
-    const userId = resolveViewerId(req);
+    const userId = await resolveViewerId(req);
     const psych = profileVideoPsychology(entry);
     const result = recoStore.recordToggleInteraction({
       userId,
@@ -1164,7 +2503,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     if (!entry) {
       return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy video trong kho."));
     }
-    const userId = resolveViewerId(req);
+    const userId = await resolveViewerId(req);
     const psych = profileVideoPsychology(entry);
     const result = recoStore.recordToggleInteraction({
       userId,
@@ -1189,7 +2528,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     if (!entry) {
       return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy video trong kho."));
     }
-    const userId = resolveViewerId(req);
+    const userId = await resolveViewerId(req);
     const psych = profileVideoPsychology(entry);
     const result = recoStore.recordDetailsOpen({
       userId,
@@ -1212,7 +2551,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     if (!entry) {
       return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy video trong kho."));
     }
-    const userId = resolveViewerId(req);
+    const userId = await resolveViewerId(req);
     const psych = profileVideoPsychology(entry);
     const result = recoStore.recordMicroAction({
       userId,
@@ -1236,7 +2575,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     if (!entry) {
       return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy video trong kho."));
     }
-    const userId = resolveViewerId(req);
+    const userId = await resolveViewerId(req);
     const psych = profileVideoPsychology(entry);
     const result = recoStore.recordMicroAction({
       userId,
@@ -1295,7 +2634,135 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       activeUserId,
       profile,
       profiles: recoStore.listProfiles(),
-      inspect,
+      inspect: { ...inspect, delivery: recoStore.getDeliveryMetrics(targetUserId) },
+    };
+  });
+
+  app.get("/api/internal/reco/learning-shadow", async (req, reply) => {
+    if (!ensureLoopback(req, reply)) return;
+    const q = req.query as {
+      userId?: string;
+      lang?: string;
+      duration?: string;
+      reviewTerms?: string;
+      limit?: string;
+    };
+    const activeUserId = recoStore.getActiveDefaultUserId();
+    let targetUserId = activeUserId;
+    if (q.userId && q.userId.trim()) {
+      const parsedId = userIdSchema.safeParse(q.userId.trim());
+      if (!parsedId.success) {
+        return reply.code(400).send(fail("INVALID_USER_ID", "Mã hồ sơ không hợp lệ."));
+      }
+      targetUserId = parsedId.data;
+    }
+    const profile = recoStore.getProfile(targetUserId);
+    if (!profile) {
+      return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy hồ sơ người xem."));
+    }
+    const rawLang = (q.lang ?? "").trim().toLowerCase();
+    const languageFilter: "en" | "zh" | "all" | undefined =
+      rawLang === "en" || rawLang === "zh" || rawLang === "all" ? rawLang : undefined;
+    const rawDur = (q.duration ?? "all").trim().toLowerCase();
+    const durationFilter: "all" | "long" | "short" =
+      rawDur === "long" || rawDur === "short" ? rawDur : "all";
+    const manualReviewTerms = String(q.reviewTerms ?? "")
+      .split(/[,;\n]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+      .slice(0, 80)
+      .map((term) => ({ term, urgency: 0.85 }));
+
+    const learnerCache = recoStore.getLearnerSyncCache(targetUserId);
+    const syncedLink = recoStore.findExternalLinkByCanonicalUserId(
+      ONLYDICT_PROVIDER,
+      targetUserId,
+    );
+    let reviewTerms = manualReviewTerms;
+    let reviewTermsSource: "manual" | "onlydict_cache" | "none" =
+      manualReviewTerms.length > 0 ? "manual" : "none";
+    if (reviewTerms.length === 0 && learnerCache) {
+      const autoTerms = extractReviewTermsFromLearnerCache(learnerCache, languageFilter, 60);
+      if (autoTerms.length > 0) {
+        reviewTerms = autoTerms.map((term) => ({ term, urgency: 0.9 }));
+        reviewTermsSource = "onlydict_cache";
+      }
+    }
+    const onlydictMeta = {
+      ssoMode,
+      linked: Boolean(syncedLink),
+      externalEmail: syncedLink?.externalEmail ?? learnerCache?.externalEmail ?? null,
+      tierLabel: learnerCache?.tierLabel ?? null,
+      streakDays: learnerCache?.streakDays ?? 0,
+      vocabTotal: learnerCache?.vocabStats.total ?? learnerCache?.reviewVocab.length ?? 0,
+      vocabDueCount:
+        (learnerCache?.vocabStats.unlearned ?? 0) + (learnerCache?.vocabStats.unsure ?? 0),
+      syncedAt: learnerCache?.syncedAt ?? null,
+      reviewTermsSource,
+    };
+    const limit = Math.max(1, Math.min(50, Number(q.limit) || 20));
+
+    if (!learningStore) {
+      return {
+        available: false,
+        linguisticsDbPath: "",
+        profilerVersion: null,
+        totalIndexed: 0,
+        userId: targetUserId,
+        learningProfiles: profile.learningProfiles,
+        activeLanguage: languageFilter ?? "all",
+        durationFilter,
+        targetBandByLang: {},
+        reviewTermsUsed: reviewTerms.map((r) => r.term),
+        topMatches: [],
+        supplyMatrix: [],
+        supplyGapsVi: ["LearningShadowStore đang tắt."],
+        onlydictSync: onlydictMeta,
+        latencyMs: 0,
+      };
+    }
+
+    return {
+      ...learningStore.inspectShadow({
+        userId: targetUserId,
+        learningProfiles: profile.learningProfiles,
+        warehouseStore: options.store,
+        languageFilter,
+        durationFilter,
+        reviewTerms,
+        limit,
+      }),
+      onlydictSync: onlydictMeta,
+    };
+  });
+
+  app.post("/api/internal/reco/learning-profiles", async (req, reply) => {
+    if (!ensureLoopback(req, reply)) return;
+    const body = (req.body ?? {}) as { userId?: string; learningProfiles?: unknown };
+    const activeUserId = recoStore.getActiveDefaultUserId();
+    const rawUid = (body.userId ?? activeUserId).trim();
+    const parsedId = userIdSchema.safeParse(rawUid);
+    if (!parsedId.success) {
+      return reply.code(400).send(fail("INVALID_USER_ID", "Mã hồ sơ không hợp lệ."));
+    }
+    if (!recoStore.getProfile(parsedId.data)) {
+      return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy hồ sơ người xem."));
+    }
+    const parsedProfiles = userLearningLanguageProfileSchema.array().max(7).safeParse(
+      body.learningProfiles ?? [],
+    );
+    if (!parsedProfiles.success) {
+      return reply
+        .code(400)
+        .send(fail("INVALID_LEARNING_PROFILES", "Danh sách hồ sơ ngôn ngữ & kỹ năng không hợp lệ."));
+    }
+    const updated = recoStore.updateProfileMetadata(parsedId.data, {
+      learningProfiles: parsedProfiles.data,
+    });
+    return {
+      ok: true,
+      userId: updated.userId,
+      learningProfiles: updated.learningProfiles,
     };
   });
 
@@ -1352,6 +2819,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy hồ sơ người xem."));
     }
     recoStore.resetProfile(parsedId.data);
+    decisions.clearUser(parsedId.data);
     return { ok: true, userId: parsedId.data, profile: recoStore.getProfile(parsedId.data) };
   });
 
@@ -1364,6 +2832,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     }
     try {
       const deleted = recoStore.deleteProfile(parsedId.data);
+      decisions.clearUser(parsedId.data);
       if (!deleted) {
         return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy hồ sơ người xem."));
       }
@@ -1564,74 +3033,81 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
   });
 
   // Serve HLS Adaptive Bitrate playlists (.m3u8) and segments (.ts) from the bounded LRU ABR cache
-  app.route({
-    method: ["GET", "HEAD"],
-    url: "/api/v1/media/:platform/:postId/hls/:file",
-    config: { rateLimit: { max: 4000, timeWindow: "1 minute" } },
-    handler: async (req, reply) => {
-      if (!abrCache?.enabled) {
-        return reply.code(404).send(fail("ABR_DISABLED", "Bộ nhớ đệm ABR hiện đang tắt."));
-      }
-      const params = req.params as { platform?: string; postId?: string; file?: string };
-      const platform = platformSchema.safeParse(params.platform);
-      const postId = postIdSchema.safeParse(params.postId);
-      const file = typeof params.file === "string" ? params.file : "";
-      if (!platform.success || !postId.success || !HLS_FILE_NAME_RE.test(file)) {
-        return reply.code(400).send(fail("INVALID_ID", "Tên tệp HLS không hợp lệ."));
-      }
+  // Relative playlist URLs inherit the content version in the directory path.
+  for (const leaf of [":file", ":version/:file"]) {
+    app.route({
+      method: ["GET", "HEAD"],
+      url: `/api/v1/media/:platform/:postId/hls/${leaf}`,
+      config: { rateLimit: { max: 4000, timeWindow: "1 minute" } },
+      handler: async (req, reply) => {
+        if (!abrCache?.enabled) {
+          return reply.code(404).send(fail("ABR_DISABLED", "Bộ nhớ đệm ABR hiện đang tắt."));
+        }
+        const params = req.params as { platform?: string; postId?: string; file?: string; version?: string };
+        const platform = platformSchema.safeParse(params.platform);
+        const postId = postIdSchema.safeParse(params.postId);
+        const file = typeof params.file === "string" ? params.file : "";
+        if (!platform.success || !postId.success || !HLS_FILE_NAME_RE.test(file)) {
+          return reply.code(400).send(fail("INVALID_ID", "Tên tệp HLS không hợp lệ."));
+        }
 
-      const entry = options.store.getVideo(platform.data, postId.data);
-      if (!entry?.videoAssetSha256) {
-        return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy video trong kho."));
-      }
+        const entry = options.store.getVideo(platform.data, postId.data);
+        if (!entry?.videoAssetSha256) {
+          return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy video trong kho."));
+        }
 
-      const resolved = abrCache.resolveHlsFile(entry.videoAssetSha256, file);
-      if (!resolved) {
-        if (file === "master.m3u8") {
-          const queued = await enqueueEntryForAbr(entry, "high");
-          if (queued || abrCache.isEncoding(entry.videoAssetSha256)) {
-            reply.header("Cache-Control", "no-store");
-            return reply.code(202).send({ ready: false, status: "encoding" });
+        const version = params.version;
+        if (version !== undefined && version !== entry.videoAssetSha256.slice(0, 12)) {
+          return reply.code(404).send(fail("HLS_STALE", "Phiên bản video đã thay đổi."));
+        }
+        const resolved = abrCache.resolveHlsFile(entry.videoAssetSha256, file, entry.video);
+        if (!resolved) {
+          if (file === "master.m3u8") {
+            const queued = await enqueueEntryForAbr(entry, "high");
+            if (queued || abrCache.isEncoding(entry.videoAssetSha256, entry.video)) {
+              reply.header("Cache-Control", "no-store");
+              return reply.code(202).send({ ready: false, status: "encoding" });
+            }
+          }
+          return reply.code(404).send(fail("HLS_NOT_READY", "Bản phát thích ứng HLS chưa sẵn sàng."));
+        }
+
+        const etag = `"${resolved.cacheKey}-${file}"`;
+        reply
+          .header("Content-Type", hlsContentType(file))
+          .header("ETag", etag)
+          .header("Cache-Control", resolveMediaCacheControl(req, entry.videoAssetSha256))
+          .header("Content-Length", String(resolved.size));
+
+        if (req.headers["if-none-match"] === etag) {
+          return reply.code(304).send();
+        }
+        if (req.method === "HEAD") return reply.send();
+
+        // Serve HLS playlists & opening segments straight from RAM LRU (0 disk I/O + instant Brotli for manifests)
+        const isHotHlsHead =
+          file.endsWith(".m3u8") ||
+          (resolved.size <= MEDIA_HEAD_SLICE_BYTES &&
+            (file.endsWith("_seg_0000.ts") || file.endsWith("_seg_0001.ts")));
+        if (isHotHlsHead) {
+          const cacheKey = `hls:${resolved.cacheKey}:${file}`;
+          const cached = await mediaHeadCache.getOrLoadHead(
+            cacheKey,
+            resolved.filePath,
+            resolved.size,
+            MEDIA_HEAD_SLICE_BYTES,
+          );
+          if (cached && cached.length === resolved.size) {
+            return reply.send(cached);
           }
         }
-        return reply.code(404).send(fail("HLS_NOT_READY", "Bản phát thích ứng HLS chưa sẵn sàng."));
-      }
 
-      const etag = `"${resolved.cacheKey}-${file}"`;
-      reply
-        .header("Content-Type", hlsContentType(file))
-        .header("ETag", etag)
-        .header("Cache-Control", resolveMediaCacheControl(req, entry.videoAssetSha256))
-        .header("Content-Length", String(resolved.size));
-
-      if (req.headers["if-none-match"] === etag) {
-        return reply.code(304).send();
-      }
-      if (req.method === "HEAD") return reply.send();
-
-      // Serve HLS playlists & opening segments straight from RAM LRU (0 disk I/O + instant Brotli for manifests)
-      const isHotHlsHead =
-        file.endsWith(".m3u8") ||
-        (resolved.size <= MEDIA_HEAD_SLICE_BYTES &&
-          (file.endsWith("_seg_0000.ts") || file.endsWith("_seg_0001.ts")));
-      if (isHotHlsHead) {
-        const cacheKey = `hls:${resolved.cacheKey}:${file}`;
-        const cached = await mediaHeadCache.getOrLoadHead(
-          cacheKey,
-          resolved.filePath,
-          resolved.size,
-          MEDIA_HEAD_SLICE_BYTES,
+        return reply.send(
+          fs.createReadStream(resolved.filePath, { highWaterMark: MEDIA_READ_HIGH_WATER_MARK }),
         );
-        if (cached && cached.length === resolved.size) {
-          return reply.send(cached);
-        }
-      }
-
-      return reply.send(
-        fs.createReadStream(resolved.filePath, { highWaterMark: MEDIA_READ_HIGH_WATER_MARK }),
-      );
-    },
-  });
+      },
+    });
+  }
 
   // Trigger priority on-demand ABR transcode warmup for upcoming feed videos & query readiness
   app.post(
@@ -1659,7 +3135,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
         const key = parsed.data.keys[i]!;
         const entry = options.store.getIndexedByKey(key);
         if (!entry?.videoAssetSha256) continue;
-        if (abrCache.hasReady(entry.videoAssetSha256)) {
+        if (abrCache.hasReady(entry.videoAssetSha256, entry.video)) {
           readyKeys.push(key);
           continue;
         }

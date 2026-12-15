@@ -185,6 +185,24 @@ function inferBigTopicFromPrefix(prefix: string): { slug: string; label: string 
       return { slug: "relationships", label: "Tình cảm & Tâm lý" };
     case "entertainment":
       return { slug: "entertainment", label: "Giải trí" };
+    case "sports":
+      return { slug: "sports", label: "Thể thao" };
+    case "gaming":
+      return { slug: "gaming", label: "Game" };
+    case "beauty":
+    case "fashion":
+      return { slug: "beauty", label: "Làm đẹp & Thời trang" };
+    case "food":
+      return { slug: "food", label: "Ẩm thực" };
+    case "travel":
+    case "culture":
+      return { slug: "travel", label: "Du lịch & Văn hóa" };
+    case "pets":
+    case "nature":
+      return { slug: "pets", label: "Thú cưng & Thiên nhiên" };
+    case "auto":
+    case "mobility":
+      return { slug: "auto", label: "Xe & Di chuyển" };
     case "business":
       return { slug: "business", label: "Kinh doanh" };
     case "finance":

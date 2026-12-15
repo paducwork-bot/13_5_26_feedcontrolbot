@@ -1670,6 +1670,7 @@ export class WarehouseStore {
   }
 
   filterCatalog(filters: {
+    durationTier?: FeedQuery["durationTier"];
     platform?: Platform;
     format?: MediaFormatFilter;
     topic?: string;
@@ -1678,6 +1679,13 @@ export class WarehouseStore {
     this.ensureFresh();
 
     let filtered = this.catalog;
+    if (filters.durationTier === "long") {
+      filtered = filtered.filter(({ video }) =>
+        video.mediaKind === "video" && (video.durationSec ?? 0) >= 180,
+      );
+    } else if (filters.durationTier === "short") {
+      filtered = filtered.filter(({ video }) => (video.durationSec ?? 0) < 180);
+    }
 
     if (filters.platform) {
       filtered = filtered.filter((entry) => entry.video.platform === filters.platform);
@@ -1717,17 +1725,13 @@ export class WarehouseStore {
   }
 
   listFeed(query: FeedQuery): FeedResponse {
-    const filtered = this.filterCatalog({
-      platform: query.platform,
-      format: query.format,
-      topic: query.topic,
-      q: query.q,
-    });
+    const filtered = this.filterCatalog(query);
 
     let ordered: IndexedVideo[];
     let appliedSeed: number | null = null;
 
-    const unfiltered = !query.platform && !query.format && !query.topic && !query.q;
+    const unfiltered = !query.platform && !query.format && !query.topic && !query.q &&
+      (!query.durationTier || query.durationTier === "all");
     switch (query.sort) {
       case "newest":
         if (unfiltered && this.sortedNewestCache?.signature === this.lastSignature) {

@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Clock,
   Compass,
+  ExternalLink,
   Eye,
   EyeOff,
   Flame,
@@ -16,24 +17,28 @@ import {
   LogOut,
   Play,
   RefreshCw,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Sun,
+  Trash2,
   TrendingDown,
   UserCog,
   Zap,
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useState } from "react";
-import type {
-  AuthUser,
-  Gender,
-  PersonalProfileResponse,
-  Platform,
-  ProfileAffinityItem,
-  RecoPhase,
-  RecoSlotType,
+import {
+  type AuthUser,
+  type Gender,
+  LEARNING_MODE_LABELS,
+  type PersonalProfileResponse,
+  type Platform,
+  type ProfileAffinityItem,
+  type RecoPhase,
+  type RecoSlotType,
 } from "../../shared/contracts";
 import { ApiError, api } from "../lib/api";
+import { LearningProfilePanel } from "./learning-profile-panel";
 import {
   formatPlaybackTime,
   formatRelativeTimeVi,
@@ -72,6 +77,9 @@ const PHASE_TONE: Record<RecoPhase, string> = {
   relief_needed: "phase-relief",
   mood_pivot: "phase-pivot",
   focus_flow: "phase-flow",
+  hedonic_drift: "phase-hedonic",
+  study_aversion: "phase-aversion",
+  confidence_boost: "phase-confidence",
 };
 
 const TIMEZONE_OPTIONS = [
@@ -232,6 +240,11 @@ export function PersonalProfileView({
   const [switchError, setSwitchError] = useState("");
   const [loggingOut, setLoggingOut] = useState(false);
 
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+
   const hydrateEditForm = useCallback((res: PersonalProfileResponse) => {
     setBirthDateInput(res.profile.birthDate ?? "");
     setGenderInput(res.profile.gender);
@@ -270,7 +283,18 @@ export function PersonalProfileView({
   useEffect(() => {
     const controller = new AbortController();
     void fetchProfile(false, controller.signal);
-    return () => controller.abort();
+    let lastAutoRefreshAt = Date.now();
+    const handleVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - lastAutoRefreshAt < 20_000) return;
+      lastAutoRefreshAt = Date.now();
+      void fetchProfile(true);
+    };
+    document.addEventListener("visibilitychange", handleVisible);
+    return () => {
+      controller.abort();
+      document.removeEventListener("visibilitychange", handleVisible);
+    };
   }, [authUser?.userId, fetchProfile]);
 
   const handleProfileSave = async (event: FormEvent<HTMLFormElement>) => {
@@ -334,6 +358,30 @@ export function PersonalProfileView({
       await onLogout();
     } finally {
       setLoggingOut(false);
+    }
+  };
+
+  const handleDeleteAccountSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (deleteConfirmText.trim() !== "DELETE") {
+      setDeleteError("Vui lòng nhập chính xác DELETE để xác nhận xóa dữ liệu.");
+      return;
+    }
+    setDeleteBusy(true);
+    setDeleteError("");
+    try {
+      await api.deleteAccount();
+      setDeleteConfirmText("");
+      setDeleteOpen(false);
+      await onLogout();
+    } catch (err) {
+      setDeleteError(
+        err instanceof ApiError
+          ? err.message
+          : "Không thể xóa dữ liệu tài khoản lúc này. Vui lòng thử lại.",
+      );
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
@@ -731,6 +779,18 @@ export function PersonalProfileView({
           </div>
         ) : data && runtime && psychology && demographics && sessionMood && longTerm ? (
           <>
+            <LearningProfilePanel
+              profiles={data.profile.learningProfiles ?? []}
+              onlydictSync={data.onlydictSync ?? null}
+              onSaved={(updated) => {
+                setData(updated);
+                hydrateEditForm(updated);
+              }}
+              onRefreshProfile={async () => {
+                await fetchProfile(true);
+              }}
+            />
+
             <section className="profile-panel">
               <div className="profile-panel-head">
                 <h2>
@@ -838,6 +898,11 @@ export function PersonalProfileView({
               </div>
 
               <p className="psychology-reason-line">{psychology.phaseReasonVi}</p>
+              {psychology.scienceNoteVi && (
+                <p className="psychology-science-note">
+                  <strong>Cơ sở tâm lý học:</strong> {psychology.scienceNoteVi}
+                </p>
+              )}
 
               <div className="psych-meters-grid">
                 <div className="psych-meter-card">
@@ -884,6 +949,41 @@ export function PersonalProfileView({
                 <span className="psych-signal-chip">
                   <Sun size={12} /> {psychology.currentTimeBucketLabel}
                 </span>
+                {psychology.learningMode && (
+                  <span className="psych-signal-chip is-mode">
+                    Nhịp hiện tại:{" "}
+                    <strong>{LEARNING_MODE_LABELS[psychology.learningMode]}</strong>
+                    {psychology.learningModeSource === "user_nudge"
+                      ? " · Bạn vừa gợi ý"
+                      : " · AI tự chuyển"}
+                  </span>
+                )}
+                {typeof psychology.focusMomentum === "number" && (
+                  <span className="psych-signal-chip">
+                    Đà tập trung: <strong>{Math.round(psychology.focusMomentum * 100)}%</strong>
+                  </span>
+                )}
+                {(psychology.deepLearningStreak ?? 0) >= 2 && (
+                  <span className="psych-signal-chip is-flow">
+                    Chuỗi học sâu: <strong>{psychology.deepLearningStreak}</strong> video
+                  </span>
+                )}
+                {(psychology.hedonicStreak ?? 0) >= 2 && (
+                  <span className="psych-signal-chip is-hedonic">
+                    Chuỗi xả não: <strong>{psychology.hedonicStreak}</strong> clip
+                  </span>
+                )}
+                {(psychology.motivationBridgeCooldown ?? 0) > 0 && (
+                  <span className="psych-signal-chip">
+                    Nghỉ động lực: <strong>{psychology.motivationBridgeCooldown}</strong> slide
+                  </span>
+                )}
+                {(psychology.confidenceBoostRemaining ?? 0) > 0 && (
+                  <span className="psych-signal-chip is-confidence">
+                    Hạ bậc tự tin ({psychology.effectiveBandShift ?? -0.8}): còn{" "}
+                    <strong>{psychology.confidenceBoostRemaining}</strong> slide
+                  </span>
+                )}
                 <span
                   className={`psych-signal-chip ${psychology.inTasteSkipCount >= 2 ? "is-alert" : ""}`}
                 >
@@ -1345,6 +1445,112 @@ export function PersonalProfileView({
                   })}
                 </div>
               )}
+            </section>
+
+            <section className="profile-panel account-compliance-panel">
+              <div className="profile-panel-head">
+                <h2>
+                  <ShieldCheck size={17} /> Quyền riêng tư &amp; Quản lý dữ liệu tài khoản
+                </h2>
+              </div>
+
+              <p className="profile-muted-empty">
+                Rub sử dụng tài khoản hệ sinh thái OnlyDict để đồng bộ từ vựng &amp; tiến độ học tập
+                và không theo dõi quảng cáo bên thứ ba. Bạn có thể xem chính sách hoặc xóa toàn bộ
+                dữ liệu cá nhân trên Rub bất kỳ lúc nào.
+              </p>
+
+              <div className="account-legal-links">
+                <a className="secondary-button account-legal-chip" href="/privacy" target="_blank" rel="noreferrer">
+                  Chính sách quyền riêng tư <ExternalLink size={12} />
+                </a>
+                <a className="secondary-button account-legal-chip" href="/terms" target="_blank" rel="noreferrer">
+                  Điều khoản sử dụng <ExternalLink size={12} />
+                </a>
+                <a className="secondary-button account-legal-chip" href="/support" target="_blank" rel="noreferrer">
+                  Hỗ trợ <ExternalLink size={12} />
+                </a>
+                <a
+                  className="secondary-button account-legal-chip"
+                  href={`${(data.onlydictSync?.onlydictPublicUrl ?? "https://onlydict.com").replace(/\/+$/, "")}/settings`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Quản lý tài khoản OnlyDict <ExternalLink size={12} />
+                </a>
+              </div>
+
+              <div className="account-danger-box">
+                <div className="account-danger-head">
+                  <div>
+                    <strong>Xóa dữ liệu &amp; Tài khoản trên Rub</strong>
+                    <p>
+                      Xóa vĩnh viễn lịch sử xem, video đã lưu/thích, cài đặt phụ đề, hồ sơ học tập,
+                      bài tập Cloze và hủy liên kết OnlyDict trên Rub. Để xóa luôn tài khoản gốc
+                      OnlyDict, mở mục <em>Quản lý tài khoản OnlyDict</em> ở trên.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="account-danger-toggle"
+                    onClick={() => {
+                      setDeleteOpen((prev) => !prev);
+                      setDeleteError("");
+                      setDeleteConfirmText("");
+                    }}
+                  >
+                    <Trash2 size={14} />
+                    <span>{deleteOpen ? "Đóng" : "Xóa dữ liệu & Tài khoản"}</span>
+                  </button>
+                </div>
+
+                {deleteOpen && (
+                  <form className="account-danger-form" onSubmit={handleDeleteAccountSubmit}>
+                    <label className="profile-field">
+                      <span>
+                        Nhập <code>DELETE</code> để xác nhận xóa vĩnh viễn toàn bộ dữ liệu Rub của{" "}
+                        <strong>{displayName}</strong>:
+                      </span>
+                      <input
+                        type="text"
+                        className="profile-input"
+                        value={deleteConfirmText}
+                        onChange={(e) => setDeleteConfirmText(e.target.value)}
+                        placeholder="Nhập DELETE"
+                        autoComplete="off"
+                        disabled={deleteBusy}
+                      />
+                    </label>
+                    {deleteError ? (
+                      <p className="account-danger-error" role="alert">
+                        {deleteError}
+                      </p>
+                    ) : null}
+                    <div className="account-danger-actions">
+                      <button
+                        type="submit"
+                        className="account-danger-submit"
+                        disabled={deleteBusy || deleteConfirmText.trim() !== "DELETE"}
+                      >
+                        <Trash2 size={14} />
+                        <span>{deleteBusy ? "Đang xóa dữ liệu…" : "Xác nhận xóa vĩnh viễn"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={deleteBusy}
+                        onClick={() => {
+                          setDeleteOpen(false);
+                          setDeleteConfirmText("");
+                          setDeleteError("");
+                        }}
+                      >
+                        Hủy
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
             </section>
           </>
         ) : null}

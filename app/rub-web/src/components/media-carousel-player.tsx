@@ -26,10 +26,18 @@ import type {
   WatchMicroSignals,
 } from "../../shared/contracts";
 import { isDocumentFullscreen } from "../lib/feed-scroller";
+import {
+  exceededMobileLongPressSlop,
+  isInteractiveLongPressTarget,
+  isLongPressEligibleNow,
+  MOBILE_SETTINGS_LONG_PRESS_MS,
+  triggerMobileHaptic,
+} from "../lib/mobile-long-press";
 import type { SlidePreloadMode } from "../lib/preload";
 import { useMediaSession } from "../lib/use-media-session";
 import { type HardwareVolumeChangeEvent, toPerceptualGain } from "../lib/use-system-volume";
 import { CarouselSlideView } from "./carousel-slide-view";
+import { MobilePlaybackSheet } from "./mobile-playback-sheet";
 import type { SlideNavigationTracker, WatchTelemetryPayload } from "./video-player";
 import { VolumeControl } from "./volume-control";
 
@@ -57,12 +65,14 @@ export function MediaCarouselPlayer({
   onPrev,
   onNext,
   onReady,
+  onPlayableChange,
   onDispose,
   onWatchCommit,
   navigationTracker,
   onIntrinsicSize,
   cleanView,
   onCleanViewChange,
+  onDetails,
   onOpenCreator,
   getFullscreenTarget,
 }: {
@@ -86,12 +96,14 @@ export function MediaCarouselPlayer({
   onPrev?: () => void;
   onNext?: () => void;
   onReady?: () => void;
+  onPlayableChange?: (playable: boolean) => void;
   onDispose?: () => void;
   onWatchCommit?: (payload: WatchTelemetryPayload) => void;
   navigationTracker?: SlideNavigationTracker;
   onIntrinsicSize?: (width: number, height: number) => void;
   cleanView: boolean;
   onCleanViewChange: (value: boolean) => void;
+  onDetails?: () => void;
   onOpenCreator?: () => void;
   getFullscreenTarget: () => HTMLElement | null;
 }) {
@@ -111,6 +123,7 @@ export function MediaCarouselPlayer({
   const [creatorPullPx, setCreatorPullPx] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [fullscreen, setFullscreen] = useState(() => isDocumentFullscreen());
+  const [mobileSettingsOpen, setMobileSettingsOpen] = useState(false);
   const [viewError, setViewError] = useState("");
   const [audioStatus, setAudioStatus] = useState<"idle" | "playing" | "blocked" | "error">("idle");
 
@@ -118,8 +131,13 @@ export function MediaCarouselPlayer({
   const audioRef = useRef<HTMLAudioElement>(null);
   const optionsMenuRef = useRef<HTMLDetailsElement>(null);
   const readyNotifiedRef = useRef(false);
+  const playableNotifiedRef = useRef(false);
+  const onPlayableChangeRef = useRef(onPlayableChange);
+  onPlayableChangeRef.current = onPlayableChange;
   const holdTimerRef = useRef<number | null>(null);
+  const settingsHoldTriggeredRef = useRef(false);
   const suppressClickRef = useRef(false);
+  const suppressClickUntilRef = useRef(0);
   const onDisposeRef = useRef(onDispose);
   onDisposeRef.current = onDispose;
   const onWatchCommitRef = useRef(onWatchCommit);
@@ -192,6 +210,14 @@ export function MediaCarouselPlayer({
     }
   }, [onReady]);
 
+  const notifyPlayableReady = useCallback(() => {
+    notifyReady();
+    if (!playableNotifiedRef.current) {
+      playableNotifiedRef.current = true;
+      onPlayableChangeRef.current?.(true);
+    }
+  }, [notifyReady]);
+
   const closeOptions = () => {
     if (optionsMenuRef.current?.open) optionsMenuRef.current.open = false;
   };
@@ -249,6 +275,7 @@ export function MediaCarouselPlayer({
       };
 
       onWatchCommitRef.current?.({
+        decisionId: video.decisionId,
         videoKey: video.key,
         watchSec: Number(Math.min(totalSec, 3600).toFixed(2)),
         durationSec: Number(estimatedDurationSec.toFixed(2)),
@@ -258,7 +285,7 @@ export function MediaCarouselPlayer({
         isBeacon,
       });
     },
-    [estimatedDurationSec, slideCount, video.key],
+    [estimatedDurationSec, slideCount, video.key, video.decisionId],
   );
 
   // Reset per-post state when key changes
@@ -274,6 +301,7 @@ export function MediaCarouselPlayer({
     setIsDragging(false);
     setAudioStatus("idle");
     readyNotifiedRef.current = false;
+    playableNotifiedRef.current = false;
     watchStatsRef.current = {
       activeSinceMs: 0,
       watchedSec: 0,
@@ -298,9 +326,13 @@ export function MediaCarouselPlayer({
 
   // Safety ready signal so vertical lookahead preloading never stalls
   useEffect(() => {
+    if (slideCount === 0) {
+      notifyPlayableReady();
+      return;
+    }
     const timer = window.setTimeout(() => notifyReady(), 450);
     return () => window.clearTimeout(timer);
-  }, [notifyReady, video.key]);
+  }, [notifyPlayableReady, notifyReady, slideCount, video.key]);
 
   // Dispose & flush telemetry on unmount
   useEffect(() => {
@@ -364,6 +396,7 @@ export function MediaCarouselPlayer({
       };
     }
     setHoldLive(false);
+    setMobileSettingsOpen(false);
     setDragOffsetPx(0);
     setCreatorPullPx(0);
     setIsDragging(false);
@@ -442,11 +475,14 @@ export function MediaCarouselPlayer({
     }
   }, [active, externalVolumeChange]);
 
-  // Sync optional background audio track (<audio>)
+  // Sync optional background audio track (<audio>) and auto-pause/resume across tab switches
+  const audioPausedByTabHideRef = useRef(false);
+
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
     if (!active || !isPlaying) {
+      audioPausedByTabHideRef.current = false;
       el.pause();
       if (!active) el.muted = true;
       return;
@@ -455,6 +491,12 @@ export function MediaCarouselPlayer({
     el.volume = mediaGain;
     let cancelled = false;
     const startAudio = async () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        audioPausedByTabHideRef.current = true;
+        el.pause();
+        return;
+      }
+      audioPausedByTabHideRef.current = false;
       try {
         await el.play();
         if (!cancelled) setAudioStatus("playing");
@@ -467,8 +509,30 @@ export function MediaCarouselPlayer({
       }
     };
     void startAudio();
+
+    const onTabVisChange = () => {
+      const audioEl = audioRef.current;
+      if (!audioEl) return;
+      if (document.visibilityState === "hidden") {
+        if (!audioEl.paused && !audioEl.ended) {
+          audioPausedByTabHideRef.current = true;
+          audioEl.pause();
+        }
+      } else if (document.visibilityState === "visible" && audioPausedByTabHideRef.current) {
+        audioPausedByTabHideRef.current = false;
+        void audioEl
+          .play()
+          .then(() => {
+            if (!cancelled) setAudioStatus("playing");
+          })
+          .catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", onTabVisChange);
     return () => {
       cancelled = true;
+      audioPausedByTabHideRef.current = false;
+      document.removeEventListener("visibilitychange", onTabVisChange);
     };
     // Volume updates are applied in the dedicated mediaGain effect below without restarting playback.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -851,6 +915,7 @@ export function MediaCarouselPlayer({
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (
+        mobileSettingsOpen ||
         target?.closest(
           'input, textarea, select, [contenteditable="true"], [role="slider"], dialog, [role="dialog"]',
         )
@@ -889,6 +954,7 @@ export function MediaCarouselPlayer({
     displayedVolume,
     hasAnyAudio,
     isCarousel,
+    mobileSettingsOpen,
     toggleAudioMute,
     toggleFullscreen,
     togglePlayback,
@@ -903,8 +969,8 @@ export function MediaCarouselPlayer({
   };
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!active || event.button > 0) return;
-    if ((event.target as HTMLElement | null)?.closest("button, a, summary, [role='slider']")) return;
+    if (!active || event.button > 0 || !event.isPrimary) return;
+    if (isInteractiveLongPressTarget(event.target)) return;
     dragStateRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -914,9 +980,10 @@ export function MediaCarouselPlayer({
       moved: false,
     };
     suppressClickRef.current = false;
+    settingsHoldTriggeredRef.current = false;
+    clearHoldTimer();
 
     if (currentIsLive) {
-      clearHoldTimer();
       holdTimerRef.current = window.setTimeout(() => {
         if (!dragStateRef.current.moved) {
           suppressClickRef.current = true;
@@ -924,6 +991,18 @@ export function MediaCarouselPlayer({
           setHoldLive(true);
         }
       }, HOLD_LIVE_DELAY_MS);
+    } else if (isLongPressEligibleNow(event.pointerType) && !mobileSettingsOpen) {
+      holdTimerRef.current = window.setTimeout(() => {
+        if (!dragStateRef.current.moved && dragStateRef.current.pointerId === event.pointerId) {
+          settingsHoldTriggeredRef.current = true;
+          suppressClickRef.current = true;
+          suppressClickUntilRef.current = performance.now() + 650;
+          dragStateRef.current.pointerId = null;
+          dragStateRef.current.axis = "none";
+          triggerMobileHaptic("medium");
+          setMobileSettingsOpen(true);
+        }
+      }, MOBILE_SETTINGS_LONG_PRESS_MS);
     }
   };
 
@@ -933,7 +1012,15 @@ export function MediaCarouselPlayer({
     const dx = event.clientX - state.startX;
     const dy = event.clientY - state.startY;
 
-    if (Math.abs(dx) > 6 || Math.abs(dy) > 6) {
+    if (
+      exceededMobileLongPressSlop({
+        startX: state.startX,
+        startY: state.startY,
+        clientX: event.clientX,
+        clientY: event.clientY,
+        slopPx: currentIsLive ? 6 : undefined,
+      })
+    ) {
       state.moved = true;
       clearHoldTimer();
     }
@@ -1008,7 +1095,7 @@ export function MediaCarouselPlayer({
 
   const handleStageClick = () => {
     if (!active) return;
-    if (suppressClickRef.current) {
+    if (suppressClickRef.current || performance.now() < suppressClickUntilRef.current) {
       suppressClickRef.current = false;
       return;
     }
@@ -1052,6 +1139,11 @@ export function MediaCarouselPlayer({
           onPointerMove={handlePointerMove}
           onPointerUp={finishPointer}
           onPointerCancel={finishPointer}
+          onContextMenu={(event) => {
+            if (settingsHoldTriggeredRef.current || isLongPressEligibleNow("mouse")) {
+              event.preventDefault();
+            }
+          }}
           onClick={handleStageClick}
           onDoubleClick={active ? () => void toggleFullscreen() : undefined}
         >
@@ -1072,6 +1164,7 @@ export function MediaCarouselPlayer({
                   volume={mediaGain}
                   loopLive={!isCarousel ? !autoNext : !autoSlide || holdLive}
                   onReady={idx === 0 ? notifyReady : undefined}
+                  onPlayableReady={idx === 0 ? notifyPlayableReady : undefined}
                   onIntrinsicSize={onIntrinsicSize}
                   onLiveProgress={isCurrent ? setSegmentProgress : undefined}
                   onLiveEnded={isCurrent ? handleLiveEnded : undefined}
@@ -1162,6 +1255,35 @@ export function MediaCarouselPlayer({
           )}
         </div>
       </div>
+
+      {active && mobileSettingsOpen && (
+        <MobilePlaybackSheet
+          open={mobileSettingsOpen}
+          onClose={() => setMobileSettingsOpen(false)}
+          creatorName={video.creator}
+          cleanView={cleanView}
+          onCleanViewChange={onCleanViewChange}
+          autoNext={autoNext}
+          onAutoNextChange={onAutoNextChange}
+          hasAudio={hasAnyAudio}
+          muted={muted}
+          onToggleMute={() => toggleAudioMute(!muted)}
+          canFullscreen={Boolean(document.fullscreenEnabled)}
+          isFullscreen={fullscreen}
+          onToggleFullscreen={() => void toggleFullscreen()}
+          isCarousel={isCarousel}
+          autoSlide={autoSlide}
+          onAutoSlideChange={(next) => {
+            setAutoSlide(next);
+            if (next) setIsPlaying(true);
+          }}
+          hasLivePhoto={video.hasLivePhoto}
+          liveMotionEnabled={liveMotionEnabled}
+          onLiveMotionChange={setLiveMotionEnabled}
+          onOpenDetails={onDetails}
+          onOpenCreator={onOpenCreator}
+        />
+      )}
 
       {active &&
         progressTarget &&
@@ -1269,6 +1391,15 @@ export function MediaCarouselPlayer({
                   onDragEnd={commitVolumeDragGesture}
                 />
               )}
+
+              <button
+                type="button"
+                className="mobile-options-trigger"
+                aria-label="Mở cài đặt hiển thị"
+                onClick={() => setMobileSettingsOpen(true)}
+              >
+                <Ellipsis size={19} />
+              </button>
 
               <details className="player-options" ref={optionsMenuRef}>
                 <summary aria-label="Tùy chọn hiển thị">

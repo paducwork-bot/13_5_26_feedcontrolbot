@@ -13,6 +13,7 @@ import {
   resolveFeedScrollIndex,
 } from "../lib/feed-scroller";
 import { isSaveDataConnection, resolveSlidePreloadMode } from "../lib/preload";
+import { useFeedScrollGate } from "../lib/use-feed-scroll-gate";
 import type { HardwareVolumeChangeEvent } from "../lib/use-system-volume";
 import {
   cancelUpcomingPrefetch,
@@ -92,6 +93,7 @@ export function CreatorFeedPlayer({
   const [active, setActive] = useState(safeInitial);
   const [settledActive, setSettledActive] = useState(safeInitial);
   const [readyKeys, setReadyKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [playableKeys, setPlayableKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [activeBufferState, setActiveBufferState] = useState<{
     key: string;
     healthy: boolean;
@@ -221,6 +223,7 @@ export function CreatorFeedPlayer({
       (activeIsSlidePost && activeVideo && readyKeys.has(activeVideo.key)),
   );
   const next1Ready = Boolean(next1Video && readyKeys.has(next1Video.key));
+  const next1Playable = Boolean(next1Video && playableKeys.has(next1Video.key));
 
   const handleBufferHealthChange = useCallback(
     (videoKey: string, healthy: boolean, buffering: boolean) => {
@@ -235,14 +238,7 @@ export function CreatorFeedPlayer({
 
   useEffect(() => {
     setActiveMediaVideo(activeVideo);
-    const settleTimer = window.setTimeout(() => {
-      setSettledActive(active);
-      requestAbrWarmupForUpcoming(items, active, saveData);
-    }, 120);
-    return () => {
-      window.clearTimeout(settleTimer);
-    };
-  }, [active, activeVideo?.key, items, saveData]);
+  }, [activeVideo?.key]);
 
   useEffect(() => {
     if (active !== settledActive || !activeReady || activeBuffering) {
@@ -263,6 +259,16 @@ export function CreatorFeedPlayer({
     });
   }, []);
 
+  const handlePlayableChange = useCallback((key: string, playable: boolean) => {
+    setPlayableKeys((prev) => {
+      if (playable === prev.has(key)) return prev;
+      const next = new Set(prev);
+      if (playable) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+
   const unmarkReady = useCallback((key: string) => {
     setReadyKeys((prev) => {
       if (!prev.has(key)) return prev;
@@ -270,28 +276,146 @@ export function CreatorFeedPlayer({
       next.delete(key);
       return next;
     });
+    setPlayableKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
   }, []);
 
+  const slideDescriptors = useMemo(
+    () => items.map((video) => ({ kind: "video" as const, key: video.key, id: `video:${video.key}` })),
+    [items],
+  );
+
+  const activateSlideIndex = useCallback((nextIndex: number) => {
+    setActive((prev) => {
+      if (prev === nextIndex) return prev;
+      const wasAuto = pendingAutoNextRef.current;
+      pendingAutoNextRef.current = false;
+      const direction: WatchExitDirection =
+        nextIndex < prev ? "prev" : wasAuto ? "auto_next" : "next";
+      const wasVisitedBefore = visitedSlidesRef.current.has(nextIndex);
+      visitedSlidesRef.current.add(nextIndex);
+      navTransitionRef.current = {
+        fromIndex: prev,
+        toIndex: nextIndex,
+        direction,
+        wasVisitedBefore,
+      };
+      return nextIndex;
+    });
+  }, []);
+
+  const isScrollIndexSyncSuppressed = useCallback(
+    (nowMs: number) => nowMs < scrollSyncRef.current.suppressIndexSyncUntilMs,
+    [],
+  );
+
+  const moveRef = useRef<(delta: number, options?: { fromAutoNext?: boolean }) => void>(() => {});
+
+  const handleDemandNextLoad = useCallback(() => {
+    requestAbrWarmupForUpcoming(items, activeRef.current, false);
+  }, [items]);
+
+  const handleAutoAdvanceReady = useCallback(() => {
+    moveRef.current(1, { fromAutoNext: pendingAutoNextRef.current });
+  }, []);
+
+  const scrollGate = useFeedScrollGate({
+    slides: slideDescriptors,
+    active,
+    playableKeys,
+    hasMorePages: false,
+    nextVideoIndex: active + 1 < items.length ? active + 1 : null,
+    scrollerRef,
+    scrollerActive: items.length > 0,
+    resetKey: creatorName,
+    isIndexSyncSuppressed: isScrollIndexSyncSuppressed,
+    onDemandNextLoad: handleDemandNextLoad,
+    onAutoAdvanceReady: handleAutoAdvanceReady,
+    onSettledIndex: activateSlideIndex,
+  });
+
+  useEffect(() => {
+    if (scrollGate.isScrollActive) return;
+    const settleTimer = window.setTimeout(() => {
+      setSettledActive(active);
+      requestAbrWarmupForUpcoming(items, active, saveData);
+    }, 60);
+    return () => {
+      window.clearTimeout(settleTimer);
+    };
+  }, [active, items, saveData, scrollGate.isScrollActive]);
+
   const move = useCallback(
-    (delta: number) => {
+    (delta: number, options?: { fromAutoNext?: boolean }) => {
       const el = scrollerRef.current;
       if (!el || el.clientHeight <= 0) return;
+      if (delta > 0) {
+        if (scrollGate.gate.isNextGated) {
+          if (options?.fromAutoNext) {
+            pendingAutoNextRef.current = true;
+          }
+          scrollGate.triggerBlockedScrollDown({
+            queueAutoAdvance: Boolean(options?.fromAutoNext),
+          });
+          return;
+        }
+        if (!scrollGate.gate.canScrollDown) {
+          if (scrollGate.isScrollActive && scrollGate.gate.hasNextSlide) {
+            if (options?.fromAutoNext) {
+              pendingAutoNextRef.current = true;
+            }
+            scrollGate.queueAutoAdvance();
+          }
+          return;
+        }
+      } else if (delta < 0) {
+        pendingAutoNextRef.current = false;
+        scrollGate.clearQueuedAutoAdvance();
+      }
       clearFeedScrollSuppression(scrollSyncRef.current);
-      const target = Math.max(0, Math.min(items.length - 1, active + delta));
+      if (delta > 0 && options?.fromAutoNext) {
+        pendingAutoNextRef.current = true;
+      }
+      const maxTarget =
+        delta > 0 ? scrollGate.gate.maxScrollableIndex : Math.max(0, items.length - 1);
+      const target = Math.max(0, Math.min(maxTarget, active + delta));
+      const slideHeight = el.getBoundingClientRect().height || el.clientHeight;
+      const targetTop = target * slideHeight;
+      if (target === active && Math.abs(el.scrollTop - targetTop) <= 1.5) {
+        return;
+      }
+      scrollGate.beginProgrammaticScroll();
       el.scrollTo({
-        top: target * el.clientHeight,
+        top: targetTop,
         behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
           ? "instant"
           : "smooth",
       });
     },
-    [active, items.length],
+    [
+      active,
+      items.length,
+      scrollGate.beginProgrammaticScroll,
+      scrollGate.clearQueuedAutoAdvance,
+      scrollGate.gate.canScrollDown,
+      scrollGate.gate.hasNextSlide,
+      scrollGate.gate.isNextGated,
+      scrollGate.gate.maxScrollableIndex,
+      scrollGate.isScrollActive,
+      scrollGate.queueAutoAdvance,
+      scrollGate.triggerBlockedScrollDown,
+    ],
   );
+  moveRef.current = move;
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (
-        document.querySelector(".od-settings-backdrop") !== null ||
+        document.querySelector(".od-settings-backdrop, .mobile-sheet-backdrop") !== null ||
         (event.target as HTMLElement | null)?.closest(
           'input, textarea, select, [contenteditable="true"], [role="slider"], dialog, [role="dialog"]',
         )
@@ -340,8 +464,17 @@ export function CreatorFeedPlayer({
           ref={scrollerRef}
           className="feed-scroller creator-player-scroller"
           tabIndex={0}
-          onWheel={() => clearFeedScrollSuppression(scrollSyncRef.current)}
-          onTouchStart={() => clearFeedScrollSuppression(scrollSyncRef.current)}
+          onWheel={(event) => {
+            clearFeedScrollSuppression(scrollSyncRef.current);
+            scrollGate.handleScrollerWheel(event);
+          }}
+          onTouchStart={(event) => {
+            clearFeedScrollSuppression(scrollSyncRef.current);
+            scrollGate.handleScrollerTouchStart(event);
+          }}
+          onTouchMove={scrollGate.handleScrollerTouchMove}
+          onTouchEnd={scrollGate.handleScrollerTouchEnd}
+          onTouchCancel={scrollGate.handleScrollerTouchEnd}
           onScroll={(event) => {
             const el = event.currentTarget;
             const action = resolveFeedScrollIndex(scrollSyncRef.current, {
@@ -350,32 +483,30 @@ export function CreatorFeedPlayer({
               itemCount: items.length,
               activeIndex: activeRef.current,
               nowMs: performance.now(),
+              maxScrollableIndex: scrollGate.gate.maxScrollableIndex,
             });
             if (action.kind === "ignore") return;
             if (action.kind === "realign") {
               el.scrollTo({ top: action.targetScrollTop, behavior: "instant" });
               return;
             }
-            const { nextIndex } = action;
-            setActive((prev) => {
-              if (prev === nextIndex) return prev;
-              const wasAuto = pendingAutoNextRef.current;
-              pendingAutoNextRef.current = false;
-              const direction: WatchExitDirection =
-                nextIndex < prev ? "prev" : wasAuto ? "auto_next" : "next";
-              const wasVisitedBefore = visitedSlidesRef.current.has(nextIndex);
-              visitedSlidesRef.current.add(nextIndex);
-              navTransitionRef.current = {
-                fromIndex: prev,
-                toIndex: nextIndex,
-                direction,
-                wasVisitedBefore,
-              };
-              return nextIndex;
-            });
+            scrollGate.handleScrollerScroll();
+            activateSlideIndex(action.nextIndex);
           }}
         >
           {items.map((video, index) => {
+            const isUnlocked = index <= scrollGate.gate.maxScrollableIndex;
+            const isGatedPreload =
+              !isUnlocked && index === scrollGate.mountedGatedPreloadIndex;
+
+            if (!isUnlocked && !isGatedPreload) {
+              return null;
+            }
+
+            if (!isGatedPreload && Math.abs(index - active) > 8) {
+              return <div className="feed-slide" key={video.key} inert />;
+            }
+
             const preloadMode = resolveSlidePreloadMode({
               index,
               active,
@@ -383,14 +514,22 @@ export function CreatorFeedPlayer({
               activeReady,
               activeBuffering,
               next1Ready,
+              next1Playable,
+              forceNextPreload: scrollGate.nextScrollDemand,
               saveData,
             });
             return (
-              <div className="feed-slide" key={video.key} inert={active !== index}>
+              <div
+                className={`feed-slide${isGatedPreload ? " is-gated-preload" : ""}`}
+                key={video.key}
+                inert={isGatedPreload || (!scrollGate.isScrollActive && active !== index)}
+                aria-hidden={isGatedPreload || undefined}
+              >
                 <VideoCard
                   video={video}
                   active={active === index}
                   preloadMode={preloadMode}
+                  preloadDemandTick={index === active + 1 ? scrollGate.preloadDemandTick : 0}
                   muted={muted}
                   onMutedChange={onMutedChange}
                   volume={volume}
@@ -415,17 +554,14 @@ export function CreatorFeedPlayer({
                   onToggleSave={() => onToggleSave(video.key)}
                   index={index}
                   onDetails={() => onDetails(video)}
+                  onOpenCreator={() => onBack()}
                   onExternalOpen={onExternalOpen}
                   onPrev={index > 0 ? () => move(-1) : undefined}
                   onNext={
-                    index < items.length - 1
-                      ? () => {
-                          pendingAutoNextRef.current = true;
-                          move(1);
-                        }
-                      : undefined
+                    index < items.length - 1 ? () => move(1, { fromAutoNext: true }) : undefined
                   }
                   onReady={() => markReady(video.key)}
+                  onPlayableChange={(playable) => handlePlayableChange(video.key, playable)}
                   onBufferHealthChange={
                     active === index
                       ? (healthy, buffering) =>
@@ -442,6 +578,25 @@ export function CreatorFeedPlayer({
           })}
         </section>
 
+        {(scrollGate.showLoadingBar || scrollGate.showLoadingPill) && (
+          <div
+            className="feed-next-gate-indicator"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            {scrollGate.showLoadingPill && (
+              <div className="feed-next-loading-pill">
+                <span className="feed-next-spinner" aria-hidden="true" />
+                <span>Đang tải video tiếp theo…</span>
+              </div>
+            )}
+            {scrollGate.showLoadingBar && (
+              <div className="feed-next-loading-bar" aria-hidden="true" />
+            )}
+          </div>
+        )}
+
         <div className="feed-nav-arrows" aria-label="Điều hướng video kênh">
           <button
             type="button"
@@ -454,9 +609,13 @@ export function CreatorFeedPlayer({
           </button>
           <button
             type="button"
-            className="feed-nav-btn"
-            aria-label="Video tiếp theo"
-            disabled={active >= items.length - 1}
+            className={`feed-nav-btn${scrollGate.showLoadingBar ? " is-loading-next" : ""}`}
+            aria-label={
+              scrollGate.showLoadingBar ? "Đang tải video tiếp theo…" : "Video tiếp theo"
+            }
+            title={scrollGate.showLoadingBar ? "Đang tải video tiếp theo…" : "Video tiếp theo"}
+            aria-busy={scrollGate.showLoadingBar || undefined}
+            disabled={!scrollGate.gate.hasNextSlide}
             onClick={() => move(1)}
           >
             <ChevronDown size={20} />

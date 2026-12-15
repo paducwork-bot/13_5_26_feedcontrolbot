@@ -624,7 +624,7 @@ export function createVolumeBridgeServer(options: VolumeBridgeServerOptions = {}
   const allowedOrigins = new Set(
     sanitizeAllowedOrigins(
       options.allowedOrigins ?? [
-        process.env.PUBLIC_APP_URL ?? "https://rub.mexxai.com",
+        process.env.PUBLIC_APP_URL ?? "https://rub.onlydict.com",
         "http://127.0.0.1:3220",
         "http://localhost:3220",
       ],

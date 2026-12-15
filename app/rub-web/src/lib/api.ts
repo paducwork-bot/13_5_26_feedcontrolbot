@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { takeBootstrapRequest } from "./bootstrap-request";
+import { retryOnTransientError } from "./exercise-pruner";
 import {
   abrWarmResponseSchema,
   apiErrorSchema,
@@ -7,10 +9,23 @@ import {
   bootstrapResponseSchema,
   creatorAccountResponseSchema,
   type CreatorSortMode,
+  deleteAccountResponseSchema,
   eventAckResponseSchema,
+  type ExerciseAttemptRequest,
+  exerciseAttemptResponseSchema,
+  exerciseCheckpointsResponseSchema,
+  exerciseForVideoResponseSchema,
+  type FeedDurationTier,
   type FeedNextRequest,
   feedResponseSchema,
+  type FocusAnchorRequest,
+  focusAnchorResponseSchema,
+  type FocusLanguage,
+  type LearningMode,
   type MediaFormatFilter,
+  onlydictLinkActionResponseSchema,
+  onlydictSyncActionResponseSchema,
+  onlydictSyncSummarySchema,
   personalProfileResponseSchema,
   type Platform,
   type PlaybackPreferencesPatch,
@@ -42,6 +57,7 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -65,16 +81,28 @@ async function request(path: string, options: ApiRequestInit = {}) {
     },
     ...(signal ? { signal } : {}),
   });
+  return readResponse(path, response);
+}
+
+async function readResponse(path: string, response: Response) {
   if (!response.ok) {
-    if (response.status === 401 && typeof window !== "undefined" && !path.startsWith("/auth/")) {
-      window.dispatchEvent(new CustomEvent("rub:unauthorized"));
-    }
     const parsed = apiErrorSchema.safeParse(await response.json().catch(() => null));
+    const errCode = parsed.success ? parsed.data.error.code : "";
+    if (typeof window !== "undefined" && !path.startsWith("/auth/")) {
+      if (response.status === 401) {
+        window.dispatchEvent(new CustomEvent("rub:unauthorized"));
+      } else if (response.status === 409 && errCode === "AUTH_SUBJECT_CONFLICT") {
+        window.dispatchEvent(new CustomEvent("rub:auth-conflict"));
+      } else if (response.status === 503 && errCode === "AUTH_UPSTREAM_UNAVAILABLE") {
+        window.dispatchEvent(new CustomEvent("rub:auth-unavailable"));
+      }
+    }
     throw new ApiError(
       parsed.success
         ? parsed.data.error.message
         : "Không thể tải dữ liệu từ kho video. Vui lòng thử lại.",
       response.status,
+      parsed.success ? parsed.data.error.code : undefined,
     );
   }
   return response.status === 204 ? null : response.json();
@@ -84,12 +112,16 @@ export interface FeedRequestParams {
   topic?: string;
   platform?: Platform;
   format?: MediaFormatFilter;
+  durationTier?: FeedDurationTier;
+  learningMode?: LearningMode;
+  focusLanguage?: FocusLanguage;
   q?: string;
   sort?: SortMode;
   seed?: number | null;
   cursor?: number;
   limit?: number;
   sessionId?: string;
+  includeExercises?: boolean;
 }
 
 const byKeysResponseSchema = z.object({
@@ -97,13 +129,9 @@ const byKeysResponseSchema = z.object({
 });
 
 export const api = {
-  async bootstrap(params: { sessionId?: string; limit?: number } = {}, signal?: AbortSignal) {
-    const search = new URLSearchParams();
-    if (params.sessionId) search.set("sessionId", params.sessionId);
-    if (params.limit) search.set("limit", String(params.limit));
-    const qs = search.toString();
-    return bootstrapResponseSchema.parse(
-      await request(qs ? `/bootstrap?${qs}` : "/bootstrap", { signal }),
+  async bootstrap() {
+    return takeBootstrapRequest(async (response) =>
+      bootstrapResponseSchema.parse(await readResponse("/bootstrap", response)),
     );
   },
 
@@ -120,11 +148,64 @@ export const api = {
     );
   },
 
+  async loginOnlyDict(email: string, password: string) {
+    return authActionResponseSchema.parse(
+      await request("/auth/onlydict-login", {
+        method: "POST",
+        body: JSON.stringify({ email, password }),
+      }),
+    );
+  },
+
   async logout() {
     return authActionResponseSchema.parse(
       await request("/auth/logout", {
         method: "POST",
         body: JSON.stringify({}),
+      }),
+    );
+  },
+
+  async deleteAccount() {
+    return deleteAccountResponseSchema.parse(
+      await request("/account", {
+        method: "DELETE",
+        body: JSON.stringify({ confirm: "DELETE" }),
+      }),
+    );
+  },
+
+  async linkOnlyDict(csrfToken: string) {
+    return onlydictLinkActionResponseSchema.parse(
+      await request("/v1/auth/link-onlydict", {
+        method: "POST",
+        headers: { "X-Rub-Link-Csrf": csrfToken },
+        body: JSON.stringify({ csrfToken }),
+      }),
+    );
+  },
+
+  async unlinkOnlyDict() {
+    return z
+      .object({ ok: z.boolean(), unlinked: z.boolean(), userId: z.string() })
+      .parse(
+        await request("/v1/auth/unlink-onlydict", {
+          method: "POST",
+          body: JSON.stringify({}),
+        }),
+      );
+  },
+
+  async getOnlyDictSync(signal?: AbortSignal) {
+    return onlydictSyncSummarySchema.parse(await request("/v1/onlydict/sync", { signal }));
+  },
+
+  async syncOnlyDict(direction: "pull" | "push" | "both" = "pull") {
+    return onlydictSyncActionResponseSchema.parse(
+      await request("/v1/onlydict/sync", {
+        method: "POST",
+        body: JSON.stringify({ direction }),
+        timeoutMs: 20000,
       }),
     );
   },
@@ -138,10 +219,16 @@ export const api = {
     if (params.topic) search.set("topic", params.topic);
     if (params.platform) search.set("platform", params.platform);
     if (params.format) search.set("format", params.format);
+    if (params.durationTier && params.durationTier !== "all") {
+      search.set("durationTier", params.durationTier);
+    }
+    if (params.learningMode) search.set("learningMode", params.learningMode);
+    if (params.focusLanguage) search.set("focusLanguage", params.focusLanguage);
     if (params.q) search.set("q", params.q);
     if (params.sort) search.set("sort", params.sort);
     if (params.seed) search.set("seed", String(params.seed));
     if (params.sessionId) search.set("sessionId", params.sessionId);
+    if (params.includeExercises) search.set("includeExercises", "1");
     search.set("cursor", String(params.cursor ?? 0));
     search.set("limit", String(params.limit ?? 12));
     return feedResponseSchema.parse(await request(`/v1/feed?${search.toString()}`, { signal }));
@@ -153,6 +240,52 @@ export const api = {
         method: "POST",
         body: JSON.stringify(payload),
         signal,
+      }),
+    );
+  },
+
+  async submitExerciseAttempt(payload: ExerciseAttemptRequest) {
+    return retryOnTransientError(
+      async () =>
+        exerciseAttemptResponseSchema.parse(
+          await request("/v1/exercises/attempt", {
+            method: "POST",
+            body: JSON.stringify(payload),
+            timeoutMs: 12000,
+          }),
+        ),
+      {
+        maxRetries: 1,
+        retryDelayMs: 450,
+        shouldRetry: (err) => !(err instanceof ApiError),
+      },
+    );
+  },
+
+  async requestExerciseForVideo(videoKey: string, count?: number) {
+    return exerciseForVideoResponseSchema.parse(
+      await request("/v1/exercises/for-video", {
+        method: "POST",
+        body: JSON.stringify({ videoKey, ...(count ? { count } : {}) }),
+      }),
+    );
+  },
+
+  async requestExerciseCheckpoints(videoKey: string, signal?: AbortSignal) {
+    return exerciseCheckpointsResponseSchema.parse(
+      await request("/v1/exercises/checkpoints", {
+        method: "POST",
+        body: JSON.stringify({ videoKey }),
+        signal,
+      }),
+    );
+  },
+
+  async setFocusAnchor(payload: FocusAnchorRequest) {
+    return focusAnchorResponseSchema.parse(
+      await request("/v1/profile/focus-anchor", {
+        method: "POST",
+        body: JSON.stringify(payload),
       }),
     );
   },
@@ -179,6 +312,13 @@ export const api = {
         body: JSON.stringify({ videoKey, value, sessionId }),
       }),
     );
+  },
+
+  async recordImpression(decisionId: string, videoKey: string, sessionId: string) {
+    await request("/v1/events/impression", {
+      method: "POST",
+      body: JSON.stringify({ decisionId, videoKey, sessionId }),
+    });
   },
 
   async recordWatch(payload: WatchEventRequest) {
@@ -404,6 +544,7 @@ export const api = {
           ? parsedErr.data.error.message
           : "Không thể dịch phụ đề lúc này. Vui lòng thử lại.",
         response.status,
+        parsedErr.success ? parsedErr.data.error.code : undefined,
       );
     }
 

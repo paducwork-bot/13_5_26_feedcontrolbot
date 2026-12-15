@@ -26,6 +26,64 @@ export type MediaKind = z.infer<typeof mediaKindSchema>;
 export const mediaFormatFilterSchema = z.enum(["video", "photo", "live_photo"]);
 export type MediaFormatFilter = z.infer<typeof mediaFormatFilterSchema>;
 
+export const learningModeSchema = z
+  .enum(["chill", "balanced", "focus", "auto"])
+  .transform((value): "chill" | "balanced" | "focus" => (value === "auto" ? "balanced" : value));
+export type LearningMode = z.infer<typeof learningModeSchema>;
+
+export const learningModeSourceSchema = z.enum(["auto", "user_nudge"]);
+export type LearningModeSource = z.infer<typeof learningModeSourceSchema>;
+
+export const focusLanguageSchema = z.enum(["en", "zh"]);
+export type FocusLanguage = z.infer<typeof focusLanguageSchema>;
+
+export const rubFeatureFlagsSchema = z.object({
+  focusV4Enabled: z.boolean().default(true),
+  midVideoCheckEnabled: z.boolean().default(true),
+  recallPairEnabled: z.boolean().default(true),
+  deepPracticeEnabled: z.boolean().default(false),
+  examBankEnabled: z.boolean().default(false),
+});
+export type RubFeatureFlags = z.infer<typeof rubFeatureFlagsSchema>;
+
+export const exerciseSurfaceSchema = z.enum([
+  "mid_video_check",
+  "post_video_recall",
+  "deep_practice",
+]);
+export type ExerciseSurface = z.infer<typeof exerciseSurfaceSchema>;
+
+export const exerciseKindSchema = z.enum([
+  "cloze",
+  "pattern_cloze",
+  "listening_check",
+  "chunk_order",
+  "mid_video_check",
+]);
+export type ExerciseKind = z.infer<typeof exerciseKindSchema>;
+
+export const videoArchetypeSchema = z.enum([
+  "pure_study",
+  "stealth_learning",
+  "motivation_bridge",
+  "pure_relief",
+  "micro_exercise",
+]);
+export type VideoArchetype = z.infer<typeof videoArchetypeSchema>;
+
+export const feedDurationTierSchema = z.enum(["all", "long", "short"]);
+export type FeedDurationTier = z.infer<typeof feedDurationTierSchema>;
+
+export const learningBadgeSchema = z.object({
+  language: z.enum(["en", "zh"]),
+  bandCode: z.string().min(1).max(16),
+  archetype: videoArchetypeSchema,
+  matchedReviewCount: z.number().int().nonnegative().default(0),
+  durationMinutes: z.number().int().nonnegative().nullable().default(null),
+  badgeVi: z.string().min(1).max(80),
+});
+export type LearningBadge = z.infer<typeof learningBadgeSchema>;
+
 export const mediaSlideSchema = z.object({
   index: z.number().int().nonnegative(),
   kind: z.enum(["image", "live_photo", "video"]),
@@ -47,6 +105,7 @@ export const subtitleTrackSchema = z.object({
 export type SubtitleTrack = z.infer<typeof subtitleTrackSchema>;
 
 export const warehouseVideoSchema = z.object({
+  decisionId: z.string().uuid().optional(),
   key: z.string().min(1).max(160),
   platform: platformSchema,
   postId: postIdSchema,
@@ -93,6 +152,7 @@ export const warehouseVideoSchema = z.object({
   hasLivePhoto: z.boolean(),
   hasSubtitlePack: z.boolean().optional(),
   subtitles: z.array(subtitleTrackSchema),
+  learningBadge: learningBadgeSchema.nullable().optional(),
 });
 export type WarehouseVideo = z.infer<typeof warehouseVideoSchema>;
 
@@ -175,6 +235,9 @@ export const feedQuerySchema = z.object({
   topic: z.string().trim().min(1).max(120).optional(),
   platform: platformSchema.optional(),
   format: mediaFormatFilterSchema.optional(),
+  durationTier: feedDurationTierSchema.optional(),
+  learningMode: learningModeSchema.optional(),
+  focusLanguage: focusLanguageSchema.optional(),
   q: z.string().trim().min(1).max(120).optional(),
   sort: sortModeSchema.default("recommended"),
   seed: z.coerce.number().int().min(1).max(2147483647).optional(),
@@ -182,6 +245,10 @@ export const feedQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(30).default(12),
   sessionId: z.string().trim().min(1).max(80).optional(),
   exclude: z.string().trim().max(12000).optional(),
+  includeExercises: z
+    .union([z.boolean(), z.enum(["1", "0", "true", "false"])])
+    .transform((v) => v === true || v === "1" || v === "true")
+    .default(false),
 });
 export type FeedQuery = z.infer<typeof feedQuerySchema>;
 
@@ -189,11 +256,17 @@ export const feedNextRequestSchema = z.object({
   topic: z.string().trim().min(1).max(120).optional(),
   platform: platformSchema.optional(),
   format: mediaFormatFilterSchema.optional(),
+  durationTier: feedDurationTierSchema.optional(),
+  learningMode: learningModeSchema.optional(),
+  focusLanguage: focusLanguageSchema.optional(),
   q: z.string().trim().min(1).max(120).optional(),
   limit: z.coerce.number().int().min(1).max(30).default(12),
   sessionId: z.string().trim().min(1).max(80).optional(),
   excludeKeys: z.array(videoKeySchema).max(600).default([]),
   recentKeys: z.array(videoKeySchema).max(20).default([]),
+  previousDecisionId: z.string().uuid().optional(),
+  planOffset: z.number().int().min(0).max(1_000_000).optional(),
+  includeExercises: z.boolean().optional(),
 });
 export type FeedNextRequest = z.infer<typeof feedNextRequestSchema>;
 
@@ -223,12 +296,21 @@ export const watchSignalsSchema = z.object({
 });
 export type WatchMicroSignals = z.infer<typeof watchSignalsSchema>;
 
+export const impressionRequestSchema = z.object({
+  decisionId: z.string().uuid(),
+  videoKey: videoKeySchema,
+  sessionId: z.string().trim().min(1).max(80).optional(),
+});
+
 export const watchEventRequestSchema = z.object({
+  eventId: z.string().trim().min(1).max(100).optional(),
+  decisionId: z.string().uuid().optional(),
   videoKey: videoKeySchema,
   sessionId: z.string().trim().min(1).max(80).optional(),
   watchSec: z.number().min(0).max(7200),
   durationSec: z.number().min(0).max(7200).nullable().optional(),
   maxProgress: z.number().min(0).max(1).optional(),
+  coveredSec: z.number().min(0).max(7200).optional(),
   replays: z.number().int().min(0).max(100).default(0),
   detailsOpened: z.boolean().optional(),
   signals: watchSignalsSchema.optional(),
@@ -272,11 +354,185 @@ export const eventAckResponseSchema = z.object({
   ok: z.boolean(),
   userId: z.string(),
   reward: z.number(),
+  idempotentReplay: z.boolean().optional(),
+  focusScore: z.number().min(0).max(100).optional(),
+  focusZone: learningModeSchema.optional(),
+  focusLanguage: focusLanguageSchema.nullable().optional(),
+  exerciseIntensity: z.number().min(0).max(1).optional(),
 });
 export type EventAckResponse = z.infer<typeof eventAckResponseSchema>;
 
+export const focusAnchorRequestSchema = z
+  .object({
+    mode: learningModeSchema.optional(),
+    targetScore: z.number().min(0).max(100).optional(),
+    focusLanguage: focusLanguageSchema.optional(),
+    muteMidVideoForSession: z.boolean().optional(),
+    resetAnchor: z.boolean().optional(),
+  })
+  .refine(
+    (v) =>
+      v.mode !== undefined ||
+      v.targetScore !== undefined ||
+      v.focusLanguage !== undefined ||
+      v.muteMidVideoForSession !== undefined ||
+      v.resetAnchor !== undefined,
+    { message: "At least one focus control field must be provided" },
+  );
+export type FocusAnchorRequest = z.infer<typeof focusAnchorRequestSchema>;
+
+export const focusAnchorResponseSchema = z.object({
+  ok: z.boolean(),
+  focusScore: z.number().min(0).max(100),
+  focusZone: learningModeSchema,
+  activeMode: learningModeSchema,
+  activeModeSource: learningModeSourceSchema,
+  focusMomentum: z.number(),
+  focusLanguage: focusLanguageSchema.nullable(),
+  exerciseIntensity: z.number().min(0).max(1),
+  midVideoMuted: z.boolean(),
+  modeReasonVi: z.string(),
+});
+export type FocusAnchorResponse = z.infer<typeof focusAnchorResponseSchema>;
+
+export const clozeOptionSchema = z.object({
+  id: z.string().min(1).max(16),
+  text: z.string().min(1).max(120),
+});
+export type ClozeOption = z.infer<typeof clozeOptionSchema>;
+
+export const clozeExerciseCardSchema = z.object({
+  instanceId: z.string().min(1).max(80),
+  exerciseVersion: z.number().int().positive(),
+  kind: exerciseKindSchema.default("cloze"),
+  surface: exerciseSurfaceSchema.optional(),
+  exerciseGroupId: z.string().min(1).max(80).nullable().optional(),
+  stepIndex: z.number().int().positive().optional(),
+  stepTotal: z.number().int().positive().optional(),
+  promptTitleVi: z.string().max(160).nullable().optional(),
+  patternLabel: z.string().max(120).nullable().optional(),
+  hidePromptTextBeforeAnswer: z.boolean().optional(),
+  triggerAtSec: z.number().nonnegative().nullable().optional(),
+  language: z.enum(["en", "zh"]),
+  bandCode: z.string().min(1).max(16),
+  sourceVideoKey: z.string().min(1).max(160),
+  sourceVideoTitle: z.string().max(300),
+  sourceVideoCreator: z.string().max(160),
+  sourceVideoPosterUrl: z.string().nullable(),
+  sourceVideoUrl: z.string().nullable(),
+  sourceVideoDurationSec: z.number().nullable(),
+  cueIndex: z.number().int().nonnegative(),
+  cueStartSec: z.number().nonnegative(),
+  cueEndSec: z.number().nonnegative(),
+  sentenceBefore: z.string(),
+  sentenceAfter: z.string(),
+  translationVi: z.string().nullable(),
+  targetWordHint: z.string().nullable(),
+  targetSource: z.enum(["onlydict_srs", "onlydict_lookup", "band_match"]),
+  options: z.array(clozeOptionSchema).min(2).max(6),
+  chunks: z.array(clozeOptionSchema).min(3).max(6).optional(),
+  expiresAt: z.string(),
+});
+export type ClozeExerciseCard = z.infer<typeof clozeExerciseCardSchema>;
+
+export const feedSlideItemSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("video"),
+    id: z.string(),
+    video: warehouseVideoSchema,
+  }),
+  z.object({
+    kind: z.literal("exercise"),
+    id: z.string(),
+    exercise: clozeExerciseCardSchema,
+  }),
+]);
+export type FeedSlideItem = z.infer<typeof feedSlideItemSchema>;
+
+export const EXERCISE_MAX_RESPONSE_MS = 600_000;
+
+export const exerciseAttemptRequestSchema = z.object({
+  instanceId: z.string().trim().min(1).max(80),
+  submissionId: z.string().trim().min(1).max(100),
+  exerciseVersion: z.number().int().positive().default(1),
+  selectedOptionId: z.string().trim().min(1).max(16).nullable().optional(),
+  selectedOrder: z.array(z.string().trim().min(1).max(16)).max(8).optional(),
+  skipped: z.boolean().default(false),
+  responseMs: z
+    .number()
+    .finite()
+    .min(0)
+    .default(0)
+    .transform((value) => Math.min(EXERCISE_MAX_RESPONSE_MS, Math.max(0, Math.trunc(value)))),
+});
+export type ExerciseAttemptRequest = z.infer<typeof exerciseAttemptRequestSchema>;
+
+export const exerciseAttemptResponseSchema = z.object({
+  ok: z.boolean(),
+  idempotentReplay: z.boolean().default(false),
+  skipped: z.boolean(),
+  correct: z.boolean(),
+  selectedOptionId: z.string().nullable(),
+  correctOptionId: z.string(),
+  correctOrder: z.array(z.string()).optional(),
+  correctWord: z.string(),
+  fullSentence: z.string(),
+  translationVi: z.string().nullable(),
+  explanationVi: z.string(),
+  surface: exerciseSurfaceSchema.optional(),
+  cooldownVideos: z.number().int().nonnegative(),
+  consecutiveSkips: z.number().int().nonnegative(),
+  midVideoMuted: z.boolean().optional(),
+  focusScore: z.number().min(0).max(100).optional(),
+  focusZone: learningModeSchema.optional(),
+  exerciseIntensity: z.number().min(0).max(1).optional(),
+  outboxEnqueued: z.boolean().default(false),
+  outboxDelivered: z.boolean().default(false),
+});
+export type ExerciseAttemptResponse = z.infer<typeof exerciseAttemptResponseSchema>;
+
+export const exerciseForVideoRequestSchema = z.object({
+  videoKey: videoKeySchema,
+  count: z.number().int().min(1).max(2).optional(),
+});
+export type ExerciseForVideoRequest = z.infer<typeof exerciseForVideoRequestSchema>;
+
+export const exerciseForVideoResponseSchema = z.object({
+  ok: z.boolean(),
+  exercise: clozeExerciseCardSchema.nullable(),
+  exercises: z.array(clozeExerciseCardSchema).optional(),
+  reason: z.string().nullable().default(null),
+});
+export type ExerciseForVideoResponse = z.infer<typeof exerciseForVideoResponseSchema>;
+
+export const exerciseCheckpointsRequestSchema = z.object({
+  videoKey: videoKeySchema,
+});
+export type ExerciseCheckpointsRequest = z.infer<typeof exerciseCheckpointsRequestSchema>;
+
+export const exerciseCheckpointsResponseSchema = z.object({
+  ok: z.boolean(),
+  checkpoints: z.array(clozeExerciseCardSchema),
+  muted: z.boolean().default(false),
+  reason: z.string().nullable().default(null),
+});
+export type ExerciseCheckpointsResponse = z.infer<typeof exerciseCheckpointsResponseSchema>;
+
 export const feedResponseSchema = z.object({
   items: z.array(warehouseVideoSchema),
+  slides: z.array(feedSlideItemSchema).optional(),
+  exerciseCooldownVideos: z.number().int().nonnegative().optional(),
+  activeMode: learningModeSchema.optional(),
+  activeModeSource: learningModeSourceSchema.optional(),
+  focusMomentum: z.number().optional(),
+  focusScore: z.number().min(0).max(100).optional(),
+  focusZone: learningModeSchema.optional(),
+  focusLanguage: focusLanguageSchema.nullable().optional(),
+  availableFocusLanguages: z.array(focusLanguageSchema).optional(),
+  exerciseIntensity: z.number().min(0).max(1).optional(),
+  midVideoMuted: z.boolean().optional(),
+  featureFlags: rubFeatureFlagsSchema.optional(),
+  modeReasonVi: z.string().optional(),
   total: z.number().int().nonnegative(),
   nextCursor: z.number().int().nonnegative().nullable(),
   sort: sortModeSchema,
@@ -291,6 +547,9 @@ export const apiErrorSchema = z.object({
   }),
 });
 
+export const ssoModeSchema = z.enum(["off", "dual", "sso_required"]);
+export type SsoMode = z.infer<typeof ssoModeSchema>;
+
 export const authUserSchema = z.object({
   userId: z.string().min(1).max(64),
   displayName: z.string().min(1).max(120),
@@ -298,12 +557,40 @@ export const authUserSchema = z.object({
 });
 export type AuthUser = z.infer<typeof authUserSchema>;
 
+export const onlydictSessionSummarySchema = z.object({
+  authenticated: z.boolean(),
+  subjectId: z.string().nullable().default(null),
+  email: z.string().nullable().default(null),
+  name: z.string().nullable().default(null),
+  isLinked: z.boolean().default(false),
+  linkedCanonicalUserId: z.string().nullable().default(null),
+});
+export type OnlyDictSessionSummary = z.infer<typeof onlydictSessionSummarySchema>;
+
 export const authStatusResponseSchema = z.object({
   authRequired: z.boolean(),
   authenticated: z.boolean(),
   isLoopback: z.boolean().optional(),
   accountCount: z.number().int().nonnegative().optional(),
   user: authUserSchema.nullable().optional(),
+  authMethod: z
+    .enum(["cookie", "header", "onlydict_sso", "dual_same_subject", "loopback", "open", "none"])
+    .optional(),
+  ssoMode: ssoModeSchema.optional(),
+  onlydictPublicUrl: z.string().optional(),
+  conflict: z.boolean().optional(),
+  conflictMessageVi: z.string().nullable().optional(),
+  upstreamUnavailable: z.boolean().optional(),
+  canLink: z.boolean().optional(),
+  linkCsrfToken: z.string().nullable().optional(),
+  rubSession: z
+    .object({
+      userId: z.string(),
+      displayName: z.string(),
+    })
+    .nullable()
+    .optional(),
+  onlydictSession: onlydictSessionSummarySchema.nullable().optional(),
 });
 export type AuthStatusResponse = z.infer<typeof authStatusResponseSchema>;
 
@@ -311,6 +598,7 @@ export const authActionResponseSchema = z.object({
   ok: z.boolean(),
   authenticated: z.boolean(),
   user: authUserSchema.nullable().optional(),
+  mobileTicket: z.string().optional(),
 });
 export type AuthActionResponse = z.infer<typeof authActionResponseSchema>;
 
@@ -381,6 +669,9 @@ export const recoPhaseSchema = z.enum([
   "relief_needed",
   "mood_pivot",
   "focus_flow",
+  "hedonic_drift",
+  "study_aversion",
+  "confidence_boost",
 ]);
 export type RecoPhase = z.infer<typeof recoPhaseSchema>;
 
@@ -392,10 +683,123 @@ export const profileTastePrefsSchema = z.object({
   exploreAppetite: z.number().min(-1).max(1).default(0),
   energyLevel: z.number().min(-1).max(1).default(0),
   showBirthFunCard: z.boolean().default(true),
+  learningMode: learningModeSchema.default("balanced"),
+  learningModeNudgedAt: z.string().nullable().default(null),
 });
 export type ProfileTastePrefs = z.infer<typeof profileTastePrefsSchema>;
 
+export const profileTastePrefsPatchSchema = z.object({
+  learnVsFun: z.number().min(-1).max(1).optional(),
+  exploreAppetite: z.number().min(-1).max(1).optional(),
+  energyLevel: z.number().min(-1).max(1).optional(),
+  showBirthFunCard: z.boolean().optional(),
+  learningMode: learningModeSchema.optional(),
+  learningModeNudgedAt: z.string().nullable().optional(),
+});
+export type ProfileTastePrefsPatch = z.infer<typeof profileTastePrefsPatchSchema>;
+
 export const DEFAULT_PROFILE_TASTE_PREFS: ProfileTastePrefs = profileTastePrefsSchema.parse({});
+
+export const learningLanguageCodeSchema = z.enum(["en", "zh", "ja", "ko", "de", "fr", "es"]);
+export type LearningLanguageCode = z.infer<typeof learningLanguageCodeSchema>;
+
+export const skillFocusStateSchema = z.enum(["weak", "average", "strong", "skip"]);
+export type SkillFocusState = z.infer<typeof skillFocusStateSchema>;
+
+export const languageSkillMatrixSchema = z.object({
+  listening: skillFocusStateSchema.default("average"),
+  speaking: skillFocusStateSchema.default("average"),
+  reading: skillFocusStateSchema.default("average"),
+  writing: skillFocusStateSchema.default("average"),
+});
+export type LanguageSkillMatrix = z.infer<typeof languageSkillMatrixSchema>;
+
+export const DEFAULT_LANGUAGE_SKILLS: LanguageSkillMatrix = languageSkillMatrixSchema.parse({});
+
+export const userLearningLanguageProfileSchema = z.object({
+  code: learningLanguageCodeSchema,
+  cert: z.string().trim().min(1).max(32),
+  level: z.string().trim().min(1).max(32),
+  isPreferred: z.boolean().default(false),
+  skills: languageSkillMatrixSchema.default(DEFAULT_LANGUAGE_SKILLS),
+  notes: z.string().trim().max(300).default(""),
+});
+export type UserLearningLanguageProfile = z.infer<typeof userLearningLanguageProfileSchema>;
+
+export const onlydictReviewVocabItemSchema = z.object({
+  id: z.string(),
+  word: z.string(),
+  meaning: z.string().default(""),
+  language: z.string().default("en"),
+  status: z.enum(["unlearned", "unsure", "favorite", "learned"]).default("unlearned"),
+  reviewCount: z.number().int().nonnegative().default(0),
+  lastReviewedAt: z.string().nullable().default(null),
+  phonetic: z.string().nullable().default(null),
+  sentence: z.string().nullable().default(null),
+});
+export type OnlyDictReviewVocabItem = z.infer<typeof onlydictReviewVocabItemSchema>;
+
+export const onlydictExamRecordSchema = z.object({
+  id: z.string(),
+  skill: z.string(),
+  title: z.string(),
+  date: z.string(),
+  score: z.string().optional(),
+});
+export type OnlyDictExamRecord = z.infer<typeof onlydictExamRecordSchema>;
+
+export const onlydictSyncSummarySchema = z.object({
+  ssoMode: ssoModeSchema,
+  onlydictPublicUrl: z.string(),
+  linked: z.boolean(),
+  isTemporarySsoProfile: z.boolean().default(false),
+  canLinkNow: z.boolean().default(false),
+  linkCsrfToken: z.string().nullable().default(null),
+  onlydictSessionActive: z.boolean().default(false),
+  subjectId: z.string().nullable().default(null),
+  externalEmail: z.string().nullable().default(null),
+  externalName: z.string().nullable().default(null),
+  linkedAt: z.string().nullable().default(null),
+  tier: z.string().nullable().default(null),
+  tierLabel: z.string().nullable().default(null),
+  nativeLanguage: z.string().default("vi"),
+  preferredLanguage: z.string().default("en"),
+  learningLanguages: z.array(z.string()).default([]),
+  streakDays: z.number().int().nonnegative().default(0),
+  recentActivityCount: z.number().int().nonnegative().default(0),
+  vocabTotal: z.number().int().nonnegative().default(0),
+  vocabDueCount: z.number().int().nonnegative().default(0),
+  vocabByStatus: z.record(z.string(), z.number().int().nonnegative()).default({}),
+  lookupTotal: z.number().int().nonnegative().default(0),
+  lookupUniqueWords: z.number().int().nonnegative().default(0),
+  topReviewVocab: z.array(onlydictReviewVocabItemSchema).default([]),
+  examRecords: z.array(onlydictExamRecordSchema).default([]),
+  syncedAt: z.string().nullable().default(null),
+  syncError: z.string().nullable().default(null),
+  outboxPendingCount: z.number().int().nonnegative().default(0),
+});
+export type OnlyDictSyncSummary = z.infer<typeof onlydictSyncSummarySchema>;
+
+export const onlydictSyncActionResponseSchema = z.object({
+  ok: z.boolean(),
+  pulled: z.boolean(),
+  pushed: z.boolean().default(false),
+  pushError: z.string().nullable().default(null),
+  mergedLearningProfiles: z.array(userLearningLanguageProfileSchema).optional(),
+  summary: onlydictSyncSummarySchema,
+});
+export type OnlyDictSyncActionResponse = z.infer<typeof onlydictSyncActionResponseSchema>;
+
+export const onlydictLinkActionResponseSchema = z.object({
+  ok: z.boolean(),
+  canonicalUserId: z.string(),
+  subjectId: z.string(),
+  alreadyLinkedToSame: z.boolean().default(false),
+  synced: z.boolean().default(false),
+  syncError: z.string().nullable().default(null),
+  user: authUserSchema,
+});
+export type OnlyDictLinkActionResponse = z.infer<typeof onlydictLinkActionResponseSchema>;
 
 export const profileUpdateRequestSchema = z.object({
   displayName: z.string().trim().min(1).max(80).optional(),
@@ -408,7 +812,8 @@ export const profileUpdateRequestSchema = z.object({
     .optional(),
   gender: genderSchema.optional(),
   timezone: z.string().trim().min(1).max(64).optional(),
-  tastePrefs: profileTastePrefsSchema.partial().optional(),
+  tastePrefs: profileTastePrefsPatchSchema.optional(),
+  learningProfiles: z.array(userLearningLanguageProfileSchema).max(7).optional(),
 });
 export type ProfileUpdateRequest = z.infer<typeof profileUpdateRequestSchema>;
 
@@ -429,6 +834,9 @@ export const scoreBreakdownSchema = z.object({
   cognitiveTier: cognitiveTierSchema,
   slot: recoSlotTypeSchema,
   reason: z.string(),
+  learningScore: z.number().optional(),
+  lambdaEff: z.number().optional(),
+  archetype: videoArchetypeSchema.optional(),
 });
 
 export const profileAffinityItemSchema = z.object({
@@ -452,6 +860,7 @@ export const personalProfileResponseSchema = z.object({
     gender: genderSchema,
     timezone: z.string(),
     tastePrefs: profileTastePrefsSchema,
+    learningProfiles: z.array(userLearningLanguageProfileSchema).default([]),
     createdAt: z.string(),
     updatedAt: z.string(),
     watchedVideos: z.number().int().nonnegative(),
@@ -500,6 +909,23 @@ export const personalProfileResponseSchema = z.object({
         }),
       ),
       cooledCognitiveTiers: z.array(cognitiveTierSchema),
+      learningMode: learningModeSchema.optional(),
+      learningModeSource: learningModeSourceSchema.optional(),
+      focusMomentum: z.number().optional(),
+      focusScore: z.number().min(0).max(100).optional(),
+      focusZone: learningModeSchema.optional(),
+      focusLanguage: focusLanguageSchema.nullable().optional(),
+      exerciseIntensity: z.number().min(0).max(1).optional(),
+      softAnchorScore: z.number().nullable().optional(),
+      softAnchorWeight: z.number().optional(),
+      modeReasonVi: z.string().optional(),
+      scienceNoteVi: z.string().optional(),
+      hedonicStreak: z.number().int().nonnegative().optional(),
+      studyAversionSkips: z.number().int().nonnegative().optional(),
+      deepLearningStreak: z.number().int().nonnegative().optional(),
+      motivationBridgeCooldown: z.number().int().nonnegative().optional(),
+      confidenceBoostRemaining: z.number().int().nonnegative().optional(),
+      effectiveBandShift: z.number().optional(),
     }),
     sessionActive: z.boolean(),
     totalWarehouseVideos: z.number().int().nonnegative(),
@@ -615,6 +1041,7 @@ export const personalProfileResponseSchema = z.object({
       primaryTopicLabel: z.string().nullable(),
     }),
   ),
+  onlydictSync: onlydictSyncSummarySchema.nullable().optional(),
 });
 export type PersonalProfileResponse = z.infer<typeof personalProfileResponseSchema>;
 
@@ -644,6 +1071,20 @@ export const MEDIA_FORMAT_FILTER_LABELS: Record<MediaFormatFilter, string> = {
   video: "Video",
   photo: "Ảnh lướt",
   live_photo: "Ảnh Live",
+};
+
+export const LEARNING_MODE_LABELS: Record<LearningMode, string> = {
+  chill: "Thư giãn",
+  balanced: "Hòa hợp",
+  focus: "Tập trung",
+};
+
+export const VIDEO_ARCHETYPE_LABELS_VI: Record<VideoArchetype, string> = {
+  pure_study: "Học sâu",
+  stealth_learning: "Học lồng giải trí",
+  motivation_bridge: "Cầu nối động lực",
+  pure_relief: "Xả não nhanh",
+  micro_exercise: "Bài tập Cloze",
 };
 
 export const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
@@ -689,12 +1130,37 @@ export const systemVolumeUpdateSchema = z
   });
 export type SystemVolumeUpdate = z.infer<typeof systemVolumeUpdateSchema>;
 
+export const deleteAccountRequestSchema = z.object({
+  confirm: z.literal("DELETE"),
+});
+export type DeleteAccountRequest = z.infer<typeof deleteAccountRequestSchema>;
+
+export const deleteAccountResponseSchema = z.object({
+  ok: z.boolean(),
+  deleted: z.boolean(),
+  userId: z.string(),
+  deletedProfileRow: z.boolean(),
+  unlinkedOnlyDict: z.boolean(),
+  onlydictAccountUrl: z.string(),
+});
+export type DeleteAccountResponse = z.infer<typeof deleteAccountResponseSchema>;
+
 export const bootstrapResponseSchema = z.object({
   auth: authStatusResponseSchema,
   topics: topicsResponseSchema.optional(),
   interactions: userInteractionsStateSchema.optional(),
   subtitleSettings: subtitleSettingsSchema.optional(),
   playbackPreferences: playbackPreferencesSchema.optional(),
+  learningMode: learningModeSchema.optional(),
+  learningModeSource: learningModeSourceSchema.optional(),
+  focusScore: z.number().min(0).max(100).optional(),
+  focusZone: learningModeSchema.optional(),
+  focusLanguage: focusLanguageSchema.nullable().optional(),
+  availableFocusLanguages: z.array(focusLanguageSchema).optional(),
+  exerciseIntensity: z.number().min(0).max(1).optional(),
+  midVideoMuted: z.boolean().optional(),
+  featureFlags: rubFeatureFlagsSchema.optional(),
+  modeReasonVi: z.string().optional(),
   feed: feedResponseSchema.optional(),
 });
 export type BootstrapResponse = z.infer<typeof bootstrapResponseSchema>;

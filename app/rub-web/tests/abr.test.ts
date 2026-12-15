@@ -5,10 +5,16 @@ import { DatabaseSync } from "node:sqlite";
 import zlib from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  ABR_PROFILE_VERSION,
+  ABR_ULTRA_PROFILE_VERSION,
   AbrCacheManager,
   buildAbrCacheKey,
+  buildAbrCacheKeyForSource,
+  buildFfmpegAbrArgs,
   HLS_FILE_NAME_RE,
   isEligibleForAbr,
+  resolveAbrProfileVersion,
+  resolveAbrTiersForSource,
 } from "../server/abr.js";
 import { createServer } from "../server/server.js";
 import { WarehouseStore } from "../server/warehouse.js";
@@ -90,14 +96,133 @@ describe("HLS ABR eligibility & path security", () => {
     expect(HLS_FILE_NAME_RE.test("master.m3u8")).toBe(true);
     expect(HLS_FILE_NAME_RE.test("v540p.m3u8")).toBe(true);
     expect(HLS_FILE_NAME_RE.test("v1080p.m3u8")).toBe(true);
+    expect(HLS_FILE_NAME_RE.test("v1440p.m3u8")).toBe(true);
     expect(HLS_FILE_NAME_RE.test("v540p_seg_0000.ts")).toBe(true);
     expect(HLS_FILE_NAME_RE.test("v1080p_seg_0123.ts")).toBe(true);
+    expect(HLS_FILE_NAME_RE.test("v1440p_seg_0456.ts")).toBe(true);
 
     expect(HLS_FILE_NAME_RE.test("abr-meta.json")).toBe(false);
     expect(HLS_FILE_NAME_RE.test("../master.m3u8")).toBe(false);
     expect(HLS_FILE_NAME_RE.test("v540p_seg_0000.ts/..")).toBe(false);
     expect(HLS_FILE_NAME_RE.test("v720p.m3u8")).toBe(false);
     expect(HLS_FILE_NAME_RE.test("")).toBe(false);
+  });
+
+  it("selects 1/2/3-tier ABR ladders without upscaling and isolates v2 cache keys for >=1280p", () => {
+    expect(resolveAbrTiersForSource(540, 960)).toEqual(["540p"]);
+    expect(resolveAbrTiersForSource(1080, 1920)).toEqual(["540p", "1080p"]);
+    expect(resolveAbrTiersForSource(1440, 2560)).toEqual(["540p", "1080p", "1440p"]);
+    expect(resolveAbrTiersForSource(3840, 2160)).toEqual(["540p", "1080p", "1440p"]);
+
+    expect(resolveAbrProfileVersion({ width: 1080, height: 1920 })).toBe(ABR_PROFILE_VERSION);
+    expect(resolveAbrProfileVersion({ width: 1440, height: 2560 })).toBe(ABR_ULTRA_PROFILE_VERSION);
+
+    const args3 = buildFfmpegAbrArgs({
+      sourcePath: "/in.mp4",
+      outDir: "/out",
+      tiers: ["540p", "1080p", "1440p"],
+      hasAudio: true,
+      useMacHwDecode: true,
+      useMacHwEncode: true,
+    });
+    expect(args3[args3.indexOf("-filter_complex") + 1]).toContain("[0:v]split=3");
+    expect(args3[args3.indexOf("-var_stream_map") + 1]).toBe(
+      "v:0,a:0,name:540p v:1,a:1,name:1080p v:2,a:2,name:1440p",
+    );
+    expect(args3).toContain("-b:v:2");
+    expect(args3[args3.indexOf("-b:v:2") + 1]).toBe("5000k");
+  });
+
+  it("preserves v1 cache for <=1080p while upgrading >=1280p to v2 and cleaning superseded v1", async () => {
+    const cacheDir = makeTempDir("rub-abr-v2-");
+    const sha1080 = "aaaaaaaaaaaaaaaa1111111111111111aaaaaaaaaaaaaaaa1111111111111111";
+    const sha2k = "bbbbbbbbbbbbbbbb2222222222222222bbbbbbbbbbbbbbbb2222222222222222";
+    for (const sha of [sha1080, sha2k]) {
+      const legacyDir = path.join(cacheDir, buildAbrCacheKey(sha, ABR_PROFILE_VERSION));
+      fs.mkdirSync(legacyDir, { recursive: true });
+      fs.writeFileSync(path.join(legacyDir, "master.m3u8"), "#EXTM3U\n");
+      fs.writeFileSync(path.join(legacyDir, "v540p_seg_0000.ts"), Buffer.alloc(4096));
+    }
+
+    const manager = new AbrCacheManager({
+      cacheDir,
+      enabled: true,
+      maxBytes: 32 * 1024 * 1024,
+      transcodeFn: async (_job, tmpDir) => {
+        fs.writeFileSync(path.join(tmpDir, "master.m3u8"), "#EXTM3U\nv1440p.m3u8\n");
+        fs.writeFileSync(path.join(tmpDir, "v1440p.m3u8"), "#EXTM3U\n#EXT-X-ENDLIST\n");
+        return { tiers: ["540p", "1080p", "1440p"] };
+      },
+    });
+
+    expect(manager.hasReady(sha1080, { width: 1080, height: 1920 })).toBe(true);
+    expect(manager.hasReady(sha2k, { width: 1440, height: 2560 })).toBe(false);
+
+    manager.enqueue(
+      {
+        videoKey: "douyin:2k",
+        sha256: sha2k,
+        sourcePath: "/nonexistent/2k.mp4",
+        sizeBytes: 25 * 1024 * 1024,
+        durationSec: 40,
+        width: 1440,
+        height: 2560,
+        videoCodec: "hevc",
+        hasAudioStream: true,
+      },
+      "high",
+    );
+    await manager.waitForIdle();
+
+    expect(manager.hasReady(sha2k, { width: 1440, height: 2560 })).toBe(true);
+    expect(fs.existsSync(path.join(cacheDir, buildAbrCacheKey(sha2k, ABR_PROFILE_VERSION)))).toBe(
+      false,
+    );
+    expect(fs.existsSync(path.join(cacheDir, buildAbrCacheKey(sha1080, ABR_PROFILE_VERSION)))).toBe(
+      true,
+    );
+    await manager.close();
+  });
+
+  it("prunes orphaned and stale v1 entries on startup while refusing empty valid-key sets", async () => {
+    const cacheDir = makeTempDir("rub-abr-prune-");
+    const shaKeep1080 = "1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa";
+    const shaKeep2k = "2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb";
+    const shaOrphan = "3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc";
+
+    const dirs = [
+      buildAbrCacheKey(shaKeep1080, ABR_PROFILE_VERSION),
+      buildAbrCacheKey(shaKeep2k, ABR_PROFILE_VERSION), // stale v1 for a 2K video
+      buildAbrCacheKey(shaKeep2k, ABR_ULTRA_PROFILE_VERSION), // active v2 for the 2K video
+      buildAbrCacheKey(shaOrphan, ABR_PROFILE_VERSION), // deleted/pruned video
+    ];
+    for (const d of dirs) {
+      const full = path.join(cacheDir, d);
+      fs.mkdirSync(full, { recursive: true });
+      fs.writeFileSync(path.join(full, "master.m3u8"), "#EXTM3U\n");
+      fs.writeFileSync(path.join(full, "v540p_seg_0000.ts"), Buffer.alloc(8192));
+    }
+
+    const manager = new AbrCacheManager({ cacheDir, enabled: true, maxBytes: 32 * 1024 * 1024 });
+    expect(manager.getStats().entryCount).toBe(4);
+
+    // Safety guard: empty valid set never wipes cache
+    expect(manager.pruneStaleEntries(new Set())).toEqual({ removedCount: 0, freedBytes: 0 });
+    expect(manager.getStats().entryCount).toBe(4);
+
+    const valid = new Set([
+      buildAbrCacheKeyForSource(shaKeep1080, { width: 1080, height: 1920 }),
+      buildAbrCacheKeyForSource(shaKeep2k, { width: 1440, height: 2560 }),
+    ]);
+    const res = manager.pruneStaleEntries(valid);
+    expect(res.removedCount).toBe(2);
+    expect(res.freedBytes).toBeGreaterThanOrEqual(16384);
+    expect(manager.getStats().entryCount).toBe(2);
+    expect(fs.existsSync(path.join(cacheDir, dirs[0]!))).toBe(true);
+    expect(fs.existsSync(path.join(cacheDir, dirs[1]!))).toBe(false);
+    expect(fs.existsSync(path.join(cacheDir, dirs[2]!))).toBe(true);
+    expect(fs.existsSync(path.join(cacheDir, dirs[3]!))).toBe(false);
+    await manager.close();
   });
 });
 
@@ -271,7 +396,7 @@ describe("AbrCacheManager LRU budget & server HLS routes", () => {
       const feedBefore = await app.inject({ method: "GET", url: "/api/v1/feed?sort=newest" });
       expect(feedBefore.statusCode).toBe(200);
       const itemBefore = feedBefore.json().items[0];
-      expect(itemBefore.hlsUrl).toBe("/api/v1/media/douyin/heavy4k/hls/master.m3u8");
+      expect(itemBefore.hlsUrl).toBe(`/api/v1/media/douyin/heavy4k/hls/${sha.slice(0, 12)}/master.m3u8`);
       expect(itemBefore.hlsReady).toBe(false);
 
       // Requesting master.m3u8 before ready returns 202 encoding (non-blocking!)
@@ -292,6 +417,13 @@ describe("AbrCacheManager LRU budget & server HLS routes", () => {
       });
       expect(warmRes.statusCode).toBe(200);
       expect(warmRes.json().readyKeys).toEqual(["douyin:heavy4k"]);
+
+      const versioned = await app.inject({ method: "GET", url: itemBefore.hlsUrl! });
+      expect(versioned.statusCode).toBe(200);
+      const stale = await app.inject({
+        method: "GET", url: "/api/v1/media/douyin/heavy4k/hls/old/v540p_seg_0000.ts",
+      });
+      expect(stale.statusCode).toBe(404);
 
       // Now master.m3u8 and segment serve cleanly with immutable cache headers
       const masterReady = await app.inject({

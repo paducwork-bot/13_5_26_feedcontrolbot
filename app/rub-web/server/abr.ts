@@ -5,15 +5,24 @@ import os from "node:os";
 import path from "node:path";
 
 export const ABR_PROFILE_VERSION = "v1";
+export const ABR_ULTRA_PROFILE_VERSION = "v2";
+export const ABR_ULTRA_MIN_SHORT_SIDE = 1280; // >= 1280p (iPhone Pro Max / 2K / 4K) gets a 1440p ABR tier
 export const DEFAULT_ABR_CACHE_MAX_GB = 40;
 export const DEFAULT_ABR_SEGMENT_SEC = 2;
 export const ABR_MIN_SIZE_BYTES = 6 * 1024 * 1024; // >= 6 MiB benefits from segmented HLS ABR
-export const ABR_MIN_BITRATE_BPS = 2_000_000; // >= 2.0 Mbps benefits from adaptive 540p/1080p ladder
+export const ABR_MIN_BITRATE_BPS = 2_000_000; // >= 2.0 Mbps benefits from adaptive 540p/1080p/1440p ladder
 export const ABR_MAX_DIRECT_SHORT_SIDE = 1080; // > 1080p (2K/4K) always benefits from ABR
 const UNIVERSAL_DIRECT_CODECS = new Set(["h264", "avc1", "hevc", "h265", "hvc1"]);
 
+export type AbrTierName = "540p" | "1080p" | "1440p";
+
+export interface AbrSourceDimensions {
+  width?: number | null;
+  height?: number | null;
+}
+
 export const HLS_FILE_NAME_RE =
-  /^(?:master\.m3u8|v(?:540p|1080p)\.m3u8|v(?:540p|1080p)_seg_\d{4}\.ts)$/;
+  /^(?:master\.m3u8|v(?:540p|1080p|1440p)\.m3u8|v(?:540p|1080p|1440p)_seg_\d{4}\.ts)$/;
 
 export interface AbrEligibilityInput {
   sizeBytes: number | null;
@@ -50,13 +59,37 @@ export function isEligibleForAbr(input: AbrEligibilityInput): boolean {
   return false;
 }
 
-export function buildAbrCacheKey(sha256: string): string {
+export function resolveAbrTiersForSource(
+  width: number | null | undefined,
+  height: number | null | undefined,
+): AbrTierName[] {
+  const shortSide = width && height ? Math.min(width, height) : 1080;
+  if (shortSide <= 640) return ["540p"];
+  if (shortSide >= ABR_ULTRA_MIN_SHORT_SIDE) return ["540p", "1080p", "1440p"];
+  return ["540p", "1080p"];
+}
+
+export function resolveAbrProfileVersion(dims?: AbrSourceDimensions | null): string {
+  if (dims?.width && dims?.height && Math.min(dims.width, dims.height) >= ABR_ULTRA_MIN_SHORT_SIDE) {
+    return ABR_ULTRA_PROFILE_VERSION;
+  }
+  return ABR_PROFILE_VERSION;
+}
+
+export function buildAbrCacheKey(sha256: string, version: string = ABR_PROFILE_VERSION): string {
   const clean = sha256.trim().toLowerCase().replace(/[^a-f0-9]/g, "");
   const hash =
     clean.length >= 16
       ? clean.slice(0, 16)
       : crypto.createHash("sha256").update(sha256).digest("hex").slice(0, 16);
-  return `${hash}_${ABR_PROFILE_VERSION}`;
+  return `${hash}_${version}`;
+}
+
+export function buildAbrCacheKeyForSource(
+  sha256: string,
+  dims?: AbrSourceDimensions | null,
+): string {
+  return buildAbrCacheKey(sha256, resolveAbrProfileVersion(dims));
 }
 
 export function hlsContentType(filename: string): string {
@@ -168,124 +201,98 @@ async function probeHasAudioStream(ffprobeBin: string, filePath: string): Promis
   });
 }
 
-function buildFfmpegAbrArgs(options: {
+interface AbrTierProfile {
+  maxShortSide: number;
+  scaleFlags: "bilinear" | "bicubic";
+  h264Profile: "main" | "high";
+  bitrate: string;
+  maxrate: string;
+  bufsize: string;
+}
+
+const ABR_TIER_PROFILES: Record<AbrTierName, AbrTierProfile> = {
+  "540p": {
+    maxShortSide: 540,
+    scaleFlags: "bilinear",
+    h264Profile: "main",
+    bitrate: "900k",
+    maxrate: "1350k",
+    bufsize: "1800k",
+  },
+  "1080p": {
+    maxShortSide: 1080,
+    scaleFlags: "bicubic",
+    h264Profile: "high",
+    bitrate: "2400k",
+    maxrate: "3600k",
+    bufsize: "4800k",
+  },
+  "1440p": {
+    maxShortSide: 1440,
+    scaleFlags: "bicubic",
+    h264Profile: "high",
+    bitrate: "5000k",
+    maxrate: "7500k",
+    bufsize: "10000k",
+  },
+};
+
+function buildScaleExpr(profile: AbrTierProfile): string {
+  const n = profile.maxShortSide;
+  return `scale='if(gt(iw,ih),-2,min(${n},iw))':'if(gt(iw,ih),min(${n},ih),-2)':flags=${profile.scaleFlags}`;
+}
+
+export function buildFfmpegAbrArgs(options: {
   sourcePath: string;
   outDir: string;
-  includeHighTier: boolean;
+  tiers: readonly AbrTierName[];
   hasAudio: boolean;
   useMacHwDecode: boolean;
   useMacHwEncode: boolean;
 }): string[] {
-  const { sourcePath, outDir, includeHighTier, hasAudio, useMacHwDecode, useMacHwEncode } = options;
+  const { sourcePath, outDir, hasAudio, useMacHwDecode, useMacHwEncode } = options;
+  const tiers: readonly AbrTierName[] = options.tiers.length > 0 ? options.tiers : ["540p"];
   const args: string[] = ["-y", "-hide_banner", "-loglevel", "error"];
   if (useMacHwDecode) {
     args.push("-hwaccel", "videotoolbox");
   }
   args.push("-i", sourcePath);
 
-  if (includeHighTier) {
-    args.push(
-      "-filter_complex",
-      "[0:v]split=2[v0][v1];" +
-        "[v0]scale='if(gt(iw,ih),-2,min(540,iw))':'if(gt(iw,ih),min(540,ih),-2)':flags=bilinear[v540];" +
-        "[v1]scale='if(gt(iw,ih),-2,min(1080,iw))':'if(gt(iw,ih),min(1080,ih),-2)':flags=bicubic[v1080]",
-      "-map",
-      "[v540]",
+  if (tiers.length > 1) {
+    const splitLabels = tiers.map((_, idx) => `[v${idx}]`).join("");
+    const scaleChains = tiers.map(
+      (tier, idx) => `[v${idx}]${buildScaleExpr(ABR_TIER_PROFILES[tier])}[out_${tier}]`,
     );
-    if (hasAudio) args.push("-map", "0:a:0");
-    args.push("-map", "[v1080]");
-    if (hasAudio) args.push("-map", "0:a:0");
-
-    if (useMacHwEncode) {
-      args.push(
-        "-c:v:0",
-        "h264_videotoolbox",
-        "-profile:v:0",
-        "main",
-        "-b:v:0",
-        "900k",
-        "-maxrate:v:0",
-        "1350k",
-        "-bufsize:v:0",
-        "1800k",
-        "-c:v:1",
-        "h264_videotoolbox",
-        "-profile:v:1",
-        "high",
-        "-b:v:1",
-        "2400k",
-        "-maxrate:v:1",
-        "3600k",
-        "-bufsize:v:1",
-        "4800k",
-      );
-    } else {
-      args.push(
-        "-c:v:0",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-profile:v:0",
-        "main",
-        "-b:v:0",
-        "900k",
-        "-maxrate:v:0",
-        "1350k",
-        "-bufsize:v:0",
-        "1800k",
-        "-c:v:1",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-profile:v:1",
-        "high",
-        "-b:v:1",
-        "2400k",
-        "-maxrate:v:1",
-        "3600k",
-        "-bufsize:v:1",
-        "4800k",
-      );
+    args.push("-filter_complex", `[0:v]split=${tiers.length}${splitLabels};${scaleChains.join(";")}`);
+    for (const tier of tiers) {
+      args.push("-map", `[out_${tier}]`);
+      if (hasAudio) args.push("-map", "0:a:0");
     }
   } else {
     // Low-resolution source (<=640px short side): single 540p-capped tier, never upscales
-    args.push(
-      "-vf",
-      "scale='if(gt(iw,ih),-2,min(540,iw))':'if(gt(iw,ih),min(540,ih),-2)':flags=bilinear",
-      "-map",
-      "0:v:0",
-    );
+    const single = tiers[0]!;
+    args.push("-vf", buildScaleExpr(ABR_TIER_PROFILES[single]), "-map", "0:v:0");
     if (hasAudio) args.push("-map", "0:a:0");
-    if (useMacHwEncode) {
-      args.push(
-        "-c:v:0",
-        "h264_videotoolbox",
-        "-profile:v:0",
-        "main",
-        "-b:v:0",
-        "900k",
-        "-maxrate:v:0",
-        "1350k",
-        "-bufsize:v:0",
-        "1800k",
-      );
-    } else {
-      args.push(
-        "-c:v:0",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-profile:v:0",
-        "main",
-        "-b:v:0",
-        "900k",
-        "-maxrate:v:0",
-        "1350k",
-        "-bufsize:v:0",
-        "1800k",
-      );
-    }
   }
+
+  tiers.forEach((tier, idx) => {
+    const profile = ABR_TIER_PROFILES[tier];
+    if (useMacHwEncode) {
+      args.push(`-c:v:${idx}`, "h264_videotoolbox");
+    } else {
+      args.push(`-c:v:${idx}`, "libx264", `-preset:v:${idx}`, "veryfast");
+    }
+    args.push(
+      `-profile:v:${idx}`,
+      profile.h264Profile,
+      `-b:v:${idx}`,
+      profile.bitrate,
+      `-maxrate:v:${idx}`,
+      profile.maxrate,
+      `-bufsize:v:${idx}`,
+      profile.bufsize,
+    );
+  });
 
   args.push(
     "-pix_fmt",
@@ -298,13 +305,9 @@ function buildFfmpegAbrArgs(options: {
     args.push("-c:a", useMacHwEncode ? "aac_at" : "aac", "-b:a", "96k", "-ac", "2", "-ar", "44100");
   }
 
-  const varStreamMap = includeHighTier
-    ? hasAudio
-      ? "v:0,a:0,name:540p v:1,a:1,name:1080p"
-      : "v:0,name:540p v:1,name:1080p"
-    : hasAudio
-      ? "v:0,a:0,name:540p"
-      : "v:0,name:540p";
+  const varStreamMap = tiers
+    .map((tier, idx) => (hasAudio ? `v:${idx},a:${idx},name:${tier}` : `v:${idx},name:${tier}`))
+    .join(" ");
 
   args.push(
     "-f",
@@ -472,7 +475,9 @@ export class AbrCacheManager {
                 sha256: typeof parsed.sha256 === "string" ? parsed.sha256 : "",
                 tiers: Array.isArray(parsed.tiers)
                   ? parsed.tiers.filter((t): t is string => typeof t === "string")
-                  : ["540p", "1080p"],
+                  : ent.name.endsWith(`_${ABR_ULTRA_PROFILE_VERSION}`)
+                    ? ["540p", "1080p", "1440p"]
+                    : ["540p", "1080p"],
                 sizeBytes,
                 createdAtMs: typeof parsed.createdAtMs === "number" ? parsed.createdAtMs : stat.birthtimeMs,
                 lastAccessedMs: Math.max(
@@ -491,7 +496,9 @@ export class AbrCacheManager {
             cacheKey: ent.name,
             videoKey: "",
             sha256: "",
-            tiers: ["540p", "1080p"],
+            tiers: ent.name.endsWith(`_${ABR_ULTRA_PROFILE_VERSION}`)
+              ? ["540p", "1080p", "1440p"]
+              : ["540p", "1080p"],
             sizeBytes,
             createdAtMs: stat.birthtimeMs,
             lastAccessedMs: stat.mtimeMs,
@@ -506,24 +513,63 @@ export class AbrCacheManager {
     }
   }
 
-  hasReady(sha256: string | null | undefined): boolean {
+  private cacheKeyFor(sha256: string, dims?: AbrSourceDimensions | null): string {
+    return buildAbrCacheKeyForSource(sha256, dims);
+  }
+
+  /**
+   * Remove cached HLS directories that are not in ``validCacheKeys`` (orphans from pruned/deleted
+   * videos or superseded v1 profiles for >=1280p sources). Refuses to run when ``validCacheKeys``
+   * is empty so a transient empty catalog read can never wipe the cache.
+   */
+  pruneStaleEntries(validCacheKeys: ReadonlySet<string>): {
+    removedCount: number;
+    freedBytes: number;
+  } {
+    if (!this.enabled || this.closed || validCacheKeys.size === 0 || this.entries.size === 0) {
+      return { removedCount: 0, freedBytes: 0 };
+    }
+    const rootPrefix = this.cacheDir.endsWith(path.sep) ? this.cacheDir : this.cacheDir + path.sep;
+    let removedCount = 0;
+    let freedBytes = 0;
+    for (const [cacheKey, meta] of [...this.entries.entries()]) {
+      if (validCacheKeys.has(cacheKey)) continue;
+      if (this.inFlightKeys.has(cacheKey) || this.queuedKeys.has(cacheKey)) continue;
+      const victimDir = path.resolve(this.cacheDir, cacheKey);
+      if (!victimDir.startsWith(rootPrefix)) continue;
+      try {
+        fs.rmSync(victimDir, { recursive: true, force: true });
+      } catch {
+        continue;
+      }
+      this.entries.delete(cacheKey);
+      this.lastDiskTouchMs.delete(cacheKey);
+      this.usedBytes = Math.max(0, this.usedBytes - meta.sizeBytes);
+      removedCount += 1;
+      freedBytes += meta.sizeBytes;
+    }
+    return { removedCount, freedBytes };
+  }
+
+  hasReady(sha256: string | null | undefined, dims?: AbrSourceDimensions | null): boolean {
     if (!this.enabled || !sha256) return false;
-    const cacheKey = buildAbrCacheKey(sha256);
+    const cacheKey = this.cacheKeyFor(sha256, dims);
     return this.entries.has(cacheKey);
   }
 
-  isEncoding(sha256: string | null | undefined): boolean {
+  isEncoding(sha256: string | null | undefined, dims?: AbrSourceDimensions | null): boolean {
     if (!this.enabled || !sha256) return false;
-    const cacheKey = buildAbrCacheKey(sha256);
+    const cacheKey = this.cacheKeyFor(sha256, dims);
     return this.inFlightKeys.has(cacheKey) || this.queuedKeys.has(cacheKey);
   }
 
   resolveHlsFile(
     sha256: string | null | undefined,
     filename: string,
+    dims?: AbrSourceDimensions | null,
   ): { filePath: string; size: number; cacheKey: string } | null {
     if (!this.enabled || !sha256 || !HLS_FILE_NAME_RE.test(filename)) return null;
-    const cacheKey = buildAbrCacheKey(sha256);
+    const cacheKey = this.cacheKeyFor(sha256, dims);
     const meta = this.entries.get(cacheKey);
     if (!meta) return null;
 
@@ -567,7 +613,7 @@ export class AbrCacheManager {
       return false;
     }
 
-    const cacheKey = buildAbrCacheKey(job.sha256);
+    const cacheKey = this.cacheKeyFor(job.sha256, job);
     if (this.entries.has(cacheKey) || this.inFlightKeys.has(cacheKey)) {
       return false;
     }
@@ -585,7 +631,7 @@ export class AbrCacheManager {
     if (this.queuedKeys.has(cacheKey)) {
       if (priority === "high") {
         // Promote from background queue to high-priority front
-        const bgIdx = this.bgQueue.findIndex((item) => buildAbrCacheKey(item.sha256) === cacheKey);
+        const bgIdx = this.bgQueue.findIndex((item) => this.cacheKeyFor(item.sha256, item) === cacheKey);
         if (bgIdx >= 0) {
           const [promoted] = this.bgQueue.splice(bgIdx, 1);
           if (promoted) {
@@ -599,7 +645,7 @@ export class AbrCacheManager {
     if (priority === "high") {
       if (this.highQueue.length >= MAX_HIGH_QUEUE) {
         const dropped = this.highQueue.pop();
-        if (dropped) this.queuedKeys.delete(buildAbrCacheKey(dropped.sha256));
+        if (dropped) this.queuedKeys.delete(this.cacheKeyFor(dropped.sha256, dropped));
       }
       this.highQueue.push(job);
     } else {
@@ -667,7 +713,7 @@ export class AbrCacheManager {
       // Preserve last 10% for high-priority active requests
       while (this.bgQueue.length > 0) {
         const dropped = this.bgQueue.shift();
-        if (dropped) this.queuedKeys.delete(buildAbrCacheKey(dropped.sha256));
+        if (dropped) this.queuedKeys.delete(this.cacheKeyFor(dropped.sha256, dropped));
       }
       return null;
     }
@@ -678,7 +724,7 @@ export class AbrCacheManager {
     while (!this.closed) {
       const job = this.nextJob();
       if (!job) break;
-      const cacheKey = buildAbrCacheKey(job.sha256);
+      const cacheKey = this.cacheKeyFor(job.sha256, job);
       this.queuedKeys.delete(cacheKey);
       if (this.entries.has(cacheKey)) continue;
 
@@ -746,6 +792,18 @@ export class AbrCacheManager {
 
       this.entries.set(cacheKey, meta);
       this.usedBytes += meta.sizeBytes;
+      if (cacheKey.endsWith(`_${ABR_ULTRA_PROFILE_VERSION}`)) {
+        const legacyKey = buildAbrCacheKey(job.sha256, ABR_PROFILE_VERSION);
+        const legacyMeta = this.entries.get(legacyKey);
+        if (legacyMeta && !this.inFlightKeys.has(legacyKey)) {
+          this.entries.delete(legacyKey);
+          this.lastDiskTouchMs.delete(legacyKey);
+          this.usedBytes = Math.max(0, this.usedBytes - legacyMeta.sizeBytes);
+          await fs.promises
+            .rm(path.join(this.cacheDir, legacyKey), { recursive: true, force: true })
+            .catch(() => {});
+        }
+      }
       this.evictToBudget(cacheKey);
     } catch (err) {
       await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
@@ -754,8 +812,7 @@ export class AbrCacheManager {
   }
 
   private async runHardwareTranscode(job: AbrJobInput, tmpDir: string): Promise<string[]> {
-    const shortSide = job.width && job.height ? Math.min(job.width, job.height) : 1080;
-    const includeHighTier = shortSide > 640;
+    const tiers = resolveAbrTiersForSource(job.width, job.height);
     const hasAudio =
       job.hasAudioStream !== null
         ? job.hasAudioStream
@@ -772,7 +829,7 @@ export class AbrCacheManager {
     const primaryArgs = buildFfmpegAbrArgs({
       sourcePath: job.sourcePath,
       outDir: tmpDir,
-      includeHighTier,
+      tiers,
       hasAudio,
       useMacHwDecode: isMac,
       useMacHwEncode: isMac,
@@ -792,7 +849,7 @@ export class AbrCacheManager {
       const fallbackArgs = buildFfmpegAbrArgs({
         sourcePath: job.sourcePath,
         outDir: tmpDir,
-        includeHighTier,
+        tiers,
         hasAudio,
         useMacHwDecode: false,
         useMacHwEncode: true,
@@ -800,7 +857,7 @@ export class AbrCacheManager {
       await runFfmpegOnce(this.ffmpegBin, fallbackArgs, this.shutdownAbort.signal, registerChild);
     }
 
-    return includeHighTier ? ["540p", "1080p"] : ["540p"];
+    return [...tiers];
   }
 
   private evictToBudget(protectCacheKey?: string): void {

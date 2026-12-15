@@ -1,5 +1,17 @@
 import crypto from "node:crypto";
 import type { FastifyRequest } from "fastify";
+import type { SsoMode } from "../shared/contracts.js";
+import {
+  type ExtractedOnlyDictCookie,
+  type OnlyDictBearerSessionPayload,
+  type OnlyDictBridge,
+  type OnlyDictExternalIdentity,
+} from "./onlydict-bridge.js";
+import {
+  deriveUnlinkedOnlyDictUserId,
+  ONLYDICT_PROVIDER,
+  type RecoStore,
+} from "./reco-store.js";
 
 export const SESSION_COOKIE_NAME = "rub_session";
 export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
@@ -460,6 +472,260 @@ export function authenticateRequest(
     account: null,
     userId: null,
     method: "none",
+  };
+}
+
+export function parseSsoMode(raw: string | undefined): SsoMode {
+  const clean = (raw ?? "").trim().toLowerCase();
+  if (clean === "dual") return "dual";
+  if (clean === "sso_required" || clean === "required") return "sso_required";
+  return "off";
+}
+
+export interface DualAuthResolution {
+  authenticated: boolean;
+  authRequired: boolean;
+  isLoopback: boolean;
+  account: AuthAccountConfig | null;
+  userId: string | null;
+  method: "cookie" | "header" | "onlydict_sso" | "dual_same_subject" | "loopback" | "open" | "none";
+  statusCode: 200 | 401 | 409 | 503;
+  errorCode: "UNAUTHORIZED" | "AUTH_SUBJECT_CONFLICT" | "AUTH_UPSTREAM_UNAVAILABLE" | null;
+  errorMessage: string | null;
+  conflict: boolean;
+  upstreamUnavailable: boolean;
+  canLink: boolean;
+  rubAccount: AuthAccountConfig | null;
+  onlydictCookie: ExtractedOnlyDictCookie | null;
+  onlydictIdentity: OnlyDictExternalIdentity | null;
+  onlydictLinkedCanonicalUserId: string | null;
+  refreshedOnlyDictBearer: OnlyDictBearerSessionPayload | null;
+}
+
+export async function resolveDualAuthRequest(
+  req: FastifyRequest,
+  options: {
+    accounts: readonly AuthAccountConfig[];
+    ssoMode: SsoMode;
+    bypassLoopback: boolean;
+    onlydictBridge?: OnlyDictBridge | null;
+    recoStore?: RecoStore | null;
+    bypassSsoCache?: boolean;
+  },
+): Promise<DualAuthResolution> {
+  const { accounts, ssoMode, bypassLoopback, onlydictBridge, recoStore, bypassSsoCache } = options;
+  const isLoopback = isDirectLoopbackRequest(req);
+
+  // Legacy mode: 100% identical behavior when RUB_SSO_MODE=off
+  if (ssoMode === "off" || !onlydictBridge) {
+    const legacy = authenticateRequest(req, accounts, bypassLoopback);
+    return {
+      authenticated: legacy.authenticated,
+      authRequired: legacy.authRequired,
+      isLoopback: legacy.isLoopback,
+      account: legacy.account,
+      userId: legacy.userId,
+      method: legacy.method,
+      statusCode: legacy.authenticated ? 200 : 401,
+      errorCode: legacy.authenticated ? null : "UNAUTHORIZED",
+      errorMessage: legacy.authenticated ? null : "Vui lòng đăng nhập để truy cập kho video.",
+      conflict: false,
+      upstreamUnavailable: false,
+      canLink: false,
+      rubAccount: legacy.account,
+      onlydictCookie: null,
+      onlydictIdentity: null,
+      onlydictLinkedCanonicalUserId: null,
+      refreshedOnlyDictBearer: null,
+    };
+  }
+
+  // Contract 1.2: ssoMode in {dual, sso_required} forces authRequired = true and disables subjectless loopback bypass.
+  const rubMatches: Array<{ account: AuthAccountConfig; method: "header" | "cookie" }> = [];
+  if (ssoMode === "dual" && accounts.length > 0) {
+    const directHeader = String(req.headers["x-rub-token"] ?? "").trim();
+    if (directHeader) {
+      const matched = matchAccountByToken(directHeader, accounts);
+      if (matched) rubMatches.push({ account: matched, method: "header" });
+    }
+    const authHeader = String(req.headers.authorization ?? "").trim();
+    if (authHeader.toLowerCase().startsWith("bearer ")) {
+      const bearer = authHeader.slice(7).trim();
+      if (bearer) {
+        const matched = matchAccountByToken(bearer, accounts);
+        if (matched) rubMatches.push({ account: matched, method: "header" });
+      }
+    }
+    const cookies = parseCookieHeader(
+      typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
+    );
+    const cookieAccount = verifySessionCookieAgainstAccounts(
+      cookies[SESSION_COOKIE_NAME],
+      accounts,
+    );
+    if (cookieAccount) {
+      rubMatches.push({ account: cookieAccount, method: "cookie" });
+    }
+  }
+
+  const primaryRub = rubMatches[0] ?? null;
+  let onlydictCookie = onlydictBridge.extractAuthCredential(
+    typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
+  );
+
+  let onlydictIdentity: OnlyDictExternalIdentity | null = null;
+  let onlydictLinkedCanonicalUserId: string | null = null;
+  let onlydictCanonicalUserId: string | null = null;
+  let refreshedOnlyDictBearer: OnlyDictBearerSessionPayload | null = null;
+
+  if (onlydictCookie) {
+    const verifyRes = await onlydictBridge.verifySession(onlydictCookie, {
+      bypassCache: bypassSsoCache,
+    });
+    if (verifyRes.status === "unavailable") {
+      // Contract 1.3: Fail closed (503) for SSO-only AND mixed RUB+SSO requests when OnlyDict is unreachable on cache miss.
+      return {
+        authenticated: false,
+        authRequired: true,
+        isLoopback,
+        account: null,
+        userId: null,
+        method: "none",
+        statusCode: 503,
+        errorCode: "AUTH_UPSTREAM_UNAVAILABLE",
+        errorMessage:
+          "Máy chủ xác thực OnlyDict đang tạm gián đoạn. Hãy thử lại hoặc đăng xuất phiên OnlyDict để tiếp tục bằng Rub-Web.",
+        conflict: false,
+        upstreamUnavailable: true,
+        canLink: false,
+        rubAccount: primaryRub?.account ?? null,
+        onlydictCookie,
+        onlydictIdentity: null,
+        onlydictLinkedCanonicalUserId: null,
+        refreshedOnlyDictBearer: null,
+      };
+    }
+    if (verifyRes.status === "valid") {
+      onlydictIdentity = verifyRes.identity;
+      if (verifyRes.refreshedBearer) {
+        refreshedOnlyDictBearer = verifyRes.refreshedBearer;
+        onlydictCookie = {
+          ...onlydictCookie,
+          bearerToken: verifyRes.refreshedBearer.accessToken,
+          refreshToken: verifyRes.refreshedBearer.refreshToken,
+          bearerExpiresAtMs:
+            verifyRes.refreshedBearer.expiresAtSec !== undefined
+              ? verifyRes.refreshedBearer.expiresAtSec * 1000
+              : onlydictCookie.bearerExpiresAtMs,
+          clientOrigin: verifyRes.refreshedBearer.clientOrigin ?? onlydictCookie.clientOrigin,
+          cacheKey: crypto
+            .createHash("sha256")
+            .update(`bearer:${verifyRes.refreshedBearer.accessToken}`, "utf8")
+            .digest("hex"),
+        };
+      }
+      // Contract 1.3: Always resolve canonical_user_id LIVE from external_identity_links (never cached).
+      const link = recoStore?.findExternalLinkBySubject(
+        ONLYDICT_PROVIDER,
+        onlydictIdentity.subjectId,
+      );
+      onlydictLinkedCanonicalUserId = link?.canonicalUserId ?? null;
+      onlydictCanonicalUserId =
+        onlydictLinkedCanonicalUserId ?? deriveUnlinkedOnlyDictUserId(onlydictIdentity.subjectId);
+    }
+  }
+
+  // Contract 1.2: Collect ALL distinct canonical_user_ids across every valid credential.
+  const distinctSubjects = new Set<string>();
+  for (const m of rubMatches) {
+    distinctSubjects.add(m.account.userId);
+  }
+  if (onlydictCanonicalUserId) {
+    distinctSubjects.add(onlydictCanonicalUserId);
+  }
+
+  if (distinctSubjects.size >= 2) {
+    // Allow explicit linking when there is a single unambiguous RUB session + an unlinked OnlyDict session.
+    const rubUserIds = new Set(rubMatches.map((m) => m.account.userId));
+    const canLink =
+      rubUserIds.size === 1 &&
+      primaryRub !== null &&
+      onlydictIdentity !== null &&
+      onlydictLinkedCanonicalUserId === null;
+    const rubLabel = primaryRub?.account.displayName ?? "Rub-Web";
+    const odLabel = onlydictIdentity?.email ?? onlydictIdentity?.name ?? "OnlyDict";
+    return {
+      authenticated: false,
+      authRequired: true,
+      isLoopback,
+      account: null,
+      userId: null,
+      method: "none",
+      statusCode: 409,
+      errorCode: "AUTH_SUBJECT_CONFLICT",
+      errorMessage: canLink
+        ? `Phát hiện đồng thời phiên OnlyDict (${odLabel}) và hồ sơ Rub-Web (${rubLabel}). Hãy chọn liên kết để gộp phiên hoặc đăng xuất một trong hai.`
+        : "Phát hiện xung đột giữa hai tài khoản đăng nhập khác nhau. Vui lòng đăng xuất một phiên để tiếp tục.",
+      conflict: true,
+      upstreamUnavailable: false,
+      canLink,
+      rubAccount: primaryRub?.account ?? null,
+      onlydictCookie,
+      onlydictIdentity,
+      onlydictLinkedCanonicalUserId,
+      refreshedOnlyDictBearer,
+    };
+  }
+
+  if (distinctSubjects.size === 1) {
+    const resolvedUserId = Array.from(distinctSubjects)[0]!;
+    const hasRub = primaryRub !== null;
+    const hasSso = onlydictIdentity !== null;
+    const method: DualAuthResolution["method"] =
+      hasRub && hasSso
+        ? "dual_same_subject"
+        : hasSso
+          ? "onlydict_sso"
+          : (primaryRub?.method ?? "cookie");
+    return {
+      authenticated: true,
+      authRequired: true,
+      isLoopback,
+      account: primaryRub?.account ?? null,
+      userId: resolvedUserId,
+      method,
+      statusCode: 200,
+      errorCode: null,
+      errorMessage: null,
+      conflict: false,
+      upstreamUnavailable: false,
+      canLink: false,
+      rubAccount: primaryRub?.account ?? null,
+      onlydictCookie,
+      onlydictIdentity,
+      onlydictLinkedCanonicalUserId,
+      refreshedOnlyDictBearer,
+    };
+  }
+
+  return {
+    authenticated: false,
+    authRequired: true,
+    isLoopback,
+    account: null,
+    userId: null,
+    method: "none",
+    statusCode: 401,
+    errorCode: "UNAUTHORIZED",
+    errorMessage: "Vui lòng đăng nhập bằng OnlyDict hoặc mã truy cập để xem kho video.",
+    conflict: false,
+    upstreamUnavailable: false,
+    canLink: false,
+    rubAccount: null,
+    onlydictCookie,
+    onlydictIdentity: null,
+    onlydictLinkedCanonicalUserId: null,
+    refreshedOnlyDictBearer: null,
   };
 }
 

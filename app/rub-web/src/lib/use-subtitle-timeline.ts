@@ -29,6 +29,12 @@ const PREFETCH_STREAM_BATCH_SIZE = 8;
 const MAX_CONCURRENT_STREAMS_ACTIVE = 2;
 const MAX_CONCURRENT_STREAMS_PREFETCH = 1;
 const INDEX_FAILURE_COOLDOWN_MS = 12_000;
+const NONLATIN_ANY_RE =
+  /[\u0370-\u03ff\u0400-\u04ff\u0530-\u05ff\u0600-\u077f\u0900-\u0eff\u1000-\u10ff\u1200-\u137f\u1780-\u17ff\u3040-\u30ff\u3130-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
+
+function cueNeedsTransliteration(text: string): boolean {
+  return NONLATIN_ANY_RE.test(text);
+}
 
 function cacheTimelineEntry(key: string, entry: CachedTimelineEntry): void {
   if (timelineCache.has(key)) {
@@ -154,6 +160,7 @@ export function useSubtitleTimeline(params: {
 
   const inFlightIndicesRef = useRef<Set<number>>(new Set());
   const failedIndexUntilRef = useRef<Map<number, number>>(new Map());
+  const attemptedRmIndicesRef = useRef<Set<number>>(new Set());
   const activeStreamsRef = useRef<Map<AbortController, { priority: 1 | 2 | 3 }>>(new Map());
   const seekChunkControllerRef = useRef<AbortController | null>(null);
   const lastSeekFetchSecRef = useRef<number>(-1);
@@ -272,10 +279,16 @@ export function useSubtitleTimeline(params: {
       if (canonicalIndices.length === 0) return;
 
       const items: Array<{ index: number; text: string; needTransliteration: boolean }> = [];
+      const requestedRmIndices = new Set<number>();
       for (const idx of canonicalIndices) {
         const cue = cuesByIndexRef.current.get(idx);
         if (!cue || !cue.text.trim()) continue;
-        const needRm = wantPronunciation && !cue.sourceTransliteration?.trim();
+        const needRm =
+          wantPronunciation &&
+          !cue.sourceTransliteration?.trim() &&
+          cueNeedsTransliteration(cue.text) &&
+          !attemptedRmIndicesRef.current.has(idx);
+        if (needRm) requestedRmIndices.add(idx);
         items.push({
           index: idx,
           text: cue.text,
@@ -305,6 +318,9 @@ export function useSubtitleTimeline(params: {
         if (!orig) return;
         const nextTr = ev.translation?.trim();
         const nextRm = ev.transliteration?.trim();
+        if (requestedRmIndices.has(ev.index) && !nextRm) {
+          attemptedRmIndicesRef.current.add(ev.index);
+        }
         const updated: SubtitleCue = {
           ...orig,
           ...(wantTranslation && nextTr && !orig.translation ? { translation: nextTr } : {}),
@@ -385,7 +401,11 @@ export function useSubtitleTimeline(params: {
       const coolUntil = failedIndexUntilRef.current.get(canonicalIdx) ?? 0;
       if (now < coolUntil) return null;
       const missingTr = wantTranslation && !cue.translation?.trim();
-      const missingRm = wantPronunciation && !cue.sourceTransliteration?.trim();
+      const missingRm =
+        wantPronunciation &&
+        !cue.sourceTransliteration?.trim() &&
+        cueNeedsTransliteration(cue.text) &&
+        !attemptedRmIndicesRef.current.has(canonicalIdx);
       return missingTr || missingRm ? canonicalIdx : null;
     };
 
@@ -487,6 +507,7 @@ export function useSubtitleTimeline(params: {
 
   const retry = useCallback(() => {
     failedIndexUntilRef.current.clear();
+    attemptedRmIndicesRef.current.clear();
     setError("");
     setRetrySeq((n) => n + 1);
   }, []);
@@ -495,6 +516,7 @@ export function useSubtitleTimeline(params: {
   useEffect(() => {
     abortAllStreams();
     failedIndexUntilRef.current.clear();
+    attemptedRmIndicesRef.current.clear();
     inFlightAlignRef.current.clear();
     attemptedAlignCueIdsRef.current.clear();
     urgentListRangeRef.current = null;

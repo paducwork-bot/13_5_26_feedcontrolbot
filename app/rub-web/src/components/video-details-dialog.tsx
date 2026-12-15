@@ -21,9 +21,11 @@ import { formatCompactCount, formatPlaybackTime, platformName } from "../lib/for
 export function VideoDetailsDialog({
   video,
   onClose,
+  onOpenCreator,
 }: {
   video: WarehouseVideo;
   onClose: () => void;
+  onOpenCreator?: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [details, setDetails] = useState<VideoDetails | null>(null);
@@ -85,7 +87,19 @@ export function VideoDetailsDialog({
       <div className="notes-scroll">
         <div className="notes-content">
           <span className="eyebrow">
-            @{video.creator} · {platformName(video.platform)}
+            {onOpenCreator ? (
+              <button
+                type="button"
+                className="eyebrow-creator-btn"
+                onClick={onOpenCreator}
+                aria-label={`Mở hồ sơ kênh @${video.creator}`}
+              >
+                @{video.creator}
+              </button>
+            ) : (
+              `@${video.creator}`
+            )}{" "}
+            · {platformName(video.platform)}
             {video.primaryTopicLabel ? ` · ${video.primaryTopicLabel}` : ""}
           </span>
           <h3>{video.title}</h3>

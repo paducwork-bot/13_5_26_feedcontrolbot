@@ -100,9 +100,18 @@ export function formatSignedScore(score: number): string {
 export function getInitials(name: string): string {
   const cleaned = name.trim().replace(/^@+/, "");
   if (!cleaned) return "R";
-  const words = cleaned.split(/\s+/).filter(Boolean);
+  const withoutParens = cleaned.replace(/\s*[([][^)\]]*[)\]]/g, " ").trim();
+  const base = withoutParens || cleaned;
+  const words = base
+    .split(/\s+/)
+    .map((word) => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""))
+    .filter(Boolean);
   if (words.length >= 2) {
-    return `${words[0]![0] ?? ""}${words[words.length - 1]![0] ?? ""}`.toUpperCase();
+    const first = Array.from(words[0]!)[0] ?? "";
+    const last = Array.from(words[words.length - 1]!)[0] ?? "";
+    return `${first}${last}`.toUpperCase();
   }
-  return cleaned.slice(0, 2).toUpperCase();
+  const single = words[0] ?? cleaned.replace(/[^\p{L}\p{N}]+/gu, "");
+  if (!single) return "R";
+  return Array.from(single).slice(0, 2).join("").toUpperCase();
 }

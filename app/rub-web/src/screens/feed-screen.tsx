@@ -3,31 +3,47 @@ import {
   ChevronDown,
   ChevronUp,
   Compass,
-  FolderOpen,
   Home,
-  Search,
-  Shuffle,
   Sparkles,
   User,
   X,
 } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  type FeedDurationTier,
+  type FeedSlideItem,
+  type FocusLanguage,
+  type LearningMode,
+  type LearningModeSource,
   type MediaFormatFilter,
   type Platform,
-  SORT_LABELS,
+  type RubFeatureFlags,
   type SortMode,
   type TopicsResponse,
   type WarehouseVideo,
   type WatchExitDirection,
 } from "../../shared/contracts";
 import { useAuthSession } from "../components/auth-gate";
+import { ClozeExerciseCard } from "../components/cloze-exercise-card";
+import { CreatorAccountView } from "../components/creator-account-view";
+import { FeedHeader } from "../components/feed-header";
+import { FeedSidebar } from "../components/feed-sidebar";
 import { VideoCard } from "../components/video-card";
 import type { SlideNavigationTracker, WatchTelemetryPayload } from "../components/video-player";
+import {
+  buildSlidesFromFeedResponse,
+  createWatchEventId,
+  extractVideosFromSlides,
+  feedContinuation,
+  isExerciseCardExpired,
+  mapSlideIndexToVideoIndex,
+  mergeTailRerankSlides,
+  pruneBufferedExercisesAfterIndex,
+  pruneExpiredExercisesAfterIndex,
+  pruneMismatchedLanguageSlidesAfterIndex,
+  recordQuickSkipAndCheckAversion,
+} from "../lib/exercise-pruner";
 
-const CreatorAccountView = lazy(() =>
-  import("../components/creator-account-view").then((mod) => ({ default: mod.CreatorAccountView })),
-);
 const PersonalProfileView = lazy(() =>
   import("../components/personal-profile-view").then((mod) => ({ default: mod.PersonalProfileView })),
 );
@@ -42,15 +58,22 @@ import {
   realignFeedScroller,
   resolveFeedScrollIndex,
 } from "../lib/feed-scroller";
-import { getInitials, loadSavedKeys, persistSavedKeys, platformName } from "../lib/format";
-import { isSaveDataConnection, resolveSlidePreloadMode } from "../lib/preload";
+import { loadSavedKeys, persistSavedKeys } from "../lib/format";
+import {
+  findAdjacentVideoSlideIndices,
+  isSaveDataConnection,
+  resolveSlidePreloadMode,
+} from "../lib/preload";
 import { SubtitleSettingsProvider } from "../lib/subtitle-settings-context";
+import { useFeedScrollGate } from "../lib/use-feed-scroll-gate";
 import { usePlaybackPreferences } from "../lib/use-playback-preferences";
 import { useSystemVolume } from "../lib/use-system-volume";
 import {
   cancelUpcomingPrefetch,
   consumeInitialBootstrapFeed,
+  DEFAULT_LOOKAHEAD_VIDEOS,
   getInitialSessionId,
+  isVideoHlsReady,
   peekBootstrapData,
   registerVideosMeta,
   requestAbrWarmupForUpcoming,
@@ -58,10 +81,16 @@ import {
   scheduleUpcomingPrefetch,
   setActiveBufferHealth,
   setActiveMediaVideo,
+  subscribeActivePlaybackBucket,
+  subscribeHlsReady,
 } from "../lib/video-accelerator";
 
 type ViewMode = "feed" | "saved" | "profile";
 type FeedSourceMode = "feed" | "saved";
+
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "rub-web-sidebar-collapsed";
+const COMPACT_SIDEBAR_MEDIA = "(max-width: 1024px)";
+const MOBILE_LAYOUT_MEDIA = "(max-width: 650px)";
 
 interface ActiveCreatorTarget {
   id: string;
@@ -77,6 +106,7 @@ export function FeedScreen() {
   const [topic, setTopic] = useState<string | undefined>();
   const [platform, setPlatform] = useState<Platform | undefined>();
   const [mediaFormat, setMediaFormat] = useState<MediaFormatFilter | undefined>();
+  const [durationTier, setDurationTier] = useState<FeedDurationTier>("all");
   const [sort, setSort] = useState<SortMode>("recommended");
   const [seed, setSeed] = useState<number | null>(null);
   const [searchInput, setSearchInput] = useState("");
@@ -85,10 +115,163 @@ export function FeedScreen() {
   const initialBootRef = useRef(consumeInitialBootstrapFeed());
   const initialBoot = initialBootRef.current;
 
+  const [learningMode, setLearningMode] = useState<LearningMode>(
+    () =>
+      initialBoot?.feed?.activeMode ??
+      initialBoot?.learningMode ??
+      peekBootstrapData()?.feed?.activeMode ??
+      peekBootstrapData()?.learningMode ??
+      "balanced",
+  );
+  const [learningModeSource, setLearningModeSource] = useState<LearningModeSource>(
+    () =>
+      initialBoot?.feed?.activeModeSource ??
+      initialBoot?.learningModeSource ??
+      peekBootstrapData()?.feed?.activeModeSource ??
+      peekBootstrapData()?.learningModeSource ??
+      "auto",
+  );
+  const [modeReasonVi, setModeReasonVi] = useState<string>(
+    () =>
+      initialBoot?.feed?.modeReasonVi ??
+      initialBoot?.modeReasonVi ??
+      peekBootstrapData()?.feed?.modeReasonVi ??
+      peekBootstrapData()?.modeReasonVi ??
+      "",
+  );
+  const [focusScore, setFocusScore] = useState<number>(
+    () =>
+      initialBoot?.feed?.focusScore ??
+      initialBoot?.focusScore ??
+      peekBootstrapData()?.feed?.focusScore ??
+      peekBootstrapData()?.focusScore ??
+      50,
+  );
+  const [focusLanguage, setFocusLanguage] = useState<FocusLanguage | null>(
+    () =>
+      initialBoot?.feed?.focusLanguage ??
+      initialBoot?.focusLanguage ??
+      peekBootstrapData()?.feed?.focusLanguage ??
+      peekBootstrapData()?.focusLanguage ??
+      null,
+  );
+  const [availableFocusLanguages, setAvailableFocusLanguages] = useState<FocusLanguage[]>(
+    () =>
+      initialBoot?.feed?.availableFocusLanguages ??
+      initialBoot?.availableFocusLanguages ??
+      peekBootstrapData()?.feed?.availableFocusLanguages ??
+      peekBootstrapData()?.availableFocusLanguages ??
+      [],
+  );
+  const [exerciseIntensity, setExerciseIntensity] = useState<number>(
+    () =>
+      initialBoot?.feed?.exerciseIntensity ??
+      initialBoot?.exerciseIntensity ??
+      peekBootstrapData()?.feed?.exerciseIntensity ??
+      peekBootstrapData()?.exerciseIntensity ??
+      0.65,
+  );
+  const [midVideoMuted, setMidVideoMuted] = useState<boolean>(
+    () =>
+      initialBoot?.feed?.midVideoMuted ??
+      initialBoot?.midVideoMuted ??
+      peekBootstrapData()?.feed?.midVideoMuted ??
+      peekBootstrapData()?.midVideoMuted ??
+      false,
+  );
+  const [featureFlags, setFeatureFlags] = useState<RubFeatureFlags | undefined>(
+    () =>
+      initialBoot?.feed?.featureFlags ??
+      initialBoot?.featureFlags ??
+      peekBootstrapData()?.feed?.featureFlags ??
+      peekBootstrapData()?.featureFlags,
+  );
+  const focusLanguageRef = useRef<FocusLanguage | null>(focusLanguage);
+  focusLanguageRef.current = focusLanguage;
+  const learningModeRef = useRef<LearningMode>(learningMode);
+  learningModeRef.current = learningMode;
+  // Explicit user click-nudge triggers one immediate reload while AI keeps auto-shifting on subsequent slides
+  const [modeNudge, setModeNudge] = useState<{ mode: LearningMode; seq: number } | null>(null);
+  const pendingNudgeOverrideRef = useRef<LearningMode | undefined>(undefined);
+
+  const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      if (typeof window !== "undefined") {
+        return window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "1";
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return false;
+  });
+
+  const [isCompactSidebarViewport, setIsCompactSidebarViewport] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+    return window.matchMedia(COMPACT_SIDEBAR_MEDIA).matches;
+  });
+
+  const [sidebarDrawerOpen, setSidebarDrawerOpen] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia(COMPACT_SIDEBAR_MEDIA);
+    const syncViewport = () => {
+      const compact = media.matches;
+      setIsCompactSidebarViewport(compact);
+      if (!compact) {
+        setSidebarDrawerOpen(false);
+      }
+    };
+    syncViewport();
+    media.addEventListener("change", syncViewport);
+    return () => media.removeEventListener("change", syncViewport);
+  }, []);
+
+  const isSidebarCollapsed = isCompactSidebarViewport
+    ? !sidebarDrawerOpen
+    : desktopSidebarCollapsed;
+  const isSidebarOverlay = isCompactSidebarViewport && sidebarDrawerOpen;
+
+  const handleToggleSidebar = useCallback(() => {
+    if (isCompactSidebarViewport) {
+      setSidebarDrawerOpen((prev) => !prev);
+      return;
+    }
+    setDesktopSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // Ignore storage error
+      }
+      return next;
+    });
+  }, [isCompactSidebarViewport]);
+
+  const handleExpandSidebar = useCallback(() => {
+    if (isCompactSidebarViewport) {
+      setSidebarDrawerOpen(true);
+      return;
+    }
+    setDesktopSidebarCollapsed(false);
+    try {
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, "0");
+    } catch {
+      // Ignore storage error
+    }
+  }, [isCompactSidebarViewport]);
+
+  const handleCloseSidebarOverlay = useCallback(() => {
+    setSidebarDrawerOpen(false);
+  }, []);
+
   const [topicsData, setTopicsData] = useState<TopicsResponse | null>(
     () => initialBoot?.topics ?? peekBootstrapData()?.topics ?? null,
   );
-  const [items, setItems] = useState<WarehouseVideo[]>(() => initialBoot?.feed?.items ?? []);
+  const [slides, setSlides] = useState<FeedSlideItem[]>(() =>
+    initialBoot?.feed ? buildSlidesFromFeedResponse(initialBoot.feed) : [],
+  );
+  const items = useMemo(() => extractVideosFromSlides(slides), [slides]);
   const [totalCount, setTotalCount] = useState(() => initialBoot?.feed?.total ?? 0);
   const [active, setActive] = useState(0);
   const [nextCursor, setNextCursor] = useState<number | null>(
@@ -187,11 +370,14 @@ export function FeedScreen() {
   const [notice, setNotice] = useState("");
   const [settledActive, setSettledActive] = useState(0);
   const [readyKeys, setReadyKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const [activeBufferState, setActiveBufferState] = useState<{
-    key: string;
-    healthy: boolean;
-    buffering: boolean;
-  }>({ key: "", healthy: false, buffering: false });
+  const [playableKeys, setPlayableKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [scrollGateEpoch, setScrollGateEpoch] = useState(0);
+  const [activeBufferState, setActiveBufferState] = useState({
+    key: "",
+    healthy: false,
+    buffering: false,
+    primeNextHls: false,
+  });
   const feedColumnRef = useRef<HTMLElement>(null);
   const scroller = useRef<HTMLElement>(null);
   const scrollSyncRef = useRef(createFeedScrollSyncState());
@@ -203,11 +389,27 @@ export function FeedScreen() {
   const feedEpochRef = useRef(0);
   const activeRef = useRef(0);
   activeRef.current = active;
+  const slidesRef = useRef<FeedSlideItem[]>([]);
+  slidesRef.current = slides;
   const itemsRef = useRef<WarehouseVideo[]>([]);
   itemsRef.current = items;
+  const quickSkipTimesRef = useRef<number[]>([]);
+  const offeredLongQuizKeysRef = useRef<Set<string>>(new Set());
   const tailRefreshTimerRef = useRef<number | null>(null);
   const tailRefreshInFlightRef = useRef(false);
   const tailRefreshPendingRef = useRef(false);
+  const isScrollActiveRef = useRef(false);
+  const pendingSlideMutationsRef = useRef<Array<() => void>>([]);
+
+  const runOrDeferSlideMutation = useCallback((fn: () => void, epoch = feedEpochRef.current) => {
+    if (!isScrollActiveRef.current) {
+      if (feedEpochRef.current === epoch) fn();
+      return;
+    }
+    pendingSlideMutationsRef.current.push(() => {
+      if (feedEpochRef.current === epoch) fn();
+    });
+  }, []);
   const navTransitionRef = useRef<{
     fromIndex: number;
     toIndex: number;
@@ -239,12 +441,36 @@ export function FeedScreen() {
   );
 
   const saveData = useMemo(() => isSaveDataConnection(), []);
+  const [isTabHidden, setIsTabHidden] = useState<boolean>(
+    () => typeof document !== "undefined" && document.visibilityState === "hidden",
+  );
+  const [deferTailPrefetch, setDeferTailPrefetch] = useState(false);
+  const [activeBucketTick, setActiveBucketTick] = useState(0);
+  const [hlsReadyTick, setHlsReadyTick] = useState(0);
+  const deferTailTimerRef = useRef<number | null>(null);
   const likedSet = useMemo(() => new Set(likedKeys), [likedKeys]);
   const savedSet = useMemo(() => new Set(savedKeys), [savedKeys]);
   const detailsOpen = detailsVideo !== null;
   const isFeedPaused = viewMode === "profile" || activeCreator !== null;
-  const activeVideo = items[active];
-  const next1Video = items[active + 1];
+  const activeSlide = slides[active];
+  const activeVideo = activeSlide?.kind === "video" ? activeSlide.video : undefined;
+  useEffect(() => {
+    if (isTabHidden || isFeedPaused || viewMode !== "feed" || !activeVideo?.decisionId) return;
+    // Record only the visible active card. A watch can arrive first or recover a missed POST.
+    void api.recordImpression(activeVideo.decisionId, activeVideo.key, sessionIdRef.current)
+      .catch(() => {});
+  }, [activeVideo?.decisionId, activeVideo?.key, isFeedPaused, isTabHidden, viewMode]);
+
+  const activeVideoIdx = useMemo(() => mapSlideIndexToVideoIndex(slides, active), [active, slides]);
+  const adjacentVideoIndices = useMemo(
+    () => findAdjacentVideoSlideIndices(slides, active),
+    [active, slides],
+  );
+  const next1Slide =
+    adjacentVideoIndices.nextVideoIndex !== null
+      ? slides[adjacentVideoIndices.nextVideoIndex]
+      : undefined;
+  const next1Video = next1Slide?.kind === "video" ? next1Slide.video : undefined;
   const activeBufferHealthy = Boolean(
     activeVideo && activeBufferState.key === activeVideo.key && activeBufferState.healthy,
   );
@@ -255,16 +481,182 @@ export function FeedScreen() {
     activeVideo && activeVideo.mediaKind !== "video" && activeVideo.slides.length > 0,
   );
   const activeReady = Boolean(
-    activeBufferHealthy ||
+    activeSlide?.kind === "exercise" ||
+      activeBufferHealthy ||
       (activeIsSlidePost && activeVideo && readyKeys.has(activeVideo.key)),
   );
   const next1Ready = Boolean(next1Video && readyKeys.has(next1Video.key));
+  const next1Playable = Boolean(next1Video && playableKeys.has(next1Video.key));
+  const primeNextHls = Boolean(
+    !isFeedPaused &&
+      !isTabHidden &&
+      activeVideo &&
+      activeBufferState.key === activeVideo.key &&
+      activeBufferState.primeNextHls &&
+      next1Slide?.kind === "video" &&
+      next1Slide.video.mediaKind === "video" &&
+      isVideoHlsReady(next1Slide.video),
+  );
+
+  const pruneUpcomingExercises = useCallback(
+    (reasonNotice?: string, groupId?: string | null) => {
+      runOrDeferSlideMutation(() => {
+        setSlides((current) => {
+          const pruned = pruneBufferedExercisesAfterIndex(current, activeRef.current, { groupId });
+          return pruned.prunedCount > 0 ? pruned.slides : current;
+        });
+      });
+      if (reasonNotice) {
+        setNotice(reasonNotice);
+      }
+    },
+    [runOrDeferSlideMutation],
+  );
+
+  const purgeUpcomingMismatchedLanguage = useCallback((lang: FocusLanguage) => {
+    cancelUpcomingPrefetch();
+    setSlides((current) => {
+      const pruned = pruneMismatchedLanguageSlidesAfterIndex(current, activeRef.current, lang);
+      return pruned.prunedCount > 0 ? pruned.slides : current;
+    });
+  }, []);
+
+  const applyFocusMetaFromResponse = useCallback(
+    (meta: {
+      activeMode?: LearningMode;
+      activeModeSource?: LearningModeSource;
+      focusScore?: number;
+      focusZone?: LearningMode;
+      focusLanguage?: FocusLanguage | null;
+      availableFocusLanguages?: FocusLanguage[];
+      exerciseIntensity?: number;
+      midVideoMuted?: boolean;
+      featureFlags?: RubFeatureFlags;
+      modeReasonVi?: string;
+    }) => {
+      const resolvedZone = meta.focusZone ?? meta.activeMode;
+      if (resolvedZone) setLearningMode(resolvedZone);
+      if (meta.activeModeSource) setLearningModeSource(meta.activeModeSource);
+      if (typeof meta.focusScore === "number") setFocusScore(meta.focusScore);
+      if (meta.focusLanguage !== undefined) setFocusLanguage(meta.focusLanguage);
+      if (Array.isArray(meta.availableFocusLanguages)) {
+        setAvailableFocusLanguages(meta.availableFocusLanguages);
+      }
+      if (typeof meta.exerciseIntensity === "number") {
+        setExerciseIntensity(meta.exerciseIntensity);
+      }
+      if (typeof meta.midVideoMuted === "boolean") setMidVideoMuted(meta.midVideoMuted);
+      if (meta.featureFlags) setFeatureFlags(meta.featureFlags);
+      if (meta.modeReasonVi !== undefined) setModeReasonVi(meta.modeReasonVi);
+
+      const effectiveLang = meta.focusLanguage !== undefined ? meta.focusLanguage : focusLanguageRef.current;
+      if (resolvedZone === "focus" && effectiveLang) {
+        purgeUpcomingMismatchedLanguage(effectiveLang);
+      }
+    },
+    [purgeUpcomingMismatchedLanguage],
+  );
+
+  const handleLearningModeChange = useCallback(
+    (nextMode: LearningMode) => {
+      const presetScore = nextMode === "focus" ? 80 : nextMode === "chill" ? 15 : 50;
+      setLearningMode(nextMode);
+      setLearningModeSource("user_nudge");
+      setFocusScore(presetScore);
+      pendingNudgeOverrideRef.current = nextMode;
+      if (sort !== "recommended") {
+        setSeed(null);
+        setSort("recommended");
+      }
+      if (nextMode === "chill") {
+        pruneUpcomingExercises();
+      } else if (nextMode === "focus" && focusLanguageRef.current) {
+        purgeUpcomingMismatchedLanguage(focusLanguageRef.current);
+      }
+      setModeNudge((prev) => ({ mode: nextMode, seq: (prev?.seq ?? 0) + 1 }));
+      void api
+        .setFocusAnchor({ mode: nextMode })
+        .then((res) => {
+          applyFocusMetaFromResponse(res);
+        })
+        .catch(() => {
+          // Keep optimistic UI state; server persists on next profile sync
+        });
+    },
+    [applyFocusMetaFromResponse, pruneUpcomingExercises, purgeUpcomingMismatchedLanguage, sort],
+  );
+
+  const handleFocusScoreChange = useCallback(
+    (targetScore: number) => {
+      const clamped = Math.max(0, Math.min(100, Math.round(targetScore)));
+      setFocusScore(clamped);
+      setLearningModeSource("user_nudge");
+      if (sort !== "recommended") {
+        setSeed(null);
+        setSort("recommended");
+      }
+      if (clamped <= 27) {
+        pruneUpcomingExercises();
+      }
+      void api
+        .setFocusAnchor({ targetScore: clamped })
+        .then((res) => {
+          applyFocusMetaFromResponse(res);
+          if (res.focusZone === "focus" && res.focusLanguage) {
+            purgeUpcomingMismatchedLanguage(res.focusLanguage);
+          }
+          setModeNudge((prev) => ({ mode: res.focusZone, seq: (prev?.seq ?? 0) + 1 }));
+        })
+        .catch(() => {
+          // Keep optimistic slider position
+        });
+    },
+    [applyFocusMetaFromResponse, pruneUpcomingExercises, purgeUpcomingMismatchedLanguage, sort],
+  );
+
+  const handleResetFocusAnchor = useCallback(() => {
+    void api
+      .setFocusAnchor({ resetAnchor: true })
+      .then((res) => {
+        applyFocusMetaFromResponse(res);
+        setNotice("Đã trả thang Tập trung về chế độ AI tự động.");
+      })
+      .catch(() => {
+        // Ignore transient reset error
+      });
+  }, [applyFocusMetaFromResponse]);
+
+  const handleToggleMidVideoMute = useCallback(
+    (muted: boolean) => {
+      setMidVideoMuted(muted);
+      void api
+        .setFocusAnchor({ muteMidVideoForSession: muted })
+        .then((res) => {
+          applyFocusMetaFromResponse(res);
+          setNotice(muted ? "Đã tắt câu hỏi giữa video trong phiên này." : "Đã bật lại câu hỏi giữa video.");
+        })
+        .catch(() => {
+          // Ignore transient error
+        });
+    },
+    [applyFocusMetaFromResponse],
+  );
 
   const markVideoReady = useCallback((key: string) => {
     setReadyKeys((prev) => {
       if (prev.has(key)) return prev;
       const next = new Set(prev);
       next.add(key);
+      return next;
+    });
+  }, []);
+
+  const handleVideoPlayableChange = useCallback((key: string, playable: boolean) => {
+    setPlayableKeys((prev) => {
+      if (playable === prev.has(key)) return prev;
+      const next = new Set(prev);
+      if (playable) next.add(key);
+      else next.delete(key);
       return next;
     });
   }, []);
@@ -276,18 +668,77 @@ export function FeedScreen() {
       next.delete(key);
       return next;
     });
+    setPlayableKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
   }, []);
 
   const handleActiveBufferHealthChange = useCallback(
-    (videoKey: string, healthy: boolean, buffering: boolean) => {
+    (videoKey: string, healthy: boolean, buffering: boolean, primeNextHls: boolean) => {
       setActiveBufferState((prev) =>
-        prev.key === videoKey && prev.healthy === healthy && prev.buffering === buffering
+        prev.key === videoKey &&
+        prev.healthy === healthy &&
+        prev.buffering === buffering &&
+        prev.primeNextHls === primeNextHls
           ? prev
-          : { key: videoKey, healthy, buffering },
+          : { key: videoKey, healthy, buffering, primeNextHls },
       );
     },
     [],
   );
+
+  // Track tab visibility so background deep-buffering kicks in smoothly when switching tabs,
+  // briefly deferring +2..+5 while scheduleTailRerank refreshes recommendations on hide.
+  useEffect(() => {
+    const clearDefer = () => {
+      if (deferTailTimerRef.current !== null) {
+        window.clearTimeout(deferTailTimerRef.current);
+        deferTailTimerRef.current = null;
+      }
+    };
+    const onVisibilityChange = () => {
+      const hidden = document.visibilityState === "hidden";
+      setIsTabHidden(hidden);
+      clearDefer();
+      if (hidden && feedSource === "feed" && sort === "recommended") {
+        setDeferTailPrefetch(true);
+        deferTailTimerRef.current = window.setTimeout(() => {
+          deferTailTimerRef.current = null;
+          setDeferTailPrefetch(false);
+        }, 350);
+      } else {
+        setDeferTailPrefetch(false);
+        runOrDeferSlideMutation(() => {
+          setSlides((current) => {
+            const pruned = pruneExpiredExercisesAfterIndex(current, activeRef.current);
+            return pruned.prunedCount > 0 ? pruned.slides : current;
+          });
+        });
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearDefer();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [feedSource, runOrDeferSlideMutation, sort]);
+
+  // Nudge rolling 90s buffer window every 20s of long-video playback & whenever ABR finishes transcoding
+  useEffect(() => {
+    const unsubBucket = subscribeActivePlaybackBucket(() => {
+      setActiveBucketTick((n) => n + 1);
+    });
+    const unsubHls = subscribeHlsReady(() => {
+      setHlsReadyTick((n) => n + 1);
+    });
+    return () => {
+      unsubBucket();
+      unsubHls();
+    };
+  }, []);
 
   // Register video sizes with SW accelerator whenever feed items update
   useEffect(() => {
@@ -296,39 +747,56 @@ export function FeedScreen() {
     }
   }, [items]);
 
-  // Keep SW focused on the active video & ask server to warm HLS ABR for upcoming heavy slides
+  // Keep SW focused on the active video immediately (DOM/preload settle waits for scroll idle below)
   useEffect(() => {
     if (isFeedPaused) return;
     setActiveMediaVideo(activeVideo);
-    const settleTimer = window.setTimeout(() => {
-      setSettledActive(active);
-      requestAbrWarmupForUpcoming(itemsRef.current, active, saveData);
-    }, 90);
-    return () => {
-      window.clearTimeout(settleTimer);
-    };
-  }, [active, activeVideo?.key, isFeedPaused, saveData]);
+  }, [activeVideo, isFeedPaused]);
 
-  // Sequential preload waterfall: active (>=5s buffer) -> active+1 (<video preload="auto">) -> active+2..+4 head bytes in SW RAM
+  // Also warm server HLS ABR for the 5-video lookahead window when tab goes hidden
   useEffect(() => {
-    if (
-      viewMode !== "feed" ||
-      isFeedPaused ||
-      active !== settledActive ||
-      !activeReady ||
-      activeBuffering
-    ) {
+    if (!isTabHidden || viewMode !== "feed" || isFeedPaused || saveData) return;
+    requestAbrWarmupForUpcoming(items, activeVideoIdx, saveData);
+  }, [activeVideoIdx, isFeedPaused, isTabHidden, items, saveData, viewMode]);
+
+  // Progressive multi-wave buffering waterfall:
+  // - Foreground: active (>=5s healthy) -> active+1 DOM -> continuous waves across active & +1..+5 in SW RAM+Disk
+  // - Background (tab hidden): bypasses DOM decode gates (activeReady/next1Ready) so SW keeps deepening active + 5 upcoming videos!
+  useEffect(() => {
+    if (viewMode !== "feed" || isFeedPaused || saveData) {
+      setActiveBufferHealth(false);
+      cancelUpcomingPrefetch();
+      return;
+    }
+    if (isTabHidden) {
+      setActiveBufferHealth(true);
+      scheduleUpcomingPrefetch(items, activeVideoIdx, saveData, {
+        next1Ready,
+        isHidden: true,
+        deferTailBehindActivePlusOne: deferTailPrefetch,
+      });
+      return;
+    }
+    if (active !== settledActive || !activeReady || activeBuffering) {
       setActiveBufferHealth(false);
       cancelUpcomingPrefetch();
       return;
     }
     setActiveBufferHealth(true);
-    scheduleUpcomingPrefetch(items, active, saveData, { next1Ready });
+    scheduleUpcomingPrefetch(items, activeVideoIdx, saveData, {
+      next1Ready,
+      isHidden: false,
+    });
   }, [
     active,
+    activeBucketTick,
     activeBuffering,
     activeReady,
+    activeVideoIdx,
+    deferTailPrefetch,
+    hlsReadyTick,
     isFeedPaused,
+    isTabHidden,
     items,
     next1Ready,
     saveData,
@@ -336,11 +804,13 @@ export function FeedScreen() {
     viewMode,
   ]);
 
-  // Warm poster thumbnails & first carousel slide for the next 4 upcoming items ONLY after active video is healthy
+  // Warm poster thumbnails & first carousel slide for the next 5 upcoming items when active is healthy or tab is hidden
   useEffect(() => {
-    if (saveData || items.length === 0 || !activeReady || activeBuffering) return;
-    for (let offset = 1; offset <= 4; offset += 1) {
-      const upcoming = items[active + offset];
+    if (saveData || items.length === 0 || (!isTabHidden && (!activeReady || activeBuffering))) {
+      return;
+    }
+    for (let offset = 1; offset <= DEFAULT_LOOKAHEAD_VIDEOS; offset += 1) {
+      const upcoming = items[activeVideoIdx + offset];
       if (!upcoming) continue;
       const urls = [resolvePosterImageUrl(upcoming), upcoming.slides[0]?.imageUrl];
       for (const imgUrl of urls) {
@@ -351,7 +821,7 @@ export function FeedScreen() {
         img.src = imgUrl;
       }
     }
-  }, [active, activeBuffering, activeReady, items, saveData]);
+  }, [activeBuffering, activeReady, activeVideoIdx, isTabHidden, items, saveData]);
 
   // Debounce search input
   useEffect(() => {
@@ -414,6 +884,8 @@ export function FeedScreen() {
       !topic &&
       !platform &&
       !mediaFormat &&
+      durationTier === "all" &&
+      modeNudge === null &&
       sort === "recommended" &&
       !searchQuery &&
       reload === 0
@@ -423,6 +895,8 @@ export function FeedScreen() {
     }
     const controller = new AbortController();
     feedEpochRef.current += 1;
+    pendingSlideMutationsRef.current = [];
+    setBusy(false);
     if (tailRefreshTimerRef.current !== null) {
       window.clearTimeout(tailRefreshTimerRef.current);
       tailRefreshTimerRef.current = null;
@@ -431,10 +905,12 @@ export function FeedScreen() {
     setLoading(true);
     setError("");
     setLoadMoreFailed(false);
-    setItems([]);
+    setSlides([]);
     setActive(0);
     setSettledActive(0);
     setReadyKeys(new Set());
+    setPlayableKeys(new Set());
+    setScrollGateEpoch((v) => v + 1);
     setNextCursor(null);
     setDetailsVideo(null);
     visitedSlidesRef.current = new Set([0]);
@@ -452,7 +928,13 @@ export function FeedScreen() {
         .videosByKeys(savedKeys, controller.signal)
         .then((videos) => {
           if (!controller.signal.aborted) {
-            setItems(videos);
+            setSlides(
+              videos.map((video) => ({
+                kind: "video" as const,
+                id: `video:${video.key}`,
+                video,
+              })),
+            );
             setTotalCount(videos.length);
             setNextCursor(null);
           }
@@ -474,27 +956,35 @@ export function FeedScreen() {
     const requestSeed =
       sort === "random" ? (seed ?? Math.max(1, Math.floor(Math.random() * 2147483647))) : null;
 
+    const nudgeOverride = pendingNudgeOverrideRef.current;
+    pendingNudgeOverrideRef.current = undefined;
+
     api
       .feed(
         {
           topic,
           platform,
           format: mediaFormat,
+          durationTier: durationTier !== "all" ? durationTier : undefined,
+          learningMode: nudgeOverride,
+          focusLanguage: focusLanguageRef.current ?? undefined,
           q: searchQuery || undefined,
           sort,
           seed: requestSeed,
           sessionId: sessionIdRef.current,
           cursor: 0,
           limit: 12,
+          includeExercises: sort === "recommended",
         },
         controller.signal,
       )
       .then((feed) => {
         if (!controller.signal.aborted) {
-          setItems(feed.items);
+          setSlides(buildSlidesFromFeedResponse(feed));
           setTotalCount(feed.total);
           setNextCursor(feed.nextCursor);
           if (feed.seed !== null) setSeed(feed.seed);
+          applyFocusMetaFromResponse(feed);
         }
       })
       .catch((err) => {
@@ -511,7 +1001,7 @@ export function FeedScreen() {
 
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [feedSource, topic, platform, mediaFormat, sort, searchQuery, reload]);
+  }, [feedSource, topic, platform, mediaFormat, durationTier, modeNudge, sort, searchQuery, reload]);
 
   useEffect(() => {
     if (!notice) return;
@@ -538,12 +1028,20 @@ export function FeedScreen() {
         tailRefreshPendingRef.current = true;
         return;
       }
-      const currentItems = itemsRef.current;
-      const keepCount = Math.min(currentItems.length, activeRef.current + 2);
+      const currentSlides = slidesRef.current;
+      const upcomingExIdx = currentSlides.findIndex(
+        (s, idx) =>
+          idx >= activeRef.current &&
+          s.kind === "exercise" &&
+          (idx === activeRef.current || !isExerciseCardExpired(s.exercise)),
+      );
+      const keepCount = Math.min(
+        currentSlides.length,
+        Math.max(activeRef.current + 2, upcomingExIdx >= 0 ? upcomingExIdx + 1 : 0),
+      );
       if (keepCount <= 0) return;
-      const head = currentItems.slice(0, keepCount);
-      const excludeKeys = head.slice(-600).map((v) => v.key);
-      const recentKeys = head.slice(-6).map((v) => v.key);
+      const headSlides = currentSlides.slice(0, keepCount);
+      const headVideos = extractVideosFromSlides(headSlides);
 
       tailRefreshInFlightRef.current = true;
       tailRefreshPendingRef.current = false;
@@ -552,21 +1050,46 @@ export function FeedScreen() {
           topic,
           platform,
           format: mediaFormat,
+          durationTier: durationTier !== "all" ? durationTier : undefined,
+          focusLanguage: focusLanguageRef.current ?? undefined,
           q: searchQuery || undefined,
           limit: 12,
           sessionId: sessionIdRef.current,
-          excludeKeys,
-          recentKeys,
+          ...feedContinuation(headVideos),
+          // Avoid minting duplicate exercise instances when one is already queued ahead of active!
+          includeExercises: upcomingExIdx < 0,
         })
         .then((fresh) => {
           if (feedEpochRef.current !== scheduledEpoch) return;
-          setItems((latest) => {
-            const safeKeep = Math.min(latest.length, Math.max(keepCount, activeRef.current + 2));
-            const lockedHead = latest.slice(0, safeKeep);
-            const lockedSet = new Set(lockedHead.map((v) => v.key));
-            const nextTail = fresh.items.filter((v) => !lockedSet.has(v.key));
-            return [...lockedHead, ...nextTail];
-          });
+          // A fast swipe or a newly queued exercise can change the lock in flight.
+          // Discard that response instead of splicing a stale plan into another prefix.
+          const latestHead = slidesRef.current.slice(0, keepCount);
+          if (Math.min(slidesRef.current.length, activeRef.current + 2) > keepCount ||
+              latestHead.length !== keepCount ||
+              latestHead.some((slide, i) => slide.id !== headSlides[i]?.id) ||
+              slidesRef.current.slice(keepCount).some((slide) =>
+                slide.kind === "exercise" && !isExerciseCardExpired(slide.exercise))) {
+            tailRefreshPendingRef.current = true;
+            return;
+          }
+          const freshSlides = buildSlidesFromFeedResponse(fresh);
+          const strictLang =
+            (fresh.focusZone ?? fresh.activeMode) === "focus"
+              ? (fresh.focusLanguage ?? focusLanguageRef.current)
+              : null;
+          runOrDeferSlideMutation(() => {
+            setSlides((latest) =>
+              mergeTailRerankSlides(latest, freshSlides, activeRef.current, keepCount, Date.now(), {
+                strictFocusLanguage: strictLang,
+              }),
+            );
+          }, scheduledEpoch);
+          applyFocusMetaFromResponse(fresh);
+          if (deferTailTimerRef.current !== null) {
+            window.clearTimeout(deferTailTimerRef.current);
+            deferTailTimerRef.current = null;
+          }
+          setDeferTailPrefetch(false);
           setTotalCount(fresh.total);
           setNextCursor(fresh.nextCursor);
         })
@@ -581,7 +1104,35 @@ export function FeedScreen() {
           }
         });
     }, 90);
-  }, [feedSource, mediaFormat, platform, searchQuery, sort, topic]);
+  }, [applyFocusMetaFromResponse, durationTier, feedSource, mediaFormat, platform, searchQuery, sort, topic]);
+
+  const handleFocusLanguageChange = useCallback(
+    (nextLang: FocusLanguage) => {
+      if (focusLanguageRef.current === nextLang) return;
+      setFocusLanguage(nextLang);
+      focusLanguageRef.current = nextLang;
+      // End-to-end single-language purge: immediately drop upcoming mismatched slides & invalidate stale prefetch/rerank epochs,
+      // while keeping the currently active slide & vertical scroll stable!
+      feedEpochRef.current += 1;
+      pendingSlideMutationsRef.current = [];
+      purgeUpcomingMismatchedLanguage(nextLang);
+      setNotice(
+        nextLang === "zh"
+          ? "Đã chuyển ngôn ngữ học sang Tiếng Trung (ZH)."
+          : "Đã chuyển ngôn ngữ học sang Tiếng Anh (EN).",
+      );
+      void api
+        .setFocusAnchor({ focusLanguage: nextLang })
+        .then((res) => {
+          applyFocusMetaFromResponse(res);
+          scheduleTailRerank();
+        })
+        .catch(() => {
+          scheduleTailRerank();
+        });
+    },
+    [applyFocusMetaFromResponse, purgeUpcomingMismatchedLanguage, scheduleTailRerank],
+  );
 
   const toggleLike = useCallback(
     (videoKey: string) => {
@@ -592,7 +1143,6 @@ export function FeedScreen() {
         if (!nextLiked && exists) return current.filter((item) => item !== videoKey);
         return current;
       });
-      setNotice(nextLiked ? "Đã thích video." : "Đã bỏ thích video.");
       void api
         .toggleLike(videoKey, nextLiked, sessionIdRef.current)
         .then(() => {
@@ -635,11 +1185,14 @@ export function FeedScreen() {
   const handleWatchCommit = useCallback(
     (payload: WatchTelemetryPayload) => {
       const requestBody = {
+        eventId: createWatchEventId(payload.videoKey),
         videoKey: payload.videoKey,
+        decisionId: payload.decisionId,
         sessionId: sessionIdRef.current,
         watchSec: payload.watchSec,
         durationSec: payload.durationSec,
         maxProgress: payload.maxProgress,
+        coveredSec: payload.coveredSec,
         replays: payload.replays,
         signals: payload.signals,
       };
@@ -647,16 +1200,94 @@ export function FeedScreen() {
         api.sendWatchBeacon(requestBody);
         return;
       }
+
+      // Contract 4.3: Rapid-skip aversion prunes buffered exercises immediately!
+      const aversionCheck = recordQuickSkipAndCheckAversion(
+        quickSkipTimesRef.current,
+        payload.watchSec,
+      );
+      quickSkipTimesRef.current = aversionCheck.timestamps;
+      if (aversionCheck.aversionTriggered) {
+        pruneUpcomingExercises();
+      }
+
+      // Long-video (> 3 min) Cloze / 2-Slide Rapid Recall Pair: silently queue as the next slide(s)
+      // AFTER sustained watch (appears naturally like the next video when scrolling!).
+      if (
+        learningMode !== "chill" &&
+        exerciseIntensity >= 0.2 &&
+        payload.durationSec !== null &&
+        payload.durationSec !== undefined &&
+        payload.durationSec >= 180 &&
+        (payload.coveredSec ?? payload.watchSec) >= 45 &&
+        !offeredLongQuizKeysRef.current.has(payload.videoKey)
+      ) {
+        offeredLongQuizKeysRef.current.add(payload.videoKey);
+        const scheduledEpoch = feedEpochRef.current;
+        const desiredCount: 1 | 2 =
+          featureFlags?.recallPairEnabled !== false &&
+          focusScore >= 65 &&
+          exerciseIntensity >= 0.35
+            ? 2
+            : 1;
+        void api
+          .requestExerciseForVideo(payload.videoKey, desiredCount)
+          .then((res) => {
+            const cards =
+              res.exercises && res.exercises.length > 0
+                ? res.exercises
+                : res.exercise
+                  ? [res.exercise]
+                  : [];
+            if (feedEpochRef.current !== scheduledEpoch || cards.length === 0) return;
+            const exerciseSlides: FeedSlideItem[] = cards.map((card) => ({
+              kind: "exercise",
+              id: `exercise:${card.instanceId}`,
+              exercise: card,
+            }));
+            runOrDeferSlideMutation(() => {
+              setSlides((current) => {
+                const idxNow = activeRef.current;
+                const alreadyHasNear = current.some(
+                  (s, idx) => idx >= idxNow && idx <= idxNow + 2 && s.kind === "exercise",
+                );
+                if (alreadyHasNear) return current;
+                const insertAt = Math.min(current.length, idxNow + 1);
+                const next = [...current];
+                next.splice(insertAt, 0, ...exerciseSlides);
+                return next;
+              });
+            }, scheduledEpoch);
+          })
+          .catch(() => {
+            // Silently ignore if long video has no eligible recall cue
+          });
+      }
+
       void api
         .recordWatch(requestBody)
-        .then(() => {
+        .then((ack) => {
+          applyFocusMetaFromResponse({
+            focusScore: ack.focusScore,
+            focusZone: ack.focusZone,
+            focusLanguage: ack.focusLanguage,
+            exerciseIntensity: ack.exerciseIntensity,
+          });
           scheduleTailRerank();
         })
         .catch(() => {
           // Telemetry failure must never interrupt playback
         });
     },
-    [scheduleTailRerank],
+    [
+      applyFocusMetaFromResponse,
+      exerciseIntensity,
+      featureFlags?.recallPairEnabled,
+      focusScore,
+      learningMode,
+      pruneUpcomingExercises,
+      scheduleTailRerank,
+    ],
   );
 
   const openDetails = useCallback(
@@ -676,6 +1307,7 @@ export function FeedScreen() {
 
   const openCreatorFromVideo = useCallback(
     (video: WarehouseVideo) => {
+      setDetailsVideo(null);
       setActiveCreator({
         id: video.creatorId,
         displayName: video.creator,
@@ -728,6 +1360,8 @@ export function FeedScreen() {
 
   const loadMore = useCallback(async () => {
     if (feedSource !== "feed" || nextCursor === null || busy) return;
+    const epoch = feedEpochRef.current;
+    const lastDecision = itemsRef.current.at(-1)?.decisionId;
     setBusy(true);
     setLoadMoreFailed(false);
     try {
@@ -737,35 +1371,49 @@ export function FeedScreen() {
               topic,
               platform,
               format: mediaFormat,
+              durationTier: durationTier !== "all" ? durationTier : undefined,
+              focusLanguage: focusLanguageRef.current ?? undefined,
               q: searchQuery || undefined,
               limit: 12,
               sessionId: sessionIdRef.current,
-              excludeKeys: itemsRef.current.slice(-600).map((v) => v.key),
-              recentKeys: itemsRef.current.slice(-6).map((v) => v.key),
+              ...feedContinuation(itemsRef.current),
+              includeExercises: true,
             })
           : await api.feed({
               topic,
               platform,
               format: mediaFormat,
+              durationTier: durationTier !== "all" ? durationTier : undefined,
+              focusLanguage: focusLanguageRef.current ?? undefined,
               q: searchQuery || undefined,
               sort,
               seed,
               cursor: nextCursor,
               limit: 12,
             });
-      setItems((current) => {
-        const seen = new Set(current.map((item) => item.key));
-        const unique = page.items.filter((item) => !seen.has(item.key));
+      if (epoch !== feedEpochRef.current) return;
+      if (sort === "recommended" && lastDecision !== itemsRef.current.at(-1)?.decisionId) return;
+      applyFocusMetaFromResponse(page);
+      const incomingSlides = buildSlidesFromFeedResponse(page);
+      setSlides((current) => {
+        const seenVideos = new Set(extractVideosFromSlides(current).map((v) => v.key));
+        const seenIds = new Set(current.map((s) => s.id));
+        const unique = incomingSlides.filter((s) => {
+          if (seenIds.has(s.id)) return false;
+          if (s.kind === "video") return !seenVideos.has(s.video.key);
+          return true;
+        });
         return [...current, ...unique];
       });
       setNextCursor(page.nextCursor);
     } catch {
+      if (epoch !== feedEpochRef.current) return;
       setLoadMoreFailed(true);
       setNotice("Không tải thêm được video. Hãy thử lại.");
     } finally {
-      setBusy(false);
+      if (epoch === feedEpochRef.current) setBusy(false);
     }
-  }, [busy, feedSource, mediaFormat, nextCursor, platform, searchQuery, seed, sort, topic]);
+  }, [applyFocusMetaFromResponse, busy, durationTier, feedSource, mediaFormat, nextCursor, platform, searchQuery, seed, sort, topic]);
 
   // Prefetch next page early (within 5 slides of end) so lookahead preloader always has upcoming items
   useEffect(() => {
@@ -775,23 +1423,120 @@ export function FeedScreen() {
       nextCursor === null ||
       busy ||
       loadMoreFailed ||
-      items.length === 0
+      slides.length === 0
     ) {
       return;
     }
-    if (active >= items.length - 5) {
+    if (active >= slides.length - 5) {
       void loadMore();
     }
-  }, [active, busy, feedSource, items.length, loadMore, loadMoreFailed, nextCursor, viewMode]);
+  }, [active, busy, feedSource, loadMore, loadMoreFailed, nextCursor, slides.length, viewMode]);
 
-  const hasFeedScroller = !loading && !error && items.length > 0;
+  const hasFeedScroller = !loading && !error && slides.length > 0;
+  const hasMorePages = feedSource === "feed" && nextCursor !== null;
+
+  const slideDescriptors = useMemo(
+    () =>
+      slides.map((slide) =>
+        slide.kind === "exercise"
+          ? ({ kind: "exercise", id: slide.id } as const)
+          : ({ kind: "video", key: slide.video.key, id: slide.id } as const),
+      ),
+    [slides],
+  );
+
+  const activateSlideIndex = useCallback((nextIndex: number) => {
+    setActive((prev) => {
+      if (prev === nextIndex) return prev;
+      const wasAuto = pendingAutoNextRef.current;
+      pendingAutoNextRef.current = false;
+      const direction: WatchExitDirection =
+        nextIndex < prev ? "prev" : wasAuto ? "auto_next" : "next";
+      const wasVisitedBefore = visitedSlidesRef.current.has(nextIndex);
+      visitedSlidesRef.current.add(nextIndex);
+      navTransitionRef.current = {
+        fromIndex: prev,
+        toIndex: nextIndex,
+        direction,
+        wasVisitedBefore,
+      };
+      return nextIndex;
+    });
+  }, []);
+
+  const isScrollIndexSyncSuppressed = useCallback(
+    (nowMs: number) => nowMs < scrollSyncRef.current.suppressIndexSyncUntilMs,
+    [],
+  );
+
+  const moveRef = useRef<(delta: number, options?: { fromAutoNext?: boolean; queueIfBlocked?: boolean }) => void>(
+    () => {},
+  );
+
+  const handleDemandNextLoad = useCallback(() => {
+    requestAbrWarmupForUpcoming(itemsRef.current, activeVideoIdx, false);
+    if (
+      feedSource === "feed" &&
+      nextCursor !== null &&
+      !busy &&
+      (loadMoreFailed || activeRef.current >= slidesRef.current.length - 2)
+    ) {
+      void loadMore();
+    }
+  }, [activeVideoIdx, busy, feedSource, loadMore, loadMoreFailed, nextCursor]);
+
+  const handleAutoAdvanceReady = useCallback(() => {
+    moveRef.current(1, { fromAutoNext: pendingAutoNextRef.current });
+  }, []);
+
+  const scrollGate = useFeedScrollGate({
+    slides: slideDescriptors,
+    active,
+    playableKeys,
+    hasMorePages,
+    nextVideoIndex: adjacentVideoIndices.nextVideoIndex,
+    scrollerRef: scroller,
+    scrollerActive: hasFeedScroller,
+    resetKey: scrollGateEpoch,
+    isIndexSyncSuppressed: isScrollIndexSyncSuppressed,
+    onDemandNextLoad: handleDemandNextLoad,
+    onAutoAdvanceReady: handleAutoAdvanceReady,
+    onSettledIndex: activateSlideIndex,
+  });
+
+  isScrollActiveRef.current = scrollGate.isScrollActive;
+
+  // Defer expired-exercise pruning, queued tail/exercise slide updates, settledActive flip & ABR warmup
+  // until scroll deceleration stops so iOS WebKit's scroll-snap animation is never disrupted mid-flight.
+  useEffect(() => {
+    if (scrollGate.isScrollActive) return;
+    if (pendingSlideMutationsRef.current.length > 0) {
+      const queued = pendingSlideMutationsRef.current;
+      pendingSlideMutationsRef.current = [];
+      for (const mutate of queued) {
+        mutate();
+      }
+    }
+    if (isFeedPaused) return;
+    setSlides((current) => {
+      const pruned = pruneExpiredExercisesAfterIndex(current, active);
+      return pruned.prunedCount > 0 ? pruned.slides : current;
+    });
+    const settleTimer = window.setTimeout(() => {
+      setSettledActive(active);
+      requestAbrWarmupForUpcoming(itemsRef.current, activeVideoIdx, saveData);
+    }, 40);
+    return () => {
+      window.clearTimeout(settleTimer);
+    };
+  }, [active, activeVideoIdx, isFeedPaused, saveData, scrollGate.isScrollActive]);
 
   const getFeedFullscreenTarget = useCallback(() => feedColumnRef.current, []);
 
   // Exit feed fullscreen if opening Creator Account or Personal Profile overlays outside .feed-column
   useEffect(() => {
     if (!isFeedPaused) return;
-    if (feedColumnRef.current && document.fullscreenElement === feedColumnRef.current) {
+    if (document.fullscreenElement) {
       void document.exitFullscreen().catch(() => {});
     }
   }, [isFeedPaused]);
@@ -852,27 +1597,74 @@ export function FeedScreen() {
   }, [hasFeedScroller]);
 
   const move = useCallback(
-    (delta: number) => {
+    (delta: number, options?: { fromAutoNext?: boolean; queueIfBlocked?: boolean }) => {
       const element = scroller.current;
       if (!element || element.clientHeight <= 0) return;
+      if (delta > 0) {
+        if (scrollGate.gate.isNextGated) {
+          if (options?.fromAutoNext) {
+            pendingAutoNextRef.current = true;
+          }
+          scrollGate.triggerBlockedScrollDown({
+            queueAutoAdvance: Boolean(options?.fromAutoNext || options?.queueIfBlocked),
+          });
+          return;
+        }
+        if (!scrollGate.gate.canScrollDown) {
+          if (scrollGate.isScrollActive && scrollGate.gate.hasNextSlide) {
+            if (options?.fromAutoNext) {
+              pendingAutoNextRef.current = true;
+            }
+            scrollGate.queueAutoAdvance();
+          }
+          return;
+        }
+      } else if (delta < 0) {
+        pendingAutoNextRef.current = false;
+        scrollGate.clearQueuedAutoAdvance();
+      }
       clearFeedScrollSuppression(scrollSyncRef.current);
-      const target = Math.max(0, Math.min(items.length - 1, active + delta));
+      if (delta > 0 && options?.fromAutoNext) {
+        pendingAutoNextRef.current = true;
+      }
+      const maxTarget =
+        delta > 0 ? scrollGate.gate.maxScrollableIndex : Math.max(0, slides.length - 1);
+      const target = Math.max(0, Math.min(maxTarget, active + delta));
+      const slideHeight = element.getBoundingClientRect().height || element.clientHeight;
+      const targetTop = target * slideHeight;
+      if (target === active && Math.abs(element.scrollTop - targetTop) <= 1.5) {
+        return;
+      }
+      scrollGate.beginProgrammaticScroll();
       element.scrollTo({
-        top: target * element.clientHeight,
+        top: targetTop,
         behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
           ? "instant"
           : "smooth",
       });
     },
-    [active, items.length],
+    [
+      active,
+      scrollGate.beginProgrammaticScroll,
+      scrollGate.clearQueuedAutoAdvance,
+      scrollGate.gate.canScrollDown,
+      scrollGate.gate.hasNextSlide,
+      scrollGate.gate.isNextGated,
+      scrollGate.gate.maxScrollableIndex,
+      scrollGate.isScrollActive,
+      scrollGate.queueAutoAdvance,
+      scrollGate.triggerBlockedScrollDown,
+      slides.length,
+    ],
   );
+  moveRef.current = move;
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (
         detailsOpen ||
         isFeedPaused ||
-        document.querySelector(".od-settings-backdrop") !== null ||
+        document.querySelector(".od-settings-backdrop, .mobile-sheet-backdrop, .mid-video-check-overlay") !== null ||
         (event.target as HTMLElement | null)?.closest(
           'input, textarea, select, [contenteditable="true"], [role="slider"], dialog, [role="dialog"]',
         )
@@ -897,6 +1689,40 @@ export function FeedScreen() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeVideo, detailsOpen, isFeedPaused, move, openDetails, toggleLike, toggleSave]);
 
+  useEffect(() => {
+    const onSidebarKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && isSidebarOverlay) {
+        event.preventDefault();
+        setSidebarDrawerOpen(false);
+        return;
+      }
+      if (
+        event.key !== "[" ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        detailsOpen ||
+        document.querySelector(".od-settings-backdrop, .mobile-sheet-backdrop") !== null ||
+        (event.target as HTMLElement | null)?.closest(
+          'input, textarea, select, [contenteditable="true"], [role="slider"], dialog, [role="dialog"]',
+        )
+      ) {
+        return;
+      }
+      if (
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia(MOBILE_LAYOUT_MEDIA).matches
+      ) {
+        return;
+      }
+      event.preventDefault();
+      handleToggleSidebar();
+    };
+    window.addEventListener("keydown", onSidebarKeyDown);
+    return () => window.removeEventListener("keydown", onSidebarKeyDown);
+  }, [detailsOpen, handleToggleSidebar, isSidebarOverlay]);
+
   const openSavedView = () => {
     setActiveCreator(null);
     setFeedSource("saved");
@@ -912,7 +1738,38 @@ export function FeedScreen() {
     setActiveCreator(null);
     setFeedSource("feed");
     setViewMode("feed");
+    setDurationTier("all");
     setTopic(nextTopic);
+    if (!nextTopic && sort === "random") {
+      setSeed(null);
+      setSort("recommended");
+    }
+  };
+
+  const resetHomeFilters = () => {
+    setActiveCreator(null);
+    setFeedSource("feed");
+    setViewMode("feed");
+    setTopic(undefined);
+    setPlatform(undefined);
+    setMediaFormat(undefined);
+    setDurationTier("all");
+    setSearchInput("");
+    setSearchQuery("");
+    if (sort === "random") {
+      setSeed(null);
+      setSort("recommended");
+    }
+  };
+
+  const openLongListeningView = () => {
+    setActiveCreator(null);
+    setFeedSource("feed");
+    setViewMode("feed");
+    setTopic(undefined);
+    setMediaFormat(undefined);
+    setDurationTier("long");
+    setSort("recommended");
   };
 
   const handleSortChange = (nextSort: SortMode) => {
@@ -927,199 +1784,48 @@ export function FeedScreen() {
     }
   };
 
-  const headerTopics = useMemo(() => {
-    const all = topicsData?.topics ?? [];
-    return all.filter((entry) => entry.kind !== "unclassified").slice(0, 5);
-  }, [topicsData]);
-
-  const sidebarTopics = useMemo(() => topicsData?.topics ?? [], [topicsData]);
-
   return (
     <SubtitleSettingsProvider userId={user?.userId}>
-      <div className="app-shell">
-      <aside className="sidebar" aria-label="Điều hướng kho video">
-        <a
-          href="/"
-          className="brand"
-          aria-label="Rub trang chủ"
-          onClick={(event) => {
-            event.preventDefault();
-            setActiveCreator(null);
-            setFeedSource("feed");
-            setViewMode("feed");
-            setTopic(undefined);
-            setPlatform(undefined);
-            setMediaFormat(undefined);
-            setSearchInput("");
-            setSearchQuery("");
-          }}
-        >
-          <span className="brand-icon">r/</span>
-          <span>rub</span>
-        </a>
-
-        <div className="sidebar-scroll">
-          <nav className="desktop-nav">
-            <button
-              type="button"
-              className={`nav-item ${viewMode === "feed" && !topic ? "selected" : ""}`}
-              onClick={() => selectTopic(undefined)}
-            >
-              <Home size={19} />
-              <span>Dành cho bạn</span>
-              {topicsData && <span className="nav-count">{topicsData.totalVideos}</span>}
-            </button>
-
-            <button
-              type="button"
-              className={`nav-item ${viewMode === "profile" ? "selected" : ""}`}
-              onClick={openProfileView}
-            >
-              <User size={19} />
-              <span>Hồ sơ & AI</span>
-              {user && <span className="nav-count">@{user.userId}</span>}
-            </button>
-
-            <button
-              type="button"
-              className={`nav-item ${viewMode === "saved" ? "selected" : ""}`}
-              onClick={openSavedView}
-            >
-              <Bookmark size={19} />
-              <span>Đã lưu</span>
-              <span className="nav-count">{savedKeys.length}</span>
-            </button>
-
-            <button
-              type="button"
-              className={`nav-item ${viewMode === "feed" && sort === "random" ? "selected" : ""}`}
-              onClick={() => {
-                setActiveCreator(null);
-                setFeedSource("feed");
-                setViewMode("feed");
-                handleSortChange("random");
-              }}
-            >
-              <Shuffle size={19} />
-              <span>Lướt ngẫu nhiên</span>
-            </button>
-          </nav>
-
-          {topicsData && topicsData.platforms.length > 0 && (
-            <>
-              <div className="sidebar-section-label">Nền tảng gốc</div>
-              <div className="platform-filter-grid">
-                <button
-                  type="button"
-                  className={`platform-chip ${!platform ? "active" : ""}`}
-                  onClick={() => {
-                    setActiveCreator(null);
-                    setFeedSource("feed");
-                    setViewMode("feed");
-                    setPlatform(undefined);
-                  }}
-                >
-                  Tất cả
-                </button>
-                {topicsData.platforms.map((entry) => (
-                  <button
-                    key={entry.platform}
-                    type="button"
-                    className={`platform-chip ${platform === entry.platform ? "active" : ""}`}
-                    onClick={() => {
-                      setActiveCreator(null);
-                      setFeedSource("feed");
-                      setViewMode("feed");
-                      setPlatform(platform === entry.platform ? undefined : entry.platform);
-                    }}
-                  >
-                    {platformName(entry.platform)} ({entry.count})
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
-
-          {topicsData && topicsData.formats.length > 1 && (
-            <>
-              <div className="sidebar-section-label">Định dạng bài đăng</div>
-              <div className="platform-filter-grid">
-                <button
-                  type="button"
-                  className={`platform-chip ${!mediaFormat ? "active" : ""}`}
-                  onClick={() => {
-                    setActiveCreator(null);
-                    setFeedSource("feed");
-                    setViewMode("feed");
-                    setMediaFormat(undefined);
-                  }}
-                >
-                  Tất cả
-                </button>
-                {topicsData.formats.map((entry) => (
-                  <button
-                    key={entry.format}
-                    type="button"
-                    className={`platform-chip ${mediaFormat === entry.format ? "active" : ""}`}
-                    onClick={() => {
-                      setActiveCreator(null);
-                      setFeedSource("feed");
-                      setViewMode("feed");
-                      setMediaFormat(mediaFormat === entry.format ? undefined : entry.format);
-                    }}
-                  >
-                    {entry.label} ({entry.count})
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
-
-          {sidebarTopics.length > 0 && (
-            <>
-              <div className="sidebar-section-label">Chủ đề trong kho</div>
-              <nav className="desktop-nav">
-                {sidebarTopics.map((entry) => (
-                  <button
-                    key={entry.id}
-                    type="button"
-                    className={`nav-item ${viewMode === "feed" && topic === entry.id ? "selected" : ""}`}
-                    onClick={() => selectTopic(entry.id)}
-                  >
-                    {entry.kind === "topic" ? (
-                      <Sparkles size={16} />
-                    ) : entry.kind === "unclassified" ? (
-                      <FolderOpen size={16} />
-                    ) : (
-                      <Compass size={16} />
-                    )}
-                    <span>{entry.label}</span>
-                    <span className="nav-count">{entry.count}</span>
-                  </button>
-                ))}
-              </nav>
-            </>
-          )}
-        </div>
-
-        <div className="sidebar-footer">
-          {user && (
-            <button
-              type="button"
-              className="sidebar-account-pill"
-              onClick={openProfileView}
-              aria-label={`Mở hồ sơ ${user.displayName}`}
-            >
-              <span className="sidebar-account-avatar">{getInitials(user.displayName)}</span>
-              <span className="sidebar-account-meta">
-                <strong>{user.displayName}</strong>
-                <em>@{user.userId} · Xem AI gu</em>
-              </span>
-            </button>
-          )}
-          <span>rub.mexxai.com · {topicsData ? `${topicsData.totalVideos} video` : "Đang kết nối"}</span>
-        </div>
-      </aside>
+      <div className={`app-shell${isSidebarCollapsed ? " sidebar-collapsed" : ""}`}>
+      <FeedSidebar
+        collapsed={isSidebarCollapsed}
+        isOverlay={isSidebarOverlay}
+        onToggleCollapsed={handleToggleSidebar}
+        onExpandSidebar={handleExpandSidebar}
+        onCloseOverlay={handleCloseSidebarOverlay}
+        viewMode={viewMode}
+        topic={topic}
+        platform={platform}
+        mediaFormat={mediaFormat}
+        durationTier={durationTier}
+        sort={sort}
+        topicsData={topicsData}
+        savedCount={savedKeys.length}
+        user={user}
+        onResetHome={resetHomeFilters}
+        onSelectTopic={selectTopic}
+        onOpenLongListening={openLongListeningView}
+        onOpenProfile={openProfileView}
+        onOpenSaved={openSavedView}
+        onSelectRandom={() => {
+          setActiveCreator(null);
+          setFeedSource("feed");
+          setViewMode("feed");
+          handleSortChange("random");
+        }}
+        onSelectPlatform={(nextPlatform) => {
+          setActiveCreator(null);
+          setFeedSource("feed");
+          setViewMode("feed");
+          setPlatform(nextPlatform);
+        }}
+        onSelectMediaFormat={(nextFormat) => {
+          setActiveCreator(null);
+          setFeedSource("feed");
+          setViewMode("feed");
+          setMediaFormat(nextFormat);
+        }}
+      />
 
       <main className="main-area">
         {viewMode === "profile" && (
@@ -1138,97 +1844,36 @@ export function FeedScreen() {
           </Suspense>
         )}
 
-        <header className="feed-header" hidden={viewMode === "profile"}>
-          <fieldset className="topic-tabs" aria-label="Chủ đề nhanh">
-            <button
-              type="button"
-              aria-pressed={viewMode === "feed" && !topic}
-              className={viewMode === "feed" && !topic ? "active" : ""}
-              onClick={() => selectTopic(undefined)}
-            >
-              Dành cho bạn
-            </button>
-            {headerTopics.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                aria-pressed={viewMode === "feed" && topic === item.id}
-                className={viewMode === "feed" && topic === item.id ? "active" : ""}
-                onClick={() => selectTopic(item.id)}
-              >
-                {item.label}
-              </button>
-            ))}
-          </fieldset>
-
-          <div className="header-search">
-            <Search size={14} className="header-search-icon" aria-hidden="true" />
-            <input
-              type="search"
-              value={searchInput}
-              onChange={(event) => {
-                setActiveCreator(null);
-                setFeedSource("feed");
-                setViewMode("feed");
-                setSearchInput(event.target.value);
-              }}
-              placeholder="Tìm video, kênh, chủ đề…"
-              aria-label="Tìm kiếm trong kho video"
-            />
-            {searchInput && (
-              <button
-                type="button"
-                className="header-search-clear"
-                aria-label="Xóa tìm kiếm"
-                onClick={() => {
-                  setSearchInput("");
-                  setSearchQuery("");
-                }}
-              >
-                <X size={13} />
-              </button>
-            )}
-          </div>
-
-          <div className="header-controls">
-            {viewMode === "feed" && topicsData && topicsData.formats.length > 1 && (
-              <select
-                className="sort-select mobile-format-select"
-                aria-label="Lọc định dạng bài đăng"
-                value={mediaFormat ?? ""}
-                onChange={(event) => {
-                  const val = event.target.value;
-                  setMediaFormat(val ? (val as MediaFormatFilter) : undefined);
-                }}
-              >
-                <option value="">Tất cả dạng</option>
-                {topicsData.formats.map((entry) => (
-                  <option key={entry.format} value={entry.format}>
-                    {entry.label} ({entry.count})
-                  </option>
-                ))}
-              </select>
-            )}
-            {viewMode === "feed" && (
-              <select
-                className="sort-select"
-                aria-label="Sắp xếp video"
-                value={sort}
-                onChange={(event) => handleSortChange(event.target.value as SortMode)}
-              >
-                {(Object.keys(SORT_LABELS) as SortMode[]).map((mode) => (
-                  <option key={mode} value={mode}>
-                    {SORT_LABELS[mode]}
-                  </option>
-                ))}
-              </select>
-            )}
-            <span className="header-status">
-              <span className="status-dot" />
-              {totalCount > 0 ? `${active + 1} / ${totalCount}` : "Warehouse"}
-            </span>
-          </div>
-        </header>
+        <FeedHeader
+          hidden={viewMode === "profile"}
+          showLearningModes={viewMode === "feed"}
+          learningMode={learningMode}
+          learningModeSource={learningModeSource}
+          modeReasonVi={modeReasonVi}
+          onSelectLearningMode={handleLearningModeChange}
+          focusScore={focusScore}
+          focusLanguage={focusLanguage}
+          availableFocusLanguages={availableFocusLanguages}
+          exerciseIntensity={exerciseIntensity}
+          midVideoMuted={midVideoMuted}
+          onSelectFocusScore={handleFocusScoreChange}
+          onSelectFocusLanguage={handleFocusLanguageChange}
+          onToggleMidVideoMute={handleToggleMidVideoMute}
+          onResetFocusAnchor={handleResetFocusAnchor}
+          searchInput={searchInput}
+          onSearchInputChange={(nextValue) => {
+            setActiveCreator(null);
+            setFeedSource("feed");
+            setViewMode("feed");
+            setSearchInput(nextValue);
+          }}
+          onClearSearch={() => {
+            setSearchInput("");
+            setSearchQuery("");
+          }}
+          activeIndex={active}
+          totalCount={totalCount}
+        />
 
         <div className="feed-stage" hidden={viewMode === "profile"}>
           <section ref={feedColumnRef} className="feed-column" aria-label="Feed video tự kho">
@@ -1249,7 +1894,7 @@ export function FeedScreen() {
                   Thử lại
                 </button>
               </div>
-            ) : items.length === 0 ? (
+            ) : slides.length === 0 ? (
               <div className="empty-state">
                 <Compass size={38} />
                 <h1>
@@ -1271,6 +1916,7 @@ export function FeedScreen() {
                     setTopic(undefined);
                     setPlatform(undefined);
                     setMediaFormat(undefined);
+                    setDurationTier("all");
                     setSearchInput("");
                     setSearchQuery("");
                   }}
@@ -1285,61 +1931,128 @@ export function FeedScreen() {
                   className="feed-scroller"
                   aria-label="Cuộn hoặc dùng phím lên xuống để chuyển video"
                   tabIndex={0}
-                  onWheel={() => clearFeedScrollSuppression(scrollSyncRef.current)}
-                  onTouchStart={() => clearFeedScrollSuppression(scrollSyncRef.current)}
+                  onWheel={(event) => {
+                    clearFeedScrollSuppression(scrollSyncRef.current);
+                    scrollGate.handleScrollerWheel(event);
+                  }}
+                  onTouchStart={(event) => {
+                    clearFeedScrollSuppression(scrollSyncRef.current);
+                    scrollGate.handleScrollerTouchStart(event);
+                  }}
+                  onTouchMove={scrollGate.handleScrollerTouchMove}
+                  onTouchEnd={scrollGate.handleScrollerTouchEnd}
+                  onTouchCancel={scrollGate.handleScrollerTouchEnd}
                   onScroll={(event) => {
                     const element = event.currentTarget;
                     const action = resolveFeedScrollIndex(scrollSyncRef.current, {
                       clientHeight: element.clientHeight,
                       scrollTop: element.scrollTop,
-                      itemCount: items.length,
+                      itemCount: slides.length,
                       activeIndex: activeRef.current,
                       nowMs: performance.now(),
+                      maxScrollableIndex: scrollGate.gate.maxScrollableIndex,
                     });
                     if (action.kind === "ignore") return;
                     if (action.kind === "realign") {
                       element.scrollTo({ top: action.targetScrollTop, behavior: "instant" });
                       return;
                     }
-                    const { nextIndex } = action;
-                    setActive((prev) => {
-                      if (prev === nextIndex) return prev;
-                      const wasAuto = pendingAutoNextRef.current;
-                      pendingAutoNextRef.current = false;
-                      const direction: WatchExitDirection =
-                        nextIndex < prev ? "prev" : wasAuto ? "auto_next" : "next";
-                      const wasVisitedBefore = visitedSlidesRef.current.has(nextIndex);
-                      visitedSlidesRef.current.add(nextIndex);
-                      navTransitionRef.current = {
-                        fromIndex: prev,
-                        toIndex: nextIndex,
-                        direction,
-                        wasVisitedBefore,
-                      };
-                      return nextIndex;
-                    });
+                    scrollGate.handleScrollerScroll();
+                    activateSlideIndex(action.nextIndex);
                   }}
                 >
-                  {items.map((video, index) => {
-                    // Window far-offscreen slides to lightweight height-preserving placeholders.
-                    if (Math.abs(index - active) > 8) {
-                      return <div className="feed-slide" key={video.key} inert />;
-                    }
-                    const preloadMode = resolveSlidePreloadMode({
-                      index,
-                      active,
-                      settledActive,
-                      activeReady,
-                      activeBuffering,
-                      next1Ready,
-                      saveData,
-                    });
-                    return (
-                      <div className="feed-slide" key={video.key} inert={active !== index}>
+                  {(() => {
+                    const { prevVideoIndex, nextVideoIndex } = adjacentVideoIndices;
+                    const allowMidVideoChecks =
+                      sort === "recommended" &&
+                      featureFlags?.midVideoCheckEnabled !== false &&
+                      focusScore >= 55 &&
+                      !midVideoMuted &&
+                      exerciseIntensity >= 0.25;
+                    return slides.map((slide, index) => {
+                      const isUnlocked = index <= scrollGate.gate.maxScrollableIndex;
+                      const isGatedPreload =
+                        !isUnlocked && index === scrollGate.mountedGatedPreloadIndex;
+
+                      // Keep unready future slides out of the vertical scroll track (TikTok load gate)
+                      if (!isUnlocked && !isGatedPreload) {
+                        return null;
+                      }
+
+                      // Window far-offscreen earlier slides to lightweight height-preserving placeholders.
+                      if (!isGatedPreload && Math.abs(index - active) > 8) {
+                        return <div className="feed-slide" key={slide.id} inert />;
+                      }
+                      if (slide.kind === "exercise") {
+                        return (
+                          <div
+                            className="feed-slide"
+                            key={slide.id}
+                            inert={!scrollGate.isScrollActive && active !== index}
+                          >
+                            <ClozeExerciseCard
+                              exercise={slide.exercise}
+                              active={active === index && !isFeedPaused}
+                              isCurrentSlide={active === index}
+                              muted={effectiveMuted}
+                              volume={effectiveVolume}
+                              onAnswered={(res) => {
+                                applyFocusMetaFromResponse({
+                                  focusScore: res.focusScore,
+                                  focusZone: res.focusZone,
+                                  exerciseIntensity: res.exerciseIntensity,
+                                  midVideoMuted: res.midVideoMuted,
+                                });
+                              }}
+                              onSkipped={(res) => {
+                                if (res) {
+                                  applyFocusMetaFromResponse({
+                                    focusScore: res.focusScore,
+                                    focusZone: res.focusZone,
+                                    exerciseIntensity: res.exerciseIntensity,
+                                    midVideoMuted: res.midVideoMuted,
+                                  });
+                                }
+                                pruneUpcomingExercises();
+                              }}
+                              onContinue={
+                                index < slides.length - 1 || hasMorePages
+                                  ? () => move(1, { queueIfBlocked: true })
+                                  : undefined
+                              }
+                            />
+                          </div>
+                        );
+                      }
+                      const video = slide.video;
+                      const preloadMode = resolveSlidePreloadMode({
+                        index,
+                        active,
+                        settledActive,
+                        activeReady,
+                        activeBuffering,
+                        primeNextHls,
+                        next1Ready,
+                        next1Playable,
+                        forceNextPreload: scrollGate.nextScrollDemand,
+                        saveData,
+                        prevVideoIndex,
+                        nextVideoIndex,
+                      });
+                      return (
+                      <div
+                        className={`feed-slide${isGatedPreload ? " is-gated-preload" : ""}`}
+                        key={slide.id}
+                        inert={isGatedPreload || (!scrollGate.isScrollActive && active !== index)}
+                        aria-hidden={isGatedPreload || undefined}
+                      >
                         <VideoCard
                           video={video}
                           active={active === index && !isFeedPaused}
                           preloadMode={preloadMode}
+                          preloadDemandTick={
+                            index === nextVideoIndex ? scrollGate.preloadDemandTick : 0
+                          }
                           muted={effectiveMuted}
                           onMutedChange={handleMutedChange}
                           volume={effectiveVolume}
@@ -1368,29 +2081,68 @@ export function FeedScreen() {
                           onExternalOpen={handleExternalOpen}
                           onPrev={index > 0 ? () => move(-1) : undefined}
                           onNext={
-                            index < items.length - 1
-                              ? () => {
-                                  pendingAutoNextRef.current = true;
-                                  move(1);
-                                }
+                            index < slides.length - 1 || hasMorePages
+                              ? () => move(1, { fromAutoNext: true })
                               : undefined
                           }
                           onReady={() => markVideoReady(video.key)}
+                          onPlayableChange={(playable) =>
+                            handleVideoPlayableChange(video.key, playable)
+                          }
                           onBufferHealthChange={
                             active === index && !isFeedPaused
-                              ? (healthy, buffering) =>
-                                  handleActiveBufferHealthChange(video.key, healthy, buffering)
+                              ? (healthy, buffering, prime) =>
+                                  handleActiveBufferHealthChange(video.key, healthy, buffering, prime)
                               : undefined
                           }
                           onDispose={() => unmarkVideoReady(video.key)}
                           onWatchCommit={handleWatchCommit}
                           navigationTracker={navigationTracker}
                           getFullscreenTarget={getFeedFullscreenTarget}
+                          midVideoEnabled={allowMidVideoChecks}
+                          onMidVideoExerciseResult={(res) => {
+                            applyFocusMetaFromResponse({
+                              focusScore: res.focusScore,
+                              focusZone: res.focusZone,
+                              exerciseIntensity: res.exerciseIntensity,
+                              midVideoMuted: res.midVideoMuted,
+                            });
+                            if (res.midVideoMuted) {
+                              setNotice("Đã tạm tắt hỏi giữa video trong phiên này.");
+                            }
+                          }}
+                          onMuteMidVideoForSession={() => {
+                            void handleToggleMidVideoMute(true);
+                          }}
                         />
                       </div>
                     );
-                  })}
+                  });
+                  })()}
                 </section>
+
+                {(scrollGate.showLoadingBar || scrollGate.showLoadingPill) && (
+                  <div
+                    className="feed-next-gate-indicator"
+                    role="status"
+                    aria-live="polite"
+                    aria-atomic="true"
+                  >
+                    {scrollGate.showLoadingPill && (
+                      <div className="feed-next-loading-pill">
+                        <span className="feed-next-spinner" aria-hidden="true" />
+                        <span>
+                          {loadMoreFailed
+                            ? "Mạng yếu · Đang thử tải lại…"
+                            : "Đang tải video tiếp theo…"}
+                        </span>
+                      </div>
+                    )}
+                    {scrollGate.showLoadingBar && (
+                      <div className="feed-next-loading-bar" aria-hidden="true" />
+                    )}
+                  </div>
+                )}
 
                 <div className="feed-nav-arrows" aria-label="Điều hướng video">
                   <button
@@ -1404,9 +2156,15 @@ export function FeedScreen() {
                   </button>
                   <button
                     type="button"
-                    className="feed-nav-btn"
-                    aria-label="Video tiếp theo"
-                    disabled={active >= items.length - 1}
+                    className={`feed-nav-btn${scrollGate.showLoadingBar ? " is-loading-next" : ""}`}
+                    aria-label={
+                      scrollGate.showLoadingBar ? "Đang tải video tiếp theo…" : "Video tiếp theo"
+                    }
+                    title={
+                      scrollGate.showLoadingBar ? "Đang tải video tiếp theo…" : "Video tiếp theo"
+                    }
+                    aria-busy={scrollGate.showLoadingBar || undefined}
+                    disabled={!scrollGate.gate.hasNextSlide}
                     onClick={() => move(1)}
                   >
                     <ChevronDown size={20} />
@@ -1428,40 +2186,38 @@ export function FeedScreen() {
           </section>
         </div>
         {activeCreator && (
-          <Suspense fallback={null}>
-            <CreatorAccountView
-              creatorId={activeCreator.id}
-              fallbackName={activeCreator.displayName}
-              fallbackPlatform={activeCreator.platform}
-              initialPlayVideoKey={activeCreator.initialPlayVideoKey}
-              onClose={() => setActiveCreator(null)}
-              muted={effectiveMuted}
-              onMutedChange={handleMutedChange}
-              volume={effectiveVolume}
-              onVolumeChange={handleVolumeChange}
-              systemVolumeSynced={systemVolumeSynced}
-              systemVolumeSource={systemVolumeSource}
-              hardwareVolumeOnly={hardwareVolumeOnly}
-              canConnectLocalBridge={canConnectLocalBridge}
-              onConnectLocalBridge={handleConnectLocalBridge}
-              externalVolumeChange={externalVolumeChange}
-              captionsEnabled={captionsEnabled}
-              onCaptionsChange={setCaptionsEnabled}
-              playbackRate={playbackRate}
-              onPlaybackRateChange={setPlaybackRate}
-              autoNext={autoNext}
-              onAutoNextChange={setAutoNext}
-              cleanView={cleanView}
-              onCleanViewChange={setCleanView}
-              likedSet={likedSet}
-              savedSet={savedSet}
-              onToggleLike={toggleLike}
-              onToggleSave={toggleSave}
-              onDetails={openDetails}
-              onExternalOpen={handleExternalOpen}
-              onWatchCommit={handleWatchCommit}
-            />
-          </Suspense>
+          <CreatorAccountView
+            creatorId={activeCreator.id}
+            fallbackName={activeCreator.displayName}
+            fallbackPlatform={activeCreator.platform}
+            initialPlayVideoKey={activeCreator.initialPlayVideoKey}
+            onClose={() => setActiveCreator(null)}
+            muted={effectiveMuted}
+            onMutedChange={handleMutedChange}
+            volume={effectiveVolume}
+            onVolumeChange={handleVolumeChange}
+            systemVolumeSynced={systemVolumeSynced}
+            systemVolumeSource={systemVolumeSource}
+            hardwareVolumeOnly={hardwareVolumeOnly}
+            canConnectLocalBridge={canConnectLocalBridge}
+            onConnectLocalBridge={handleConnectLocalBridge}
+            externalVolumeChange={externalVolumeChange}
+            captionsEnabled={captionsEnabled}
+            onCaptionsChange={setCaptionsEnabled}
+            playbackRate={playbackRate}
+            onPlaybackRateChange={setPlaybackRate}
+            autoNext={autoNext}
+            onAutoNextChange={setAutoNext}
+            cleanView={cleanView}
+            onCleanViewChange={setCleanView}
+            likedSet={likedSet}
+            savedSet={savedSet}
+            onToggleLike={toggleLike}
+            onToggleSave={toggleSave}
+            onDetails={openDetails}
+            onExternalOpen={handleExternalOpen}
+            onWatchCommit={handleWatchCommit}
+          />
         )}
       </main>
 
@@ -1535,7 +2291,11 @@ export function FeedScreen() {
 
       {detailsVideo && (
         <Suspense fallback={null}>
-          <VideoDetailsDialog video={detailsVideo} onClose={() => setDetailsVideo(null)} />
+          <VideoDetailsDialog
+            video={detailsVideo}
+            onClose={() => setDetailsVideo(null)}
+            onOpenCreator={() => openCreatorFromVideo(detailsVideo)}
+          />
         </Suspense>
       )}
     </div>

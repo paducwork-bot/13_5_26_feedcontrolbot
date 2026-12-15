@@ -4,6 +4,7 @@ import {
   CircleDot,
   Eye,
   FileText,
+  GraduationCap,
   Heart,
   Image as ImageIcon,
   Images,
@@ -12,6 +13,7 @@ import {
 } from "lucide-react";
 import { type CSSProperties, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
+  type ExerciseAttemptResponse,
   MEDIA_KIND_LABELS,
   type Orientation,
   type SystemVolumeSource,
@@ -25,6 +27,8 @@ import {
 } from "../lib/format";
 import { resolveFullscreenTargetElement } from "../lib/feed-scroller";
 import type { SlidePreloadMode } from "../lib/preload";
+import { shouldHideMobileVideoCaption } from "../lib/subtitle-position";
+import { useSubtitleSettings } from "../lib/subtitle-settings-context";
 import type { HardwareVolumeChangeEvent } from "../lib/use-system-volume";
 import { resolvePosterImageUrl } from "../lib/video-accelerator";
 const MediaCarouselPlayer = lazy(() =>
@@ -69,11 +73,16 @@ export function VideoCard({
   onPrev,
   onNext,
   onReady,
+  onPlayableChange,
   onBufferHealthChange,
   onDispose,
+  preloadDemandTick = 0,
   onWatchCommit,
   navigationTracker,
   getFullscreenTarget,
+  midVideoEnabled = false,
+  onMidVideoExerciseResult,
+  onMuteMidVideoForSession,
 }: {
   video: WarehouseVideo;
   active: boolean;
@@ -107,23 +116,31 @@ export function VideoCard({
   onPrev?: () => void;
   onNext?: () => void;
   onReady?: () => void;
-  onBufferHealthChange?: (healthy: boolean, buffering: boolean) => void;
+  onPlayableChange?: (playable: boolean) => void;
+  onBufferHealthChange?: (healthy: boolean, buffering: boolean, primeNextHls: boolean) => void;
   onDispose?: () => void;
+  preloadDemandTick?: number;
   onWatchCommit?: (payload: WatchTelemetryPayload) => void;
   navigationTracker?: SlideNavigationTracker;
   getFullscreenTarget?: () => HTMLElement | null;
+  midVideoEnabled?: boolean;
+  onMidVideoExerciseResult?: (res: ExerciseAttemptResponse) => void;
+  onMuteMidVideoForSession?: () => void;
 }) {
   const [retry, setRetry] = useState(0);
   const [landscapeFullscreen, setLandscapeFullscreen] = useState(false);
+  const [avatarImgFailed, setAvatarImgFailed] = useState(false);
   const [intrinsicSize, setIntrinsicSize] = useState<{ width: number; height: number } | null>(
     null,
   );
   const card = useRef<HTMLElement>(null);
   const [progressTarget, setProgressTarget] = useState<HTMLDivElement | null>(null);
+  const { settings: subtitleSettings } = useSubtitleSettings();
 
   useEffect(() => {
     setIntrinsicSize(null);
     setLandscapeFullscreen(false);
+    setAvatarImgFailed(false);
   }, [video.key]);
 
   useEffect(() => {
@@ -168,6 +185,14 @@ export function VideoCard({
   const isSlidePost = video.mediaKind !== "video" && video.slides.length > 0;
   const isLivePost =
     video.mediaKind === "live_photo" || video.mediaKind === "live_photo_carousel";
+  const subtitlesVisible = shouldHideMobileVideoCaption({
+    isSlidePost,
+    subtitleCount: video.subtitles.length,
+    enableVideoLearning: subtitleSettings.enableVideoLearning,
+    showOriginal: subtitleSettings.videoShowOriginal,
+    showPronunciation: subtitleSettings.videoShowPronunciation,
+    showTranslation: subtitleSettings.videoShowTranslation,
+  });
 
   return (
     <article
@@ -179,6 +204,7 @@ export function VideoCard({
       data-landscape-fullscreen={landscapeFullscreen}
       data-platform={video.platform}
       data-clean-view={cleanView}
+      data-subtitles-visible={subtitlesVisible}
       data-preload={preloadMode}
       aria-label={video.title}
     >
@@ -208,12 +234,14 @@ export function VideoCard({
                 onPrev={onPrev}
                 onNext={onNext}
                 onReady={onReady}
+                onPlayableChange={onPlayableChange}
                 onDispose={onDispose}
                 onWatchCommit={onWatchCommit}
                 navigationTracker={navigationTracker}
                 onIntrinsicSize={handleIntrinsicSize}
                 cleanView={cleanView}
                 onCleanViewChange={onCleanViewChange}
+                onDetails={onDetails}
                 onOpenCreator={onOpenCreator ? () => onOpenCreator(video) : undefined}
                 getFullscreenTarget={resolveFullscreenTarget}
               />
@@ -246,8 +274,10 @@ export function VideoCard({
               onPrev={onPrev}
               onNext={onNext}
               onReady={onReady}
+              onPlayableChange={onPlayableChange}
               onBufferHealthChange={onBufferHealthChange}
               onDispose={onDispose}
+              preloadDemandTick={preloadDemandTick}
               onWatchCommit={onWatchCommit}
               navigationTracker={navigationTracker}
               onIntrinsicSize={handleIntrinsicSize}
@@ -256,8 +286,12 @@ export function VideoCard({
               onLandscapeFullscreenChange={setLandscapeFullscreen}
               cleanView={cleanView}
               onCleanViewChange={onCleanViewChange}
+              onDetails={onDetails}
               onOpenCreator={onOpenCreator ? () => onOpenCreator(video) : undefined}
               getFullscreenTarget={resolveFullscreenTarget}
+              midVideoEnabled={midVideoEnabled}
+              onMidVideoExerciseResult={onMidVideoExerciseResult}
+              onMuteMidVideoForSession={onMuteMidVideoForSession}
             />
           )
         ) : (
@@ -286,6 +320,14 @@ export function VideoCard({
       <div className="video-caption">
         <div className="video-badges">
           <span className="meta-pill">{platformName(video.platform)}</span>
+          {video.learningBadge && (
+            <span
+              className={`meta-pill learning-badge-pill arch-${video.learningBadge.archetype}`}
+              title={`Học ngôn ngữ · ${video.learningBadge.badgeVi}`}
+            >
+              <GraduationCap size={11} /> {video.learningBadge.badgeVi}
+            </span>
+          )}
           {video.mediaKind === "photo_carousel" && (
             <span className="meta-pill format-photo">
               <Images size={11} /> Ảnh lướt · {video.slideCount} ảnh
@@ -335,7 +377,12 @@ export function VideoCard({
               <button
                 type="button"
                 className="creator-name creator-name-btn"
-                onClick={() => onOpenCreator(video)}
+                onPointerDown={(event) => event.stopPropagation()}
+                onTouchStart={(event) => event.stopPropagation()}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onOpenCreator(video);
+                }}
                 aria-label={`Xem trang kênh @${video.creator}`}
               >
                 <span>@{video.creator}</span>
@@ -387,6 +434,7 @@ export function VideoCard({
         className="douyin-action-rail"
         aria-label="Tương tác video"
         onPointerDown={(event) => event.stopPropagation()}
+        onTouchStart={(event) => event.stopPropagation()}
         onClick={(event) => event.stopPropagation()}
       >
         {onOpenCreator && (
@@ -394,16 +442,17 @@ export function VideoCard({
             type="button"
             className="rail-avatar-btn"
             onClick={() => onOpenCreator(video)}
-            aria-label={`Mở kênh @${video.creator}`}
-            title={`Kênh @${video.creator}`}
+            aria-label={`Mở hồ sơ kênh @${video.creator}`}
+            title={`Mở hồ sơ kênh @${video.creator}`}
           >
-            {resolvePosterImageUrl(video) || video.slides[0]?.imageUrl ? (
+            {!avatarImgFailed && (resolvePosterImageUrl(video) || video.slides[0]?.imageUrl) ? (
               <img
                 className="rail-avatar-img"
                 src={resolvePosterImageUrl(video) ?? video.slides[0]?.imageUrl ?? undefined}
                 alt=""
                 loading="lazy"
                 decoding="async"
+                onError={() => setAvatarImgFailed(true)}
               />
             ) : (
               <span className="rail-avatar-initials" aria-hidden="true">
@@ -491,6 +540,9 @@ export function VideoCard({
 
       {cleanView && (
         <div className="clean-source">
+          <button type="button" onClick={() => onCleanViewChange(false)}>
+            Hiện giao diện
+          </button>
           <button type="button" onClick={onDetails}>
             Chi tiết video
           </button>

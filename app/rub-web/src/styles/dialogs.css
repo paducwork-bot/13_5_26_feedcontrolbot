@@ -51,6 +51,23 @@
   color: var(--cyan);
 }
 
+.eyebrow-creator-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.eyebrow-creator-btn:hover {
+  color: #fff;
+}
+
 .notes-content h3 {
   font-size: 19px;
   line-height: 1.45;
@@ -282,9 +299,12 @@
 .auth-shell {
   display: flex;
   align-items: center;
+  align-items: safe center;
   justify-content: center;
   min-height: 100dvh;
   padding: 24px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   background: radial-gradient(circle at top, rgba(254, 44, 85, 0.14), transparent 55%), #09090d;
 }
 
@@ -370,4 +390,100 @@
 .auth-submit {
   width: 100%;
   justify-content: center;
+}
+
+.auth-card-wide {
+  max-width: 420px;
+}
+
+.auth-icon-warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+}
+
+.auth-sso-stack {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.auth-sso-button {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.auth-divider {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.78rem;
+  color: rgba(148, 163, 184, 0.8);
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.auth-conflict-box {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(251, 191, 36, 0.25);
+  text-align: left;
+  font-size: 0.86rem;
+  color: #e2e8f0;
+}
+
+.auth-conflict-box span {
+  color: rgba(148, 163, 184, 0.9);
+  margin-right: 4px;
+}
+
+.auth-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: 0;
+  color: rgba(148, 163, 184, 0.9);
+  font-size: 0.82rem;
+  cursor: pointer;
+  padding: 4px 8px;
+}
+
+.auth-link-btn:hover {
+  color: #f8fafc;
+}
+
+.auth-legal-links {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 0.78rem;
+  color: rgba(148, 163, 184, 0.72);
+}
+
+.auth-legal-links a {
+  color: rgba(148, 163, 184, 0.9);
+  text-decoration: none;
+}
+
+.auth-legal-links a:hover {
+  color: #f8fafc;
+  text-decoration: underline;
 }

@@ -20,7 +20,7 @@
 		<key>RUB_PORT</key>
 		<string>3220</string>
 		<key>PUBLIC_APP_URL</key>
-		<string>https://rub.mexxai.com</string>
+		<string>https://rub.onlydict.com</string>
 		<key>WAREHOUSE_DIR</key>
 		<string>/Volumes/WD_BLACK/Documents/SoftwareFactory/projects/automation/feedcontrolbot/app/feedcrawler-runner/data/warehouse</string>
 	</dict>

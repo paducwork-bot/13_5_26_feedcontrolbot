@@ -1,3 +1,4 @@
+import { PlaybackCoverage } from "../src/lib/playback-coverage.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   computeWatchReward,
   extractVideoFeatures,
+  prepareRecommendationIndex,
   profileVideoPsychology,
   RecommendationEngine,
 } from "../server/reco.js";
@@ -19,7 +21,10 @@ import { RecoStore } from "../server/reco-store.js";
 import { createServer } from "../server/server.js";
 import { TaxonomyLookup } from "../server/taxonomy.js";
 import { WarehouseStore } from "../server/warehouse.js";
-import { personalProfileResponseSchema } from "../shared/contracts.js";
+import { feedResponseSchema, personalProfileResponseSchema } from "../shared/contracts.js";
+import { feedContinuation, mergeTailRerankSlides, extractVideosFromSlides } from "../src/lib/exercise-pruner.js";
+import { DecisionRegistry } from "../server/reco-decisions.js";
+import type { FeedSlideItem } from "../shared/contracts.js";
 
 function createRichTestWarehouse(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rub-reco-test-"));
@@ -423,6 +428,164 @@ describe("TikTok-style Recommendation Engine & API", () => {
     expect(replayed.reward).toBeLessThanOrEqual(2.0);
   });
 
+  it("excludes seek gaps and repeated sections even when the final frame is reached", () => {
+    const coverage = new PlaybackCoverage();
+    coverage.add(0, 10);
+    coverage.add(2, 10);
+    coverage.add(18, 20);
+    expect(coverage.seconds).toBe(12);
+    expect(computeWatchReward({
+      watchSec: 20, durationSec: 20, maxProgress: 1, coveredSec: coverage.seconds,
+    })).toMatchObject({ watchRatio: 0.6, signalKind: "mid_drop" });
+    coverage.add(9, 19);
+    expect(coverage.seconds).toBe(20);
+  });
+
+  it("keeps attention, playback coverage and study actions independent", () => {
+    const partial = computeWatchReward({ watchSec: 39, durationSec: 600, maxProgress: 0.065 });
+    expect(partial).toMatchObject({ watchRatio: 0.065, signalKind: "mid_drop", learningIntent: false });
+    expect(partial.attentionScore).toBeGreaterThan(0.8);
+    expect(partial.reward).toBeLessThan(0.6);
+    const almost = computeWatchReward({ watchSec: 91.99, durationSec: 100 });
+    expect(almost.signalKind).toBe("mid_drop");
+    expect(computeWatchReward({ watchSec: 92, durationSec: 100 }).signalKind).toBe("clean_complete");
+    expect(computeWatchReward({ watchSec: 12, durationSec: 12, maxProgress: 0.4,
+      signals: { seekBackCount: 2, subtitleInteractions: 2 } })).toMatchObject({
+      watchRatio: 0.4, signalKind: "mid_drop", learningIntent: true,
+    });
+    expect(computeWatchReward({ watchSec: 5, durationSec: 10,
+      signals: { pauseCount: 1, pauseSec: 20 } }).signalKind).toBe("mid_drop");
+    expect(computeWatchReward({ watchSec: 45, durationSec: null }).signalKind).toBe("mid_drop");
+    expect(computeWatchReward({ watchSec: 4, durationSec: 4 }).signalKind).toBe("clean_complete");
+  });
+
+  it("continues each pinned prefix and restarts at the first slot on phase change", () => {
+    const engine = new RecommendationEngine(recoStore);
+    const candidates = store.getAllIndexedVideos();
+    const params = { userId: "phase-check", candidates, limit: 10, deterministic: true };
+    const ref = engine.rankCandidatesWithMeta(params);
+    expect(ref.items).toHaveLength(10);
+    for (let n = 1; n <= 30; n++) {
+      const previousPlan = { ...ref, planIndex: (n - 1) % 10 };
+      const [first] = engine.rankCandidates({ ...params, previousPlan, limit: 1 });
+      expect(first!.planIndex).toBe(n % 10);
+      expect(first!.breakdown.slot).toBe(ref.items[n % 10]!.breakdown.slot);
+    }
+    const [reset] = engine.rankCandidates({
+      ...params, previousPlan: { ...ref, phase: "study_aversion", planIndex: 6 },
+    });
+    expect(reset!.planIndex).toBe(0);
+    recoStore.deleteProfile(params.userId);
+  });
+
+  it("delivers the full balanced mix across 50 one-swipe tail refreshes", () => {
+    const engine = new RecommendationEngine(recoStore);
+    const registry = new DecisionRegistry();
+    const userId = "balanced-simulation";
+    const seed = store.getAllIndexedVideos()[0]!;
+    const candidates = Array.from({ length: 100 }, (_, i) => ({
+      ...seed,
+      video: { ...seed.video, key: "tiktok:" + i, accountHandle: "creator" + i, primaryTopic: "topic" + i },
+    }));
+    const nowMs = Date.parse("2026-12-14T05:00:00Z");
+    // Establish a neutral history before the active session.
+    for (const entry of candidates.slice(-3)) {
+      recoStore.recordWatchEvent({
+        userId, videoKey: entry.video.key, watchSec: 10, durationSec: 30,
+        watchRatio: 1 / 3, replays: 0, reward: 0, features: [],
+        nowIso: new Date(nowMs - 24 * 3600_000).toISOString(),
+      });
+    }
+    function rank(prefix: FeedSlideItem[]): FeedSlideItem[] {
+      const head = extractVideosFromSlides(prefix);
+      const cursor = feedContinuation(head);
+      const previousPlan = registry.resolve(userId, {
+        decisionId: cursor.previousDecisionId, videoKey: cursor.recentKeys.at(-1) ?? "",
+      });
+      const ranking = engine.rankCandidatesWithMeta({
+        userId, candidates, nowMs, previousPlan, limit: 12,
+        planOffset: cursor.planOffset, excludeKeys: new Set(cursor.excludeKeys),
+      });
+      expect(ranking.phase).toBe("balanced");
+      return ranking.items.map((item) => ({
+        kind: "video", id: item.entry.video.key,
+        video: { ...item.entry.video, decisionId: registry.issue(userId, undefined, ranking, item) },
+      }));
+    }
+    try {
+      let queue = rank([]);
+      for (let i = 0; i < 50; i++) {
+        const slide = queue[i]!;
+        if (slide.kind !== "video") throw new Error("Expected video");
+        const decision = registry.resolve(userId, {
+          videoKey: slide.video.key, decisionId: slide.video.decisionId,
+        });
+        recoStore.recordImpression(decision!);
+        const keep = i + 3;
+        queue = mergeTailRerankSlides(queue, rank(queue.slice(0, keep)), i + 1, keep);
+      }
+      const { slots } = recoStore.getDeliveryMetrics(userId);
+      expect([slots.exploit.shown, slots.explore.shown, slots.relief.shown, slots.fresh.shown])
+        .toEqual([30, 10, 5, 5]);
+    } finally {
+      recoStore.deleteProfile(userId);
+    }
+  });
+
+  it("counts active cards once, binds decisions to the viewer, and attributes first watches", async () => {
+    const sessionId = "delivery-test";
+    const userId = "delivery-test";
+    const prior = recoStore.getActiveDefaultUserId();
+    recoStore.createProfile(userId, "Delivery");
+    recoStore.setActiveDefaultUserId(userId);
+    try {
+      const res = await app.inject({ method: "GET", url: "/api/v1/feed?sort=recommended&sessionId=" + sessionId });
+      const feed = feedResponseSchema.parse(res.json());
+      const prefix = feed.items.slice(0, 3);
+      const next = await app.inject({
+        method: "POST", url: "/api/v1/feed/next", payload: {
+          ...feedContinuation(prefix), sessionId, limit: 1,
+        },
+      });
+      const card = feedResponseSchema.parse(next.json()).items[0]!;
+      const event = { decisionId: card.decisionId, videoKey: card.key, sessionId };
+      expect(event.decisionId).toBeTruthy();
+      const show = (payload = event) => app.inject({ method: "POST", url: "/api/v1/events/impression", payload });
+      const metrics = () => recoStore.getDeliveryMetrics(userId);
+      expect(metrics().total.shown).toBe(0);
+      await show({ ...event, sessionId: "other" });
+      await show({ ...event, videoKey: prefix[0]!.key });
+      recoStore.setActiveDefaultUserId(prior);
+      await show();
+      recoStore.setActiveDefaultUserId(userId);
+      expect(metrics().total.shown).toBe(0);
+      expect((await show()).statusCode).toBe(200);
+      await show();
+      expect(metrics().total.shown).toBe(1);
+      expect(metrics().slots.relief.shown).toBe(1);
+      const watch = (watchSec: number, payload = event) => app.inject({
+        method: "POST", url: "/api/v1/events/watch",
+        payload: { ...payload, watchSec, durationSec: 600, maxProgress: watchSec / 600 },
+      });
+      expect((await watch(39)).statusCode).toBe(200);
+      await watch(600);
+      expect(metrics().total).toMatchObject({ shown: 1, watched: 1, complete: 0 });
+      const earlier = { ...event, videoKey: prefix[0]!.key, decisionId: prefix[0]!.decisionId };
+      await watch(1, earlier);
+      await show(earlier);
+      expect(metrics().total).toMatchObject({ shown: 2, watched: 2, skips: 1 });
+      expect(metrics().durations.long.watched).toBe(2);
+      const inspect = await app.inject({ method: "GET", url: "/api/internal/reco/inspect",
+        headers: { host: "127.0.0.1:3220" } });
+      expect(inspect.json().inspect.delivery).toEqual(metrics());
+      recoStore.resetProfile(userId);
+      expect(metrics().total.shown).toBe(0);
+    } finally {
+      recoStore.setActiveDefaultUserId(prior);
+      recoStore.deleteProfile(userId);
+    }
+  });
+
   it("extracts features cleanly for both classified and unclassified videos", () => {
     const unclassified = store.getIndexedByKey("tiktok:un1")!;
     const feats = extractVideoFeatures(unclassified);
@@ -430,6 +593,31 @@ describe("TikTok-style Recommendation Engine & API", () => {
     expect(feats.some((f) => f.axis === "keyword" && f.value === "fitness")).toBe(true);
     expect(feats.some((f) => f.axis === "duration_bucket" && f.value === "20-60s")).toBe(true);
     expect(feats.some((f) => f.axis === "primary_topic")).toBe(false);
+  });
+
+  it("keeps ranking and session tie breaks identical after warming shared features", () => {
+    const engine = new RecommendationEngine(recoStore);
+    const catalog = [...store.getAllIndexedVideos()];
+    const params = {
+      userId: recoStore.getActiveDefaultUserId(),
+      sessionSalt: "sample:tiếng-Việt",
+      nowMs: Date.UTC(2026, 11, 7),
+      limit: 12,
+    };
+    const cold = engine.rankCandidates({ ...params, candidates: [...catalog] });
+    prepareRecommendationIndex(catalog);
+    const warm = engine.rankCandidates({ ...params, candidates: catalog });
+    expect(warm).toEqual(cold);
+    expect(warm.length).toBeGreaterThan(1);
+    for (const { entry, breakdown } of warm) {
+      const input = `${params.sessionSalt}:${entry.video.key}`;
+      let hash = 2166136261;
+      for (let i = 0; i < input.length; i++) {
+        hash = Math.imul(hash ^ input.charCodeAt(i), 16777619);
+      }
+      const jitter = (((hash >>> 0) % 10000) / 10000 - 0.5) * 0.038;
+      expect(breakdown.jitter).toBe(Number(jitter.toFixed(4)));
+    }
   });
 
   it("adapts next recommendations in real time after watching/liking/saving and cooling skipped topics", async () => {
@@ -550,7 +738,7 @@ describe("TikTok-style Recommendation Engine & API", () => {
     });
     expect(inspectRes.statusCode).toBe(200);
     const body = inspectRes.json();
-    expect(body.inspect.formulaVersion).toBe("rub-reco-v2.1");
+    expect(body.inspect.formulaVersion).toBe("rub-reco-v4.0");
     expect(body.inspect.topNext).toHaveLength(5);
     expect(body.inspect.recentEvents.length).toBeGreaterThan(0);
     expect(body.inspect.psychology.phase).toBeDefined();
@@ -870,13 +1058,22 @@ describe("TikTok-style Recommendation Engine & API", () => {
     expect(quickSkip.reward).toBeLessThanOrEqual(-0.55);
     expect(pausedRead.reward).toBeGreaterThan(0);
 
-    // 2. Rewatch/replay & seek-back boost reward; forward-scrubbing cannot fake completion
+    // 2. Clean 1x completion vs context-aware rewatch (active study rewatch boosts strongly; passive music/dance loops stay capped)
     const normalWatch = computeWatchReward({ watchSec: 30, durationSec: 30, maxProgress: 1.0 });
-    const rewatched = computeWatchReward({
+    const activeRewatched = computeWatchReward({
       watchSec: 60,
       durationSec: 30,
       maxProgress: 1.0,
       replays: 2,
+      signals: { seekBackCount: 1, subtitleInteractions: 1 },
+      videoContext: { primaryTopic: "education-english-learning", audioType: "speech", archetype: "pure_study" },
+    });
+    const passiveDanceLoop = computeWatchReward({
+      watchSec: 90,
+      durationSec: 30,
+      maxProgress: 1.0,
+      replays: 3,
+      videoContext: { primaryTopic: "entertainment-dance", audioType: "music_only", archetype: "pure_relief" },
     });
     const rewound = computeWatchReward({
       watchSec: 20,
@@ -891,7 +1088,12 @@ describe("TikTok-style Recommendation Engine & API", () => {
       maxProgress: 0.95,
       signals: { dwellSec: 3.5, seekForwardCount: 3, exitDirection: "next" },
     });
-    expect(rewatched.reward).toBeGreaterThan(normalWatch.reward + 0.4);
+    expect(normalWatch.signalKind).toBe("clean_complete");
+    expect(activeRewatched.signalKind).toBe("active_rewatch");
+    expect(activeRewatched.reward).toBeGreaterThan(normalWatch.reward + 0.4);
+    expect(passiveDanceLoop.signalKind).toBe("passive_loop");
+    expect(passiveDanceLoop.reward - normalWatch.reward).toBeLessThanOrEqual(0.15);
+    expect(passiveDanceLoop.axisMultipliers?.creator).toBeLessThan(1);
     expect(rewound.reward).toBeGreaterThan(plainMid.reward + 0.2);
     expect(fakeScrubForward.reward).toBeLessThan(0.15);
 

@@ -12,10 +12,11 @@
 .sidebar-account-pill {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 9px;
   width: 100%;
-  padding: 6px 7px;
-  margin-bottom: 5px;
+  min-width: 0;
+  padding: 7px 8px;
+  margin-bottom: 0;
   border-radius: var(--radius-md);
   border: 1px solid var(--line);
   background: rgba(255, 255, 255, 0.03);
@@ -25,19 +26,27 @@
     border-color 150ms ease;
 }
 
+.sidebar-account-pill.is-compact {
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 50%;
+}
+
 .sidebar-account-pill:hover {
   background: rgba(255, 255, 255, 0.07);
   border-color: var(--line-strong);
 }
 
 .sidebar-account-avatar {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   border-radius: 50%;
   background: var(--accent-soft);
   border: 1px solid rgba(254, 44, 85, 0.45);
   color: var(--ink);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 700;
   display: grid;
   place-items: center;
@@ -45,13 +54,15 @@
 }
 
 .sidebar-account-meta {
+  flex: 1 1 auto;
   min-width: 0;
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 1px;
 }
 
 .sidebar-account-meta strong {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--ink);
   white-space: nowrap;
@@ -61,7 +72,7 @@
 
 .sidebar-account-meta em {
   font-style: normal;
-  font-size: 10px;
+  font-size: 10.5px;
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
@@ -737,11 +748,17 @@
 }
 
 .creator-player-stage {
+  position: relative;
   height: 100%;
   display: flex;
   align-items: stretch;
   gap: 10px;
   padding-right: 10px;
+}
+
+.creator-player-stage .feed-next-gate-indicator {
+  right: 58px;
+  border-radius: 0;
 }
 
 .creator-player-scroller {
@@ -765,6 +782,10 @@
   width: 100%;
   height: 100%;
   border-radius: 0;
+}
+
+.creator-player-stage:fullscreen .feed-next-gate-indicator {
+  right: 0;
 }
 
 .creator-player-stage:fullscreen .video-card {
@@ -809,6 +830,9 @@
   .creator-player-stage {
     display: block;
     padding-right: 0;
+  }
+  .creator-player-stage .feed-next-gate-indicator {
+    right: 0;
   }
 }
 
@@ -2300,4 +2324,603 @@
     animation: none;
     transition: none;
   }
+}
+
+/* Language Proficiency & 4-Skill Focus Panel (S1) */
+.learning-profile-panel .learning-panel-sub {
+  margin: 0 0 12px;
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.learning-edit-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  padding: 6px 11px;
+}
+
+.learning-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 10px;
+}
+
+.learning-lang-card {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.learning-lang-card.is-primary {
+  border-color: rgba(37, 244, 238, 0.45);
+}
+
+.learning-lang-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.learning-lang-head > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.learning-cert-pill {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(37, 244, 238, 0.14);
+  color: var(--cyan);
+}
+
+.learning-pref-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #facc15;
+  background: rgba(250, 204, 21, 0.12);
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.learning-skills-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.skill-chip {
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.skill-chip em {
+  font-style: normal;
+  opacity: 0.78;
+}
+
+.skill-chip.is-weak,
+.skill-opt-btn.is-weak.is-selected {
+  border-color: rgba(251, 146, 60, 0.6);
+  background: rgba(251, 146, 60, 0.16);
+  color: #fdba74;
+}
+
+.skill-chip.is-strong,
+.skill-opt-btn.is-strong.is-selected {
+  border-color: rgba(74, 222, 128, 0.55);
+  background: rgba(74, 222, 128, 0.14);
+  color: #86efac;
+}
+
+.skill-chip.is-skip,
+.skill-opt-btn.is-skip.is-selected {
+  border-color: rgba(148, 163, 184, 0.4);
+  background: rgba(148, 163, 184, 0.12);
+  color: #94a3b8;
+  text-decoration: line-through;
+}
+
+.skill-opt-btn.is-average.is-selected {
+  border-color: rgba(37, 244, 238, 0.5);
+  background: rgba(37, 244, 238, 0.13);
+  color: var(--cyan);
+}
+
+.learning-notes-text {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.learning-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.learning-editor-card {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.learning-editor-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.learning-editor-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.learning-star-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.learning-star-btn.is-active {
+  border-color: rgba(250, 204, 21, 0.55);
+  background: rgba(250, 204, 21, 0.14);
+  color: #facc15;
+}
+
+.learning-remove-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  border-radius: 8px;
+  padding: 5px 7px;
+  cursor: pointer;
+}
+
+.learning-remove-btn:hover {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.5);
+}
+
+.learning-cert-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.learning-level-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.level-preset-chip {
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.level-preset-chip.is-active {
+  border-color: rgba(37, 244, 238, 0.6);
+  background: rgba(37, 244, 238, 0.16);
+  color: var(--cyan);
+  font-weight: 700;
+}
+
+.learning-skill-matrix {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.learning-skill-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.learning-skill-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  min-width: 52px;
+}
+
+.learning-skill-options {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.skill-opt-btn {
+  font-size: 11.5px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.learning-add-row {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.learning-add-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.learning-add-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.learning-add-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  padding: 5px 10px;
+}
+
+.learning-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.learning-editor-actions .primary-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.onlydict-sync-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.onlydict-sync-card.is-connected {
+  border-color: rgba(56, 189, 248, 0.35);
+  background: linear-gradient(180deg, rgba(14, 165, 233, 0.08), rgba(15, 23, 42, 0.55));
+}
+
+.onlydict-sync-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.onlydict-sync-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.9rem;
+  color: #f8fafc;
+}
+
+.onlydict-status-pill {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
+}
+
+.onlydict-status-pill.is-linked {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+}
+
+.onlydict-tier-pill {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+}
+
+.onlydict-ext-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.78rem;
+  color: #7dd3fc;
+  text-decoration: none;
+}
+
+.onlydict-ext-link:hover {
+  text-decoration: underline;
+}
+
+.onlydict-sync-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 0.82rem;
+  color: rgba(226, 232, 240, 0.82);
+}
+
+.onlydict-sync-meta strong {
+  color: #f8fafc;
+}
+
+.onlydict-vocab-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.onlydict-vocab-label {
+  font-size: 0.76rem;
+  color: rgba(148, 163, 184, 0.9);
+}
+
+.onlydict-word-chip {
+  font-size: 0.76rem;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+}
+
+.onlydict-word-chip.status-unsure {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+}
+
+.onlydict-word-chip.status-unlearned {
+  background: rgba(244, 63, 94, 0.16);
+  color: #fda4af;
+}
+
+.onlydict-word-chip.status-favorite {
+  background: rgba(168, 85, 247, 0.18);
+  color: #d8b4fe;
+}
+
+.onlydict-sync-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.onlydict-unlink-btn {
+  margin-left: auto;
+  color: #fda4af;
+}
+
+.onlydict-sync-hint {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: rgba(203, 213, 225, 0.85);
+}
+
+.onlydict-sync-hint a {
+  color: #7dd3fc;
+}
+
+.onlydict-sync-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.onlydict-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(255, 255, 255, 0.05);
+  color: #e2e8f0;
+  font-size: 0.76rem;
+  cursor: pointer;
+}
+
+.onlydict-icon-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.onlydict-auto-note {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: rgba(148, 163, 184, 0.92);
+}
+
+.psychology-science-note {
+  margin: -4px 0 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  background: rgba(14, 165, 233, 0.08);
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: rgba(226, 232, 240, 0.88);
+}
+
+.psychology-science-note strong {
+  color: #7dd3fc;
+}
+
+.phase-badge.phase-hedonic {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(251, 191, 36, 0.45);
+  color: #fde68a;
+}
+
+.phase-badge.phase-aversion {
+  background: rgba(244, 63, 94, 0.18);
+  border-color: rgba(251, 113, 133, 0.45);
+  color: #fecdd3;
+}
+
+.phase-badge.phase-confidence {
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(52, 211, 153, 0.45);
+  color: #a7f3d0;
+}
+
+.psych-signal-chip.is-mode {
+  border-color: rgba(56, 189, 248, 0.35);
+  background: rgba(14, 165, 233, 0.12);
+  color: #bae6fd;
+}
+
+.psych-signal-chip.is-hedonic {
+  border-color: rgba(251, 191, 36, 0.35);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fde68a;
+}
+
+.psych-signal-chip.is-confidence {
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(16, 185, 129, 0.12);
+  color: #a7f3d0;
+}
+
+.account-legal-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.account-legal-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
+  font-size: 0.8rem;
+  padding: 6px 11px;
+}
+
+.account-danger-box {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(244, 63, 94, 0.28);
+  background: rgba(244, 63, 94, 0.06);
+  display: grid;
+  gap: 12px;
+}
+
+.account-danger-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.account-danger-head strong {
+  font-size: 0.9rem;
+  color: #fecdd3;
+}
+
+.account-danger-head p {
+  margin: 4px 0 0;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: rgba(226, 232, 240, 0.78);
+  max-width: 560px;
+}
+
+.account-danger-toggle,
+.account-danger-submit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(244, 63, 94, 0.48);
+  background: rgba(244, 63, 94, 0.16);
+  color: #fecdd3;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.account-danger-submit {
+  background: #e11d48;
+  border-color: #f43f5e;
+  color: #fff;
+}
+
+.account-danger-submit:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.account-danger-form {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(244, 63, 94, 0.2);
+}
+
+.account-danger-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.account-danger-error {
+  margin: 0;
+  font-size: 0.82rem;
+  color: #fda4af;
 }
