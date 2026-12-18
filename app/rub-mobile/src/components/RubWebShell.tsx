@@ -1,3 +1,4 @@
+import { requireOptionalNativeModule } from "expo";
 import * as Haptics from "expo-haptics";
 import * as WebBrowser from "expo-web-browser";
 import { useRef, useState } from "react";
@@ -15,7 +16,20 @@ import {
   type WebViewMessageEvent,
   type WebViewNavigation,
 } from "react-native-webview";
-import { isInternalRubWebViewUrl, type RubWebViewSource } from "../config";
+import {
+  DEFAULT_RUB_BASE_URL,
+  RUB_BASE_URL,
+  isInternalRubWebViewUrl,
+  type RubWebViewSource,
+  USE_APP_BOUND_DOMAINS,
+} from "../config";
+
+import { handleMediaMessage, trustedMediaPage, type NativeMediaCache } from "../media-cache";
+
+const cache = RUB_BASE_URL === DEFAULT_RUB_BASE_URL
+  ? requireOptionalNativeModule<NativeMediaCache>("RubMediaCache")
+  : null;
+const restoredSource = { uri: RUB_BASE_URL + "/" };
 
 interface RubWebShellProps {
   initialSource: RubWebViewSource;
@@ -24,11 +38,23 @@ interface RubWebShellProps {
 
 const INJECTED_BOOTSTRAP_JS = `
   window.__RUB_MOBILE_APP__ = true;
+  if (window.top === window && location.origin === ${JSON.stringify(RUB_BASE_URL)}) {
+    window.__RUB_NATIVE_CACHE__ = ${Boolean(cache)};
+  }
   true;
 `;
 
 export function RubWebShell({ initialSource, onSignedOut }: RubWebShellProps) {
   const webViewRef = useRef<WebView | null>(null);
+  // A terminated WebKit process must return to the feed, never replay a
+  // one-use login ticket or PKCE redemption request.
+  const [generation, setGeneration] = useState(0);
+  const originGeneration = useRef(0);
+  const signOut = () => {
+    originGeneration.current++;
+    void cache?.clear().catch(() => {});
+    onSignedOut();
+  };
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -48,14 +74,23 @@ export function RubWebShell({ initialSource, onSignedOut }: RubWebShellProps) {
 
   const handleMessage = (event: WebViewMessageEvent) => {
     try {
-      const msg = JSON.parse(event.nativeEvent.data) as {
+      const { url, data } = event.nativeEvent;
+      if (data.length > 9000) return;
+      const msg = JSON.parse(data) as {
         type?: string;
         style?: string;
         url?: string;
         title?: string;
       };
+      if (cache && msg.type?.startsWith("rub:cache:")) {
+        const epoch = originGeneration.current;
+        void handleMediaMessage(cache, url, data, (script) => {
+          if (epoch === originGeneration.current) webViewRef.current?.injectJavaScript(script);
+        }).catch(() => {});
+        return;
+      }
       if (msg.type === "rub:logout") {
-        onSignedOut();
+        if (!cache || trustedMediaPage(url)) signOut();
         return;
       }
       if (msg.type === "rub:haptic") {
@@ -95,7 +130,7 @@ export function RubWebShell({ initialSource, onSignedOut }: RubWebShellProps) {
           >
             <Text style={styles.retryBtnText}>Thử kết nối lại</Text>
           </Pressable>
-          <Pressable style={styles.signOutBtn} onPress={onSignedOut}>
+          <Pressable style={styles.signOutBtn} onPress={signOut}>
             <Text style={styles.signOutBtnText}>Quay lại màn hình đăng nhập</Text>
           </Pressable>
         </View>
@@ -107,12 +142,20 @@ export function RubWebShell({ initialSource, onSignedOut }: RubWebShellProps) {
     <View style={styles.root}>
       <WebView
         ref={webViewRef}
-        source={initialSource}
+        key={generation}
+        source={generation ? restoredSource : initialSource}
+        cacheEnabled
+        onContentProcessDidTerminate={() => {
+          originGeneration.current++;
+          setLoading(true);
+          setGeneration((n) => n + 1);
+        }}
         style={styles.webView}
         allowsInlineMediaPlayback
         mediaPlaybackRequiresUserAction={false}
         allowsPictureInPictureMediaPlayback
         allowsBackForwardNavigationGestures
+        limitsNavigationsToAppBoundDomains={USE_APP_BOUND_DOMAINS}
         sharedCookiesEnabled
         bounces={false}
         contentInsetAdjustmentBehavior="never"

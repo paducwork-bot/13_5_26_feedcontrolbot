@@ -1,5 +1,6 @@
 export const DEFAULT_RUB_BASE_URL = "https://rub.onlydict.com";
 export const DEFAULT_ONLYDICT_BASE_URL = "https://onlydict.com";
+export const APP_BOUND_DOMAINS = ["rub.onlydict.com"] as const;
 
 function normalizeHttpsUrl(raw: string | undefined, fallback: string): string {
   const trimmed = (raw ?? "").trim().replace(/\/+$/, "");
@@ -24,6 +25,19 @@ export const ONLYDICT_BASE_URL = normalizeHttpsUrl(
   process.env.EXPO_PUBLIC_ONLYDICT_URL,
   DEFAULT_ONLYDICT_BASE_URL,
 );
+
+export function isAppBoundRubUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return APP_BOUND_DOMAINS.some((domain) => host === domain);
+  } catch {
+    return false;
+  }
+}
+
+export const USE_APP_BOUND_DOMAINS = isAppBoundRubUrl(RUB_BASE_URL);
 
 export const RUB_PRIVACY_URL = `${RUB_BASE_URL}/privacy`;
 export const RUB_TERMS_URL = `${RUB_BASE_URL}/terms`;

@@ -7,10 +7,12 @@ import {
   buildMobileRedeemUrl,
   buildOnlyDictAppAuthUrl,
   buildOnlyDictWebConnectUrl,
+  isAppBoundRubUrl,
   isInternalRubWebViewUrl,
   ONLYDICT_BASE_URL,
   parseRubAuthCallbackUrl,
   RUB_BASE_URL,
+  USE_APP_BOUND_DOMAINS,
 } from "../src/config";
 
 const appJson = JSON.parse(
@@ -51,6 +53,13 @@ describe("Rub Mobile iOS configuration & URL boundary compliance", () => {
     expect(appJson.expo.ios.associatedDomains).toContain("applinks:rub.onlydict.com");
     expect(appJson.expo.ios.infoPlist.ITSAppUsesNonExemptEncryption).toBe(false);
     expect(appJson.expo.ios.infoPlist.LSApplicationQueriesSchemes).toContain("onlydict");
+    expect(appJson.expo.ios.infoPlist.WKAppBoundDomains).toEqual(["rub.onlydict.com"]);
+    expect(USE_APP_BOUND_DOMAINS).toBe(true);
+    expect(isAppBoundRubUrl("https://rub.onlydict.com")).toBe(true);
+    expect(isAppBoundRubUrl("http://rub.onlydict.com")).toBe(false);
+    expect(isAppBoundRubUrl("http://127.0.0.1:3220")).toBe(false);
+    expect(isAppBoundRubUrl("https://onlydict.com")).toBe(false);
+    expect(isAppBoundRubUrl("https://evil.example")).toBe(false);
     expect(appJson.expo.ios.privacyManifests.NSPrivacyTracking).toBe(false);
     expect(appJson.expo.ios.privacyManifests.NSPrivacyAccessedAPITypes.length).toBeGreaterThanOrEqual(4);
     expect(appJson.expo.ios.privacyManifests.NSPrivacyCollectedDataTypes.length).toBeGreaterThanOrEqual(4);

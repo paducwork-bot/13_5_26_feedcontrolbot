@@ -30,6 +30,9 @@
         ],
         "LSApplicationQueriesSchemes": [
           "onlydict"
+        ],
+        "WKAppBoundDomains": [
+          "rub.onlydict.com"
         ]
       },
       "privacyManifests": {
