@@ -573,6 +573,17 @@ export async function resolveDualAuthRequest(
     typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
   );
 
+  // URLSession cannot return a rotated HttpOnly session to WKWebView.
+  // Only the foreground page may consume a single-use OnlyDict refresh token.
+  if (
+    onlydictCookie?.authKind === "bearer" &&
+    req.method === "GET" &&
+    req.url.startsWith("/api/v1/media/") &&
+    req.headers["x-rub-background"] === "1"
+  ) {
+    onlydictCookie = { ...onlydictCookie, refreshToken: undefined };
+  }
+
   let onlydictIdentity: OnlyDictExternalIdentity | null = null;
   let onlydictLinkedCanonicalUserId: string | null = null;
   let onlydictCanonicalUserId: string | null = null;

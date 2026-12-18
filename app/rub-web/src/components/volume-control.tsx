@@ -11,8 +11,10 @@ import {
 import type { SystemVolumeSource } from "../../shared/contracts";
 
 export interface VolumeControlProps {
-  /** Displayed volume 0..1 (0 when muted or autoplay-blocked) */
+  /** Displayed volume 0..1 (0 when muted; stays at actual level while autoplay-blocked) */
   displayedVolume: number;
+  /** True when sound is unmuted at `displayedVolume`, but browser autoplay blocked output until first gesture */
+  autoplayBlocked?: boolean;
   /** Whether the player audio is ready */
   disabled?: boolean;
   /** True when synchronized 2-way with host/local OS master volume (macOS, Windows, or Linux) */
@@ -55,6 +57,7 @@ function formatSourceDisplayName(source: SystemVolumeSource): string {
 
 export function VolumeControl({
   displayedVolume,
+  autoplayBlocked = false,
   disabled = false,
   systemSynced = false,
   systemSource = "browser",
@@ -235,19 +238,31 @@ export function VolumeControl({
         type="button"
         className="toolbar-audio"
         disabled={disabled}
-        aria-label={pct <= 0 ? "Bật âm thanh" : "Tắt âm thanh"}
+        aria-label={
+          autoplayBlocked
+            ? "Mở âm thanh (trình duyệt đang tạm chặn tự phát)"
+            : pct <= 0
+              ? "Bật âm thanh"
+              : "Tắt âm thanh"
+        }
         title={
-          hardwareVolumeOnly
-            ? pct <= 0
-              ? "Bật âm thanh (dùng nút âm lượng trên máy để chỉnh to/nhỏ)"
-              : "Tắt âm thanh (đang theo âm lượng phần cứng của điện thoại)"
-            : systemSynced
-              ? `Âm lượng ${sourceName} ${pct}% · Đồng bộ 2 chiều (Phím M / - / + hoặc phím loa máy tính)`
-              : `Âm lượng ${pct}% (Phím M / - / +)`
+          autoplayBlocked
+            ? hardwareVolumeOnly
+              ? "Trình duyệt tạm chặn tự phát tiếng · Bấm để mở tiếng"
+              : systemSynced
+                ? `Âm lượng ${sourceName} ${pct}% · Trình duyệt tạm chặn tự phát tiếng, bấm để mở`
+                : `Âm lượng ${pct}% · Trình duyệt tạm chặn tự phát tiếng, bấm để mở`
+            : hardwareVolumeOnly
+              ? pct <= 0
+                ? "Bật âm thanh (dùng nút âm lượng trên máy để chỉnh to/nhỏ)"
+                : "Tắt âm thanh (đang theo âm lượng phần cứng của điện thoại)"
+              : systemSynced
+                ? `Âm lượng ${sourceName} ${pct}% · Đồng bộ 2 chiều (Phím M / - / + hoặc phím loa máy tính)`
+                : `Âm lượng ${pct}% (Phím M / - / +)`
         }
         onClick={onToggleMute}
       >
-        {pct <= 0 ? (
+        {autoplayBlocked || pct <= 0 ? (
           <VolumeX size={18} />
         ) : hardwareVolumeOnly || pct >= 50 ? (
           <Volume2 size={18} />

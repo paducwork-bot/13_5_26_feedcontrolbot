@@ -30,6 +30,7 @@ import { WarehouseStore } from "../server/warehouse.js";
 import {
   detectBrowserDesktopOs,
   isMobileOrTabletBrowser,
+  resolveInitialSystemVolume,
   toPerceptualGain,
 } from "../src/lib/use-system-volume.js";
 
@@ -1581,7 +1582,7 @@ describe("Multi-Account Passkey Auth, Creator Account Screen & Personal AI Profi
     expect(loginAcc2.statusCode).toBe(200);
     const acc2Cookie = String(loginAcc2.headers["set-cookie"] ?? "").split(";")[0] ?? "";
 
-    // 1. Defaults on first visit
+    // 1. Defaults on first visit (unmuted at 100% pass-through so device speaker state governs output)
     const defaultRes = await app.inject({
       method: "GET",
       url: "/api/v1/settings/playback",
@@ -1589,7 +1590,7 @@ describe("Multi-Account Passkey Auth, Creator Account Screen & Personal AI Profi
     });
     expect(defaultRes.statusCode).toBe(200);
     expect(defaultRes.json()).toEqual({
-      muted: true,
+      muted: false,
       volume: 1,
       playbackRate: 1,
       autoNext: false,
@@ -1614,16 +1615,16 @@ describe("Multi-Account Passkey Auth, Creator Account Screen & Personal AI Profi
     });
     expect(invalidRes.statusCode).toBe(400);
 
-    // 4. Owner turns sound ON, sets volume 0.75, 1.5x speed, autoNext, cleanView, and turns subtitles OFF
+    // 4. Owner explicitly mutes, sets volume 0.75, 1.5x speed, autoNext, cleanView, and turns subtitles OFF
     const putPlayback = await app.inject({
       method: "PUT",
       url: "/api/v1/settings/playback",
       headers: { ...tunnelHeaders, cookie: ownerCookie, origin: "https://rub.mexxai.com" },
-      payload: { muted: false, volume: 0.75, playbackRate: 1.5, autoNext: true, cleanView: true },
+      payload: { muted: true, volume: 0.75, playbackRate: 1.5, autoNext: true, cleanView: true },
     });
     expect(putPlayback.statusCode).toBe(200);
     expect(putPlayback.json()).toEqual({
-      muted: false,
+      muted: true,
       volume: 0.75,
       playbackRate: 1.5,
       autoNext: true,
@@ -1646,7 +1647,7 @@ describe("Multi-Account Passkey Auth, Creator Account Screen & Personal AI Profi
       headers: { ...tunnelHeaders, cookie: ownerCookie },
     });
     expect(getOwnerPlayback.json()).toEqual({
-      muted: false,
+      muted: true,
       volume: 0.75,
       playbackRate: 1.5,
       autoNext: true,
@@ -1667,7 +1668,7 @@ describe("Multi-Account Passkey Auth, Creator Account Screen & Personal AI Profi
       headers: { ...tunnelHeaders, cookie: acc2Cookie },
     });
     expect(getAcc2Playback.json()).toEqual({
-      muted: true,
+      muted: false,
       volume: 1,
       playbackRate: 1,
       autoNext: false,
@@ -1812,6 +1813,43 @@ describe("macOS 2-way system volume sync API and helpers", () => {
     expect(isMobileOrTabletBrowser(macDesktopUa, 0)).toBe(false);
     expect(detectBrowserDesktopOs(macDesktopUa, 0)).toBe("macos");
     expect(detectBrowserDesktopOs(windowsUa, 0)).toBe("windows");
+
+    // Initial bootstrap systemVolume hydration (desktop only, skipped when preferring local bridge)
+    expect(
+      resolveInitialSystemVolume({
+        hardwareVolumeOnly: false,
+        preferBridge: false,
+        bootSystemVolume: { supported: true, volume: 0.39, muted: false, source: "macos" },
+      }),
+    ).toEqual({ synced: true, source: "macos", volume: 0.39, muted: false });
+    expect(
+      resolveInitialSystemVolume({
+        hardwareVolumeOnly: false,
+        preferBridge: false,
+        bootSystemVolume: { supported: true, volume: 0.39, muted: true, source: "macos" },
+      }),
+    ).toEqual({ synced: true, source: "macos", volume: 0.39, muted: true });
+    expect(
+      resolveInitialSystemVolume({
+        hardwareVolumeOnly: true,
+        preferBridge: false,
+        bootSystemVolume: { supported: true, volume: 0.39, muted: false, source: "macos" },
+      }),
+    ).toEqual({ synced: false, source: "browser", volume: 1, muted: false });
+    expect(
+      resolveInitialSystemVolume({
+        hardwareVolumeOnly: false,
+        preferBridge: true,
+        bootSystemVolume: { supported: true, volume: 0.39, muted: false, source: "macos" },
+      }),
+    ).toEqual({ synced: false, source: "browser", volume: 1, muted: false });
+    expect(
+      resolveInitialSystemVolume({
+        hardwareVolumeOnly: false,
+        preferBridge: false,
+        bootSystemVolume: { supported: false, volume: 0.2, muted: true, source: "browser" },
+      }),
+    ).toEqual({ synced: false, source: "browser", volume: 1, muted: false });
   });
 
   it("gates 2-way host macOS volume sync to loopback desktop and authenticated owner on macOS", async () => {
@@ -1826,6 +1864,20 @@ describe("macOS 2-way system volume sync API and helpers", () => {
     });
     expect(localGet.statusCode).toBe(200);
     expect(localGet.json()).toEqual({
+      supported: true,
+      volume: 0.44,
+      muted: false,
+      source: "macos",
+    });
+
+    // /api/bootstrap embeds live host systemVolume on frame 0 for loopback desktop (no unauthenticated leak)
+    const localBoot = await app.inject({
+      method: "GET",
+      url: "/api/bootstrap?limit=2",
+      headers: { host: "127.0.0.1:3220", "user-agent": macDesktopUa },
+    });
+    expect(localBoot.statusCode).toBe(200);
+    expect(localBoot.json().systemVolume).toEqual({
       supported: true,
       volume: 0.44,
       muted: false,
@@ -1876,6 +1928,19 @@ describe("macOS 2-way system volume sync API and helpers", () => {
     });
     expect(ownerMacGet.statusCode).toBe(200);
     expect(ownerMacGet.json()).toEqual({
+      supported: true,
+      volume: 0.62,
+      muted: false,
+      source: "macos",
+    });
+
+    const ownerMacBoot = await app.inject({
+      method: "GET",
+      url: "/api/bootstrap?limit=2",
+      headers: { ...tunnelHeaders, cookie: ownerCookie, "user-agent": macDesktopUa },
+    });
+    expect(ownerMacBoot.statusCode).toBe(200);
+    expect(ownerMacBoot.json().systemVolume).toEqual({
       supported: true,
       volume: 0.62,
       muted: false,
@@ -1946,6 +2011,14 @@ describe("macOS 2-way system volume sync API and helpers", () => {
     });
     expect(acc2MacGet.statusCode).toBe(200);
     expect(acc2MacGet.json().supported).toBe(false);
+
+    const acc2MacBoot = await app.inject({
+      method: "GET",
+      url: "/api/bootstrap?limit=2",
+      headers: { ...tunnelHeaders, cookie: acc2Cookie, "user-agent": macDesktopUa },
+    });
+    expect(acc2MacBoot.statusCode).toBe(200);
+    expect(acc2MacBoot.json().systemVolume).toBeUndefined();
 
     const acc2MacPut = await app.inject({
       method: "PUT",
@@ -2329,6 +2402,7 @@ describe("macOS 2-way system volume sync API and helpers", () => {
       expect(unauthBody.auth.authenticated).toBe(false);
       expect(unauthBody.feed).toBeUndefined();
       expect(unauthBody.topics).toBeUndefined();
+      expect(unauthBody.systemVolume).toBeUndefined();
 
       // 2. Authenticated /api/bootstrap collapses auth + topics + interactions + settings + feed in 1 Brotli response
       const authBoot = await bootApp.inject({

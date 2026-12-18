@@ -9,13 +9,33 @@ import {
   type MobilePlaybackSheetProps,
 } from "../src/components/mobile-playback-sheet.js";
 import { VideoCard } from "../src/components/video-card.js";
+import { VolumeControl } from "../src/components/volume-control.js";
 import {
+  computeHoldRewindTime,
+  computeHoldSpeedOutwardStep,
+  computeHoldStepTime,
   exceededMobileLongPressSlop,
+  getOrderedHoldSpeedRates,
   isInteractiveLongPressTarget,
+  MOBILE_HOLD_SPEED_DEFAULT_INDEX,
+  MOBILE_HOLD_SPEED_DELAY_MS,
+  MOBILE_HOLD_SPEED_MIN_STEP_PX,
+  MOBILE_HOLD_SPEED_RATE,
+  MOBILE_HOLD_SPEED_RATES,
+  MOBILE_HOLD_SPEED_STEP_PX,
   MOBILE_SETTINGS_LONG_PRESS_MS,
+  resolveHoldSeekHlsBufferSeconds,
+  resolveHoldSeekSpeed,
+  resolveMobileLongPressZone,
   shouldEnableMobileLongPress,
   triggerMobileHaptic,
 } from "../src/lib/mobile-long-press.js";
+import {
+  clampSeekTime,
+  resolveScrubberKeyboardTarget,
+  resolveScrubberTimeFromPoint,
+  resolveSeekableDuration,
+} from "../src/lib/playback-scrubber.js";
 import { SubtitleSettingsProvider } from "../src/lib/subtitle-settings-context.js";
 
 function makeHeaderProps(overrides: Partial<FeedHeaderProps> = {}): FeedHeaderProps {
@@ -220,6 +240,305 @@ describe("mobile long-press helpers", () => {
     triggerMobileHaptic("light");
     expect(vibrate).toHaveBeenCalledWith(10);
   });
+
+  it("splits viewport long-press into left/center/right zones in portrait and rotated landscape fullscreen", () => {
+    expect(MOBILE_HOLD_SPEED_RATE).toBe(2);
+    expect(MOBILE_HOLD_SPEED_DELAY_MS).toBeLessThan(MOBILE_SETTINGS_LONG_PRESS_MS);
+
+    const portraitRect = { left: 0, top: 0, width: 390, height: 844 };
+    expect(resolveMobileLongPressZone({ clientX: 60, clientY: 400, rect: portraitRect })).toBe(
+      "left",
+    );
+    expect(resolveMobileLongPressZone({ clientX: 195, clientY: 400, rect: portraitRect })).toBe(
+      "center",
+    );
+    expect(resolveMobileLongPressZone({ clientX: 330, clientY: 400, rect: portraitRect })).toBe(
+      "right",
+    );
+    expect(
+      resolveMobileLongPressZone({
+        clientX: 100,
+        clientY: 100,
+        rect: { left: 0, top: 0, width: 0, height: 0 },
+      }),
+    ).toBe("center");
+
+    const rotatedRect = { left: 0, top: 0, width: 390, height: 800 };
+    expect(
+      resolveMobileLongPressZone({ clientX: 200, clientY: 120, rect: rotatedRect, rotated90: true }),
+    ).toBe("left");
+    expect(
+      resolveMobileLongPressZone({ clientX: 200, clientY: 400, rect: rotatedRect, rotated90: true }),
+    ).toBe("center");
+    expect(
+      resolveMobileLongPressZone({ clientX: 200, clientY: 680, rect: rotatedRect, rotated90: true }),
+    ).toBe("right");
+  });
+
+  it("steps 2x hold-rewind clock smoothly while clamping stalls and zero floor", () => {
+    expect(computeHoldRewindTime({ currentSec: 10, elapsedMs: 100 })).toBeCloseTo(9.8, 5);
+    expect(computeHoldRewindTime({ currentSec: 10, elapsedMs: 5000 })).toBeCloseTo(9.7, 5);
+    expect(computeHoldRewindTime({ currentSec: 0.1, elapsedMs: 100 })).toBe(0);
+    expect(computeHoldRewindTime({ currentSec: 5, elapsedMs: -25 })).toBe(5);
+    expect(
+      computeHoldStepTime({
+        currentSec: 10,
+        elapsedMs: 200,
+        direction: "forward",
+        rate: 5,
+        durationSec: 10.5,
+        maxElapsedMs: 250,
+      }),
+    ).toBeCloseTo(10.5, 5);
+    expect(
+      computeHoldStepTime({
+        currentSec: 10,
+        elapsedMs: 200,
+        direction: "rewind",
+        rate: 3,
+        maxElapsedMs: 250,
+      }),
+    ).toBeCloseTo(9.4, 5);
+  });
+
+  it("orders hold-speed tiers symmetrically and resolves mirror drag gestures on right and left edges", () => {
+    expect(MOBILE_HOLD_SPEED_RATES).toEqual([1.5, 2, 3, 5]);
+    expect(MOBILE_HOLD_SPEED_DEFAULT_INDEX).toBe(1);
+    expect(getOrderedHoldSpeedRates("forward")).toEqual([1.5, 2, 3, 5]);
+    expect(getOrderedHoldSpeedRates("rewind")).toEqual([5, 3, 2, 1.5]);
+
+    const edgeMin = 0;
+    const edgeMax = 390;
+
+    // Right edge (forward): right increases (2 -> 3 -> 5), left decreases (2 -> 1.5)
+    const rightUp3 = resolveHoldSeekSpeed({
+      currentIndex: 1,
+      anchorPos: 310,
+      pointerPos: 338,
+      edgeMin,
+      edgeMax,
+      direction: "forward",
+    });
+    expect(rightUp3.rate).toBe(3);
+    const rightUp5 = resolveHoldSeekSpeed({
+      currentIndex: rightUp3.index,
+      anchorPos: rightUp3.anchorPos,
+      pointerPos: 366,
+      edgeMin,
+      edgeMax,
+      direction: "forward",
+      stepOut: rightUp3.stepOut,
+    });
+    expect(rightUp5.rate).toBe(5);
+    const rightDown15 = resolveHoldSeekSpeed({
+      currentIndex: 1,
+      anchorPos: 310,
+      pointerPos: 282,
+      edgeMin,
+      edgeMax,
+      direction: "forward",
+    });
+    expect(rightDown15.rate).toBe(1.5);
+
+    // Left edge (rewind): exact mirror — left increases (2 -> 3 -> 5), right decreases (2 -> 1.5)
+    const leftUp3 = resolveHoldSeekSpeed({
+      currentIndex: 1,
+      anchorPos: 80,
+      pointerPos: 52,
+      edgeMin,
+      edgeMax,
+      direction: "rewind",
+    });
+    expect(leftUp3.rate).toBe(3);
+    const leftUp5 = resolveHoldSeekSpeed({
+      currentIndex: leftUp3.index,
+      anchorPos: leftUp3.anchorPos,
+      pointerPos: 24,
+      edgeMin,
+      edgeMax,
+      direction: "rewind",
+      stepOut: leftUp3.stepOut,
+    });
+    expect(leftUp5.rate).toBe(5);
+    const leftDown15 = resolveHoldSeekSpeed({
+      currentIndex: 1,
+      anchorPos: 80,
+      pointerPos: 108,
+      edgeMin,
+      edgeMax,
+      direction: "rewind",
+    });
+    expect(leftDown15.rate).toBe(1.5);
+  });
+
+  it("applies hysteresis, edge-aware outward compression, and soft anchor follow past 1.5x", () => {
+    // Hysteresis prevents flicker when pulling back slightly from 3x (338 -> 334 stays 3x; 331 drops to 2x)
+    expect(
+      resolveHoldSeekSpeed({
+        currentIndex: 2,
+        anchorPos: 310,
+        pointerPos: 334,
+        edgeMin: 0,
+        edgeMax: 390,
+        direction: "forward",
+      }).rate,
+    ).toBe(3);
+    expect(
+      resolveHoldSeekSpeed({
+        currentIndex: 2,
+        anchorPos: 310,
+        pointerPos: 331,
+        edgeMin: 0,
+        edgeMax: 390,
+        direction: "forward",
+      }).rate,
+    ).toBe(2);
+
+    // Compresses outward step when starting close to bezel, keeping a minimum jitter floor
+    const nearEdgeStep = computeHoldSpeedOutwardStep({
+      anchorPos: 344,
+      edgeMin: 0,
+      edgeMax: 390,
+      direction: "forward",
+    });
+    expect(nearEdgeStep).toBe(20);
+    expect(nearEdgeStep).toBeLessThan(MOBILE_HOLD_SPEED_STEP_PX);
+    expect(
+      computeHoldSpeedOutwardStep({
+        anchorPos: 382,
+        edgeMin: 0,
+        edgeMax: 390,
+        direction: "forward",
+      }),
+    ).toBe(MOBILE_HOLD_SPEED_MIN_STEP_PX);
+
+    // Soft-follow anchor lets a hold started near the bezel reach 3x/5x after sliding inward then back out
+    const slidIn = resolveHoldSeekSpeed({
+      currentIndex: 1,
+      anchorPos: 380,
+      pointerPos: 290,
+      edgeMin: 0,
+      edgeMax: 390,
+      direction: "forward",
+    });
+    expect(slidIn.rate).toBe(1.5);
+    expect(slidIn.anchorPos).toBe(338);
+    // Idempotent for identical coordinates (e.g., duplicate pointermove + touchmove)
+    expect(
+      resolveHoldSeekSpeed({
+        currentIndex: slidIn.index,
+        anchorPos: slidIn.anchorPos,
+        pointerPos: 290,
+        edgeMin: 0,
+        edgeMax: 390,
+        direction: "forward",
+        stepOut: slidIn.stepOut,
+      }),
+    ).toEqual(slidIn);
+    expect(
+      resolveHoldSeekSpeed({
+        currentIndex: slidIn.index,
+        anchorPos: slidIn.anchorPos,
+        pointerPos: 385,
+        edgeMin: 0,
+        edgeMax: 390,
+        direction: "forward",
+        stepOut: slidIn.stepOut,
+      }).rate,
+    ).toBe(5);
+
+    // Scales HLS forward buffer safely during hold fast-forward
+    expect(resolveHoldSeekHlsBufferSeconds(1.5, 8)).toBe(9);
+    expect(resolveHoldSeekHlsBufferSeconds(2, 8)).toBe(12);
+    expect(resolveHoldSeekHlsBufferSeconds(3, 8)).toBe(18);
+    expect(resolveHoldSeekHlsBufferSeconds(5, 8)).toBe(24);
+  });
+});
+
+describe("playback scrubber helpers", () => {
+  it("clamps seek targets and resolves safe seekable durations for native HLS edge cases", () => {
+    expect(clampSeekTime(-4, 40)).toBe(0);
+    expect(clampSeekTime(55, 40)).toBe(40);
+    expect(clampSeekTime(Number.NaN, 40)).toBe(0);
+    expect(clampSeekTime(10, 0)).toBe(0);
+
+    const makeRanges = (end: number) => ({ length: 1, end: () => end });
+    expect(resolveSeekableDuration({ duration: 42, seekable: makeRanges(41.96) }, 42, 42)).toBe(
+      41.96,
+    );
+    // Keep full duration if browser only reports an early partial seekable range
+    expect(resolveSeekableDuration({ duration: 42, seekable: makeRanges(4) }, 42, 42)).toBe(42);
+    // Handle native HLS Infinity duration before VOD endlist finishes parsing
+    expect(
+      resolveSeekableDuration({ duration: Number.POSITIVE_INFINITY, seekable: makeRanges(63.5) }),
+    ).toBe(63.5);
+    // Fall back gracefully when metadata or seekable getter throws
+    expect(
+      resolveSeekableDuration(
+        {
+          duration: Number.NaN,
+          seekable: {
+            length: 1,
+            end: () => {
+              throw new RangeError("IndexSizeError");
+            },
+          },
+        },
+        0,
+        30,
+      ),
+    ).toBe(30);
+    expect(resolveSeekableDuration(null, 0, null)).toBe(0);
+  });
+
+  it("maps tap/drag coordinates to timestamps across standard and rotated 90deg bars", () => {
+    const rect = { left: 20, top: 700, width: 300, height: 36 };
+    expect(resolveScrubberTimeFromPoint({ clientX: 20, clientY: 718, rect, duration: 60 })).toBe(0);
+    expect(resolveScrubberTimeFromPoint({ clientX: 170, clientY: 710, rect, duration: 60 })).toBe(
+      30,
+    );
+    expect(resolveScrubberTimeFromPoint({ clientX: 400, clientY: 718, rect, duration: 60 })).toBe(
+      60,
+    );
+    expect(resolveScrubberTimeFromPoint({ clientX: -10, clientY: 718, rect, duration: 60 })).toBe(
+      0,
+    );
+
+    const rotated = { left: 10, top: 40, width: 32, height: 600 };
+    expect(
+      resolveScrubberTimeFromPoint({
+        clientX: 25,
+        clientY: 190,
+        rect: rotated,
+        duration: 100,
+        rotated90: true,
+      }),
+    ).toBe(25);
+    expect(
+      resolveScrubberTimeFromPoint({
+        clientX: 25,
+        clientY: 40,
+        rect: { left: 0, top: 0, width: 0, height: 0 },
+        duration: 100,
+        fallbackSec: 12,
+      }),
+    ).toBe(12);
+  });
+
+  it("computes keyboard slider seek targets", () => {
+    expect(resolveScrubberKeyboardTarget({ key: "ArrowRight", currentSec: 10, duration: 60 })).toBe(
+      15,
+    );
+    expect(resolveScrubberKeyboardTarget({ key: "ArrowLeft", currentSec: 2, duration: 60 })).toBe(
+      0,
+    );
+    expect(resolveScrubberKeyboardTarget({ key: "PageUp", currentSec: 10, duration: 200 })).toBe(
+      30,
+    );
+    expect(resolveScrubberKeyboardTarget({ key: "Home", currentSec: 25, duration: 60 })).toBe(0);
+    expect(resolveScrubberKeyboardTarget({ key: "End", currentSec: 25, duration: 60 })).toBe(60);
+    expect(resolveScrubberKeyboardTarget({ key: "Enter", currentSec: 25, duration: 60 })).toBeNull();
+  });
 });
 
 describe("MobilePlaybackSheet", () => {
@@ -242,6 +561,7 @@ describe("MobilePlaybackSheet", () => {
     expect(html).toContain("Đổi track phụ đề");
     expect(html).toContain("Xem hồ sơ kênh @nhathao");
     expect(html).toContain("Chi tiết &amp; bản chép lời");
+    expect(html).toContain("Giữ giữa: cài đặt · Trái/phải: tua (trượt 1.5x–5x)");
   });
 
   it("renders carousel toggles and hides video speed/quality when used in carousel player", () => {
@@ -388,5 +708,23 @@ describe("VideoCard avatar-to-profile & clean view controls", () => {
 
     expect(html).toContain("Hiện giao diện");
     expect(html).not.toContain('class="od-mobile-sub-rail"');
+  });
+
+  it("keeps the actual machine volume level on VolumeControl while browser autoplay is blocked", () => {
+    const html = renderToStaticMarkup(
+      createElement(VolumeControl, {
+        displayedVolume: 0.39,
+        autoplayBlocked: true,
+        systemSynced: true,
+        systemSource: "macos",
+        onToggleMute: () => undefined,
+        onChangeVolume: () => undefined,
+      }),
+    );
+
+    expect(html).toContain(">39%<");
+    expect(html).toContain('aria-valuenow="39"');
+    expect(html).toContain(">Mac<");
+    expect(html).toContain('aria-label="Mở âm thanh (trình duyệt đang tạm chặn tự phát)"');
   });
 });

@@ -94,6 +94,42 @@ describe("feed startup", () => {
 });
 
 describe("HLS startup", () => {
+  it("prefers hls.js in Chrome with usable AVC and AAC Media Source support", async () => {
+    const { preferNativeHls } = await import("../src/lib/video-accelerator.js");
+    const isTypeSupported = vi.fn(() => true);
+    vi.stubGlobal("window", { chrome: {}, MediaSource: { isTypeSupported } });
+    vi.stubGlobal("document", { createElement: () => ({ canPlayType: () => "probably" }) });
+    expect(preferNativeHls("auto")).toBe(false);
+    expect(preferNativeHls("auto")).toBe(false);
+    expect(isTypeSupported).toHaveBeenCalledOnce();
+  });
+
+  it("retains native HLS if Chrome cannot use the warehouse codecs via MSE", async () => {
+    const { preferNativeHls } = await import("../src/lib/video-accelerator.js");
+    vi.stubGlobal("window", { chrome: {}, MediaSource: { isTypeSupported: () => false } });
+    vi.stubGlobal("document", { createElement: () => ({ canPlayType: () => "probably" }) });
+    expect(preferNativeHls("auto")).toBe(true);
+  });
+
+  it("keeps the shell managed and falls back to native HLS on older WebKit", async () => {
+    const { preferNativeHls } = await import("../src/lib/video-accelerator.js");
+    vi.stubGlobal("navigator", { userAgent: "Version/18.5 Mobile/15E148 Safari/604.1" });
+    vi.stubGlobal("window", { ManagedMediaSource: {}, __RUB_NATIVE_CACHE__: true });
+    vi.stubGlobal("document", { createElement: () => ({ canPlayType: () => "maybe" }) });
+    expect(preferNativeHls("auto")).toBe(false);
+    vi.stubGlobal("window", { ManagedMediaSource: {} });
+    expect(preferNativeHls("auto")).toBe(true);
+  });
+
+  it("uses managed playback in modern WebKit outside the iOS shell", async () => {
+    const { preferNativeHls } = await import("../src/lib/video-accelerator.js");
+    const managed = { isTypeSupported: () => true };
+    vi.stubGlobal("window", { ManagedMediaSource: managed });
+    vi.stubGlobal("ManagedMediaSource", managed);
+    vi.stubGlobal("document", { createElement: () => ({ canPlayType: () => "probably" }) });
+    expect(preferNativeHls("auto")).toBe(false);
+  });
+
   it("uses native playback only for automatic quality on compatible devices", async () => {
     const { preferNativeHls } = await import("../src/lib/video-accelerator.js");
     const canPlayType = vi.fn(() => "maybe");
@@ -117,9 +153,9 @@ describe("HLS startup", () => {
     const video = { currentTime: 10, playbackRate: 1, readyState: 4 };
     const fast = { effectiveType: "4g", downlink: 8 };
     expect(canPrimeNextHls(video, 13, false, fast)).toBe(true);
-    expect(canPrimeNextHls(video, 12, false, fast)).toBe(false);
-    expect(canPrimeNextHls(video, 12, true, fast)).toBe(true);
-    expect(canPrimeNextHls(video, 11, true, fast)).toBe(false);
+    expect(canPrimeNextHls(video, 12, false, fast)).toBe(true);
+    expect(canPrimeNextHls(video, 11.9, false, fast)).toBe(false);
+    expect(canPrimeNextHls(video, 11, true, fast)).toBe(true);
     expect(canPrimeNextHls({ ...video, playbackRate: 2 }, 13, false, fast)).toBe(false);
     expect(canPrimeNextHls({ ...video, readyState: 2 }, 13, true, fast)).toBe(false);
     expect(canPrimeNextHls(video, 13, false, { ...fast, saveData: true })).toBe(false);
@@ -147,5 +183,70 @@ describe("HLS startup", () => {
     ]) {
       expect(resolveSlidePreloadMode({ ...base, ...change })).toBe("none");
     }
+  });
+
+  it("uses measured playback runway when WebKit has no Network Information API", () => {
+    vi.stubGlobal("navigator", {});
+    const video = { currentTime: 3, playbackRate: 1, readyState: 4 };
+    expect(canPrimeNextHls(video, 6, false)).toBe(true);
+    expect(canPrimeNextHls(video, 5, false)).toBe(true);
+    expect(canPrimeNextHls({ ...video, readyState: 3 }, 6, false)).toBe(false);
+    expect(canPrimeNextHls({ ...video, playbackRate: 2 }, 6, false)).toBe(false);
+  });
+
+  it("restricts the second speculative player to ready HLS in Auto with sufficient resources", async () => {
+    const { canPrimeSecondHls } = await import("../src/lib/video-accelerator.js");
+    const video = { key: "a", mediaKind: "video", hlsUrl: "/a.m3u8", hlsReady: true } as const;
+    const next = { ...video, key: "b", hlsUrl: "/b.m3u8" };
+    vi.stubGlobal("navigator", {});
+    expect(canPrimeSecondHls(video, next)).toBe(true);
+    expect(canPrimeSecondHls(video, { ...next, hlsReady: false })).toBe(false);
+    expect(canPrimeSecondHls(video, undefined)).toBe(false);
+    expect(canPrimeSecondHls({ ...video, hlsUrl: null }, next)).toBe(false);
+    vi.stubGlobal("navigator", { deviceMemory: 4 });
+    expect(canPrimeSecondHls(video, next)).toBe(false);
+    vi.stubGlobal("navigator", { connection: { effectiveType: "3g", downlink: 6 } });
+    expect(canPrimeSecondHls(video, next)).toBe(false);
+    vi.stubGlobal("navigator", { connection: { effectiveType: "4g", downlink: 10 } });
+    vi.stubGlobal("window", { localStorage: { getItem: () => "original" } });
+    expect(canPrimeSecondHls(video, next)).toBe(false);
+  });
+
+  it("primes +2 only when +1 is playable and preserves the same player during handoff", () => {
+    const args = {
+      active: 0,
+      settledActive: 0,
+      activeReady: true,
+      next1Ready: true,
+      next1Playable: true,
+      primeSecondHls: true,
+      saveData: false,
+      index: 2,
+    };
+    expect(resolveSlidePreloadMode(args)).toBe("auto");
+    for (const change of [
+      { index: 3 },
+      { activeReady: false },
+      { activeBuffering: true },
+      { next1Playable: false },
+      { saveData: true },
+      { settledActive: 1 },
+    ]) {
+      expect(resolveSlidePreloadMode({ ...args, ...change })).toBe("none");
+    }
+    expect(resolveSlidePreloadMode({ ...args, secondPlayable: true, activeBuffering: true })).toBe(
+      "metadata",
+    );
+    const moving = {
+      ...args,
+      active: 1,
+      activeReady: false,
+      next1Playable: false,
+      primeSecondHls: false,
+      retainNextHls: true,
+    };
+    expect(resolveSlidePreloadMode(moving)).toBe("auto");
+    expect(resolveSlidePreloadMode({ ...moving, activeBuffering: true })).toBe("metadata");
+    expect(resolveSlidePreloadMode({ ...moving, index: 3 })).toBe("none");
   });
 });

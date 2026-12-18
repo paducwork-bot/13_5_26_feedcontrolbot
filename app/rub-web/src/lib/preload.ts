@@ -1,3 +1,7 @@
+// Matches the server's nominal HLS segment duration. Playback itself keeps a
+// larger buffer, so a slow request for the next segment need not stall viewing.
+export const PREVIEW_SECONDS = 2;
+
 export type SlidePreloadMode = "active" | "auto" | "metadata" | "none";
 
 export interface PreloadWindowInput {
@@ -7,10 +11,15 @@ export interface PreloadWindowInput {
   activeReady: boolean;
   activeBuffering?: boolean;
   primeNextHls?: boolean;
+  /** Opt in to preparing a second consecutive HLS clip after +1 can play. */
+  primeSecondHls?: boolean;
+  secondPlayable?: boolean;
+  /** Keep the player started at +2 when a forward swipe makes it +1. */
+  retainNextHls?: boolean;
   next1Ready: boolean;
   /** True when the next video slide is already mounted and playable; preserves its buffer without extra fetches. */
   next1Playable?: boolean;
-  /** True when the user explicitly attempted to scroll down while next slide was not playable yet. */
+  /** The next video is already entering the viewport during a forward drag. */
   forceNextPreload?: boolean;
   saveData: boolean;
   /** Optional video-relative neighbor indices so exercise slides never starve video HLS preload. */
@@ -28,7 +37,7 @@ export interface VideoPlayableCheckInput {
 
 /**
  * Determines whether a preloaded `<video>` has decoded enough media to start playing
- * immediately when the user scrolls down (TikTok-style load-gated scroll):
+ * immediately. Used for decoder retention, never to restrict scrolling.
  * - `readyState >= 3` (HAVE_FUTURE_DATA / HAVE_ENOUGH_DATA): always immediately playable.
  * - `readyState === 2` (HAVE_CURRENT_DATA): only playable when enough ahead runway is
  *   buffered (>= 1.5s, or >= 50% / near EOF on very short clips), handling Safari/WebKit
@@ -58,16 +67,14 @@ export function isVideoElementPlayable(input: VideoPlayableCheckInput): boolean 
 /**
  * Computes the preload state for each slide in the vertical feed.
  *
- * Lean, bufferbloat-free strategy:
- * - Active slide always plays immediately ("active") with 100% of upload bandwidth.
- * - Previous video slide stays mounted paused ("metadata") so swiping back up is instant.
- * - ONLY the single next video slide preloads ("auto", or "metadata" on Save-Data) AFTER
+ * - The active slide takes priority over speculative loading.
+ * - The previous video stays mounted and paused for a reverse swipe.
+ * - The next video slide preloads ("auto", or "metadata" on Save-Data) AFTER
  *   scrolling settles and the active buffer is healthy or eligible for early HLS loading.
- *   If the user explicitly tries to scroll down while lagging (`forceNextPreload`), the next
- *   video is immediately promoted to "auto" so active-slide lag never deadlocks forward scrolling.
+ *   A forward drag can promote the incoming video earlier unless Save-Data is on.
  *   Exercise slides placed between videos never consume or displace the next-video preload slot.
- * - Slides beyond that stay unmounted ("none", poster thumbnails pre-warmed via Image)
- *   to keep hardware HEVC decoders <= 3 and avoid background upload congestion.
+ * - A healthy feed can also prepare a second consecutive HLS clip. Other slides
+ *   stay unmounted ("none", poster thumbnails pre-warmed via Image).
  */
 export function resolveSlidePreloadMode({
   index,
@@ -76,6 +83,9 @@ export function resolveSlidePreloadMode({
   activeReady,
   activeBuffering = false,
   primeNextHls = false,
+  primeSecondHls = false,
+  secondPlayable = false,
+  retainNextHls = false,
   next1Playable = false,
   forceNextPreload = false,
   saveData,
@@ -91,10 +101,18 @@ export function resolveSlidePreloadMode({
   const isNextVideo =
     nextVideoIndex !== undefined ? index === nextVideoIndex : index - active === 1;
 
-  // User explicitly attempted to scroll down while next slide wasn't playable yet:
-  // immediately load the next video so lag on the current video never traps the user.
-  if (isNextVideo && forceNextPreload) {
+  if (isNextVideo && forceNextPreload && !saveData) {
     return "auto";
+  }
+
+  if (isNextVideo && retainNextHls && !saveData) {
+    return activeBuffering ? "metadata" : "auto";
+  }
+
+  // A second swipe can reach this video before the first swipe settles.
+  // Keep its decoded frame even if the active buffer briefly dips.
+  if (!isNextVideo && index === active + 2 && secondPlayable && !saveData) {
+    return "metadata";
   }
 
   // Wait until fling/rapid scrolling settles before kicking off forward preloads,
@@ -113,6 +131,10 @@ export function resolveSlidePreloadMode({
 
   if (isNextVideo) {
     return saveData ? "metadata" : "auto";
+  }
+
+  if (primeSecondHls && index === active + 2 && activeReady && next1Playable && !saveData) {
+    return "auto";
   }
 
   return "none";
@@ -143,13 +165,14 @@ export function findAdjacentVideoSlideIndices(
   return { prevVideoIndex, nextVideoIndex };
 }
 
-interface NetworkInformationLike {
+export interface NetworkInformationLike {
   saveData?: boolean;
   effectiveType?: string;
   downlink?: number;
 }
 
-// Only advance the next player on known fast links. The wider SW queue keeps
+// WebKit generally omits Network Information. Fall back to the player's own
+// HAVE_ENOUGH_DATA and measured runway there. The wider SW queue keeps
 // its original 5s gate. Hysteresis avoids remounting a player between segments.
 export function canPrimeNextHls(
   video: Pick<HTMLVideoElement, "readyState" | "currentTime" | "playbackRate">,
@@ -159,10 +182,14 @@ export function canPrimeNextHls(
     globalThis.navigator as Navigator & { connection?: NetworkInformationLike }
   )?.connection,
 ): boolean {
-  if (connection?.saveData || connection?.effectiveType !== "4g") return false;
-  if ((connection.downlink ?? 0) < 8 || video.readyState < (alreadyPrimed ? 3 : 4)) return false;
+  if (connection && !isFastPreloadLink(connection)) return false;
+  if (video.readyState < (alreadyPrimed ? 3 : 4)) return false;
   const ahead = bufferedEnd - video.currentTime;
-  return ahead >= (alreadyPrimed ? 2 : 3) * Math.max(1, video.playbackRate);
+  return ahead >= (alreadyPrimed ? 1 : PREVIEW_SECONDS) * Math.max(1, video.playbackRate);
+}
+
+export function isFastPreloadLink(connection: NetworkInformationLike): boolean {
+  return !connection.saveData && connection.effectiveType === "4g" && (connection.downlink ?? 0) >= 8;
 }
 
 export function isSaveDataConnection(): boolean {

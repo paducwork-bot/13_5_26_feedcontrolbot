@@ -7,6 +7,9 @@ import { DatabaseSync } from "node:sqlite";
 import {
   type ClozeExerciseCard,
   type CognitiveTier,
+  type CommentAiStatus,
+  type CommentAuthorRole,
+  type CommentSource,
   DEFAULT_LANGUAGE_SKILLS,
   DEFAULT_PLAYBACK_PREFERENCES,
   DEFAULT_PROFILE_TASTE_PREFS,
@@ -30,6 +33,8 @@ import {
   type TimeBucket,
   type UserLearningLanguageProfile,
   userLearningLanguageProfileSchema,
+  type VideoComment,
+  type VideoCommentThread,
   type ViewerEventType,
   type WatchMicroSignals,
   watchSignalsSchema,
@@ -65,6 +70,7 @@ import type { SubtitleTranslationCacheAdapter } from "./subtitles.js";
 export const DEFAULT_USER_ID = "owner";
 export const ONLYDICT_PROVIDER = "onlydict";
 const DEFAULT_DISPLAY_NAME = "Anh Đức (Chính)";
+const AI_COMMENT_DISPLAY_NAME = "Rub AI";
 const DEFAULT_DESCRIPTION = "Hồ sơ xem mặc định trên rub-web (đồng bộ điện thoại & Mac)";
 const LONG_TERM_HALF_LIFE_DAYS = 14;
 const MAX_EVENTS_PER_USER = 5000;
@@ -757,6 +763,45 @@ export class RecoStore {
         PRIMARY KEY (user_id, surface, language),
         FOREIGN KEY (user_id) REFERENCES viewer_profiles(user_id) ON DELETE CASCADE
       );
+
+      CREATE TABLE IF NOT EXISTS video_comments (
+        id TEXT PRIMARY KEY,
+        video_key TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        parent_id TEXT,
+        reply_to_user_id TEXT,
+        reply_to_display_name TEXT,
+        author_role TEXT NOT NULL DEFAULT 'user',
+        body TEXT NOT NULL,
+        video_time_sec REAL,
+        source TEXT NOT NULL DEFAULT 'feed',
+        pinned INTEGER NOT NULL DEFAULT 0,
+        ai_status TEXT NOT NULL DEFAULT 'open',
+        ai_note TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES viewer_profiles(user_id) ON DELETE CASCADE,
+        FOREIGN KEY (parent_id) REFERENCES video_comments(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_video_comments_video_parent
+        ON video_comments(user_id, video_key, parent_id, pinned DESC, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_video_comments_parent_created
+        ON video_comments(parent_id, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_video_comments_user_created
+        ON video_comments(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_video_comments_ai_status
+        ON video_comments(ai_status, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS video_comment_likes (
+        comment_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (comment_id, user_id),
+        FOREIGN KEY (comment_id) REFERENCES video_comments(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES viewer_profiles(user_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_video_comment_likes_user
+        ON video_comment_likes(user_id);
     `);
 
     this.migrateProfileColumns();
@@ -1154,6 +1199,11 @@ export class RecoStore {
       this.db.prepare(`DELETE FROM viewer_watch_event_dedupe WHERE user_id = ?`).run(userId);
       this.db.prepare(`DELETE FROM viewer_focus_state WHERE user_id = ?`).run(userId);
       this.db.prepare(`DELETE FROM viewer_exercise_surface_state WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM video_comment_likes WHERE user_id = ?`).run(userId);
+      this.db.prepare(`DELETE FROM video_comments WHERE user_id = ?`).run(userId);
+      this.db
+        .prepare(`UPDATE video_comments SET reply_to_user_id = NULL WHERE reply_to_user_id = ?`)
+        .run(userId);
       this.db.prepare(`DELETE FROM viewer_feature_affinities WHERE user_id = ?`).run(userId);
       this.db.prepare(`DELETE FROM viewer_time_affinities WHERE user_id = ?`).run(userId);
 
@@ -1324,6 +1374,7 @@ export class RecoStore {
     displayName: string;
     likedKeys: string[];
     savedKeys: string[];
+    commentCounts: Record<string, number>;
   } {
     const profile = this.ensureProfile(userId);
     const likedRows = this.db
@@ -1345,6 +1396,7 @@ export class RecoStore {
       displayName: profile.displayName,
       likedKeys: likedRows.map((r) => r.video_key),
       savedKeys: savedRows.map((r) => r.video_key),
+      commentCounts: this.getCommentCounts(userId),
     };
   }
 
@@ -2970,12 +3022,18 @@ export class RecoStore {
       if (tempUserId !== canonicalUserId) {
         const tempProfile = this.getProfile(tempUserId);
         if (tempProfile) {
+          const hasComments = Boolean(
+            this.db
+              .prepare(`SELECT 1 FROM video_comments WHERE user_id = ? LIMIT 1`)
+              .get(tempUserId),
+          );
           const hasData =
             tempProfile.eventCount > 0 ||
             tempProfile.watchedVideos > 0 ||
             tempProfile.likedCount > 0 ||
             tempProfile.savedCount > 0 ||
-            tempProfile.learningProfiles.length > 0;
+            tempProfile.learningProfiles.length > 0 ||
+            hasComments;
           if (hasData) {
             this.db.exec("ROLLBACK");
             return {
@@ -4009,5 +4067,624 @@ export class RecoStore {
           ? r.surface
           : null,
     }));
+  }
+
+  private mapCommentRow(
+    row: {
+      id: string;
+      video_key: string;
+      user_id: string;
+      parent_id: string | null;
+      reply_to_display_name: string | null;
+      author_role: string;
+      body: string;
+      video_time_sec: number | null;
+      source: string;
+      pinned: number;
+      ai_status: string;
+      ai_note: string | null;
+      created_at: string;
+      updated_at: string;
+      profile_display_name: string | null;
+      like_count: number;
+      liked: number;
+    },
+    viewerUserId?: string,
+  ): VideoComment & { source: CommentSource; aiNote: string | null } {
+    const authorRole: CommentAuthorRole = row.author_role === "ai" ? "ai" : "user";
+    const aiStatus: CommentAiStatus = row.ai_status === "resolved" ? "resolved" : "open";
+    const source: CommentSource = row.source === "creator" ? "creator" : "feed";
+    const isEditableOwner =
+      viewerUserId !== undefined && row.user_id === viewerUserId && authorRole === "user";
+    const authorDisplayName =
+      authorRole === "ai"
+        ? AI_COMMENT_DISPLAY_NAME
+        : row.profile_display_name?.trim() || row.user_id;
+    return {
+      id: String(row.id),
+      videoKey: String(row.video_key),
+      parentId: row.parent_id ? String(row.parent_id) : null,
+      replyToDisplayName: row.reply_to_display_name ? String(row.reply_to_display_name) : null,
+      userId: String(row.user_id),
+      authorDisplayName,
+      authorRole,
+      body: String(row.body),
+      videoTimeSec:
+        typeof row.video_time_sec === "number" && Number.isFinite(row.video_time_sec)
+          ? row.video_time_sec
+          : null,
+      likeCount: Number(row.like_count ?? 0),
+      liked: Number(row.liked ?? 0) === 1,
+      pinned: Number(row.pinned ?? 0) === 1,
+      aiStatus,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      canEdit: isEditableOwner,
+      canDelete: isEditableOwner,
+      source,
+      aiNote: row.ai_note !== null && row.ai_note !== undefined ? String(row.ai_note) : null,
+    };
+  }
+
+  private toPublicComment(
+    item: VideoComment & { source: CommentSource; aiNote: string | null },
+  ): VideoComment {
+    const { source: _source, aiNote: _aiNote, ...publicComment } = item;
+    return publicComment;
+  }
+
+  private getCommentRowById(commentId: string, viewerUserId: string) {
+    return this.db
+      .prepare(
+        `SELECT
+           c.id,
+           c.video_key,
+           c.user_id,
+           c.parent_id,
+           c.reply_to_display_name,
+           c.author_role,
+           c.body,
+           c.video_time_sec,
+           c.source,
+           c.pinned,
+           c.ai_status,
+           c.ai_note,
+           c.created_at,
+           c.updated_at,
+           p.display_name AS profile_display_name,
+           (SELECT COUNT(*) FROM video_comment_likes l WHERE l.comment_id = c.id) AS like_count,
+           EXISTS(
+             SELECT 1 FROM video_comment_likes l WHERE l.comment_id = c.id AND l.user_id = ?
+           ) AS liked
+         FROM video_comments c
+         LEFT JOIN viewer_profiles p ON p.user_id = c.user_id
+         WHERE c.id = ?`,
+      )
+      .get(viewerUserId, commentId) as
+      | Parameters<RecoStore["mapCommentRow"]>[0]
+      | undefined;
+  }
+
+  getCommentCounts(userId: string): Record<string, number> {
+    const rows = this.db
+      .prepare(
+        `SELECT video_key, COUNT(*) AS cnt
+         FROM video_comments
+         WHERE user_id = ?
+         GROUP BY video_key`,
+      )
+      .all(userId) as unknown as Array<{ video_key: string; cnt: number }>;
+    const counts: Record<string, number> = {};
+    for (const row of rows) {
+      const cnt = Number(row.cnt ?? 0);
+      if (cnt > 0) counts[String(row.video_key)] = cnt;
+    }
+    return counts;
+  }
+
+  getVideoCommentCountSummary(
+    userId: string,
+    videoKey: string,
+  ): { totalCount: number; rootCount: number } {
+    const row = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_count,
+           COALESCE(SUM(CASE WHEN parent_id IS NULL THEN 1 ELSE 0 END), 0) AS root_count
+         FROM video_comments
+         WHERE user_id = ? AND video_key = ?`,
+      )
+      .get(userId, videoKey) as { total_count?: number; root_count?: number } | undefined;
+    return {
+      totalCount: Number(row?.total_count ?? 0),
+      rootCount: Number(row?.root_count ?? 0),
+    };
+  }
+
+  listVideoComments(input: {
+    userId: string;
+    videoKey: string;
+    cursor?: number;
+    limit?: number;
+  }): {
+    totalCount: number;
+    rootCount: number;
+    items: VideoCommentThread[];
+    nextCursor: number | null;
+  } {
+    const cursor = Math.max(0, Math.floor(input.cursor ?? 0));
+    const limit = Math.max(1, Math.min(100, Math.floor(input.limit ?? 30)));
+    const { totalCount, rootCount } = this.getVideoCommentCountSummary(
+      input.userId,
+      input.videoKey,
+    );
+    if (rootCount === 0 || cursor >= rootCount) {
+      return { totalCount, rootCount, items: [], nextCursor: null };
+    }
+
+    const rootRows = this.db
+      .prepare(
+        `SELECT
+           c.id, c.video_key, c.user_id, c.parent_id, c.reply_to_display_name,
+           c.author_role, c.body, c.video_time_sec, c.source, c.pinned,
+           c.ai_status, c.ai_note, c.created_at, c.updated_at,
+           p.display_name AS profile_display_name,
+           (SELECT COUNT(*) FROM video_comment_likes l WHERE l.comment_id = c.id) AS like_count,
+           EXISTS(
+             SELECT 1 FROM video_comment_likes l WHERE l.comment_id = c.id AND l.user_id = ?
+           ) AS liked
+         FROM video_comments c
+         LEFT JOIN viewer_profiles p ON p.user_id = c.user_id
+         WHERE c.user_id = ? AND c.video_key = ? AND c.parent_id IS NULL
+         ORDER BY c.pinned DESC, c.created_at DESC, c.rowid DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(input.userId, input.userId, input.videoKey, limit, cursor) as unknown as Array<
+      Parameters<RecoStore["mapCommentRow"]>[0]
+    >;
+
+    const rootIds = rootRows.map((row) => String(row.id));
+    const repliesByParent = new Map<string, VideoComment[]>();
+    if (rootIds.length > 0) {
+      const placeholders = rootIds.map(() => "?").join(", ");
+      const replyRows = this.db
+        .prepare(
+          `SELECT
+             c.id, c.video_key, c.user_id, c.parent_id, c.reply_to_display_name,
+             c.author_role, c.body, c.video_time_sec, c.source, c.pinned,
+             c.ai_status, c.ai_note, c.created_at, c.updated_at,
+             p.display_name AS profile_display_name,
+             (SELECT COUNT(*) FROM video_comment_likes l WHERE l.comment_id = c.id) AS like_count,
+             EXISTS(
+               SELECT 1 FROM video_comment_likes l WHERE l.comment_id = c.id AND l.user_id = ?
+             ) AS liked
+           FROM video_comments c
+           LEFT JOIN viewer_profiles p ON p.user_id = c.user_id
+           WHERE c.user_id = ? AND c.parent_id IN (${placeholders})
+           ORDER BY c.created_at ASC, c.rowid ASC`,
+        )
+        .all(input.userId, input.userId, ...rootIds) as unknown as Array<
+        Parameters<RecoStore["mapCommentRow"]>[0]
+      >;
+      for (const row of replyRows) {
+        const mapped = this.toPublicComment(this.mapCommentRow(row, input.userId));
+        if (!mapped.parentId) continue;
+        const bucket = repliesByParent.get(mapped.parentId);
+        if (bucket) bucket.push(mapped);
+        else repliesByParent.set(mapped.parentId, [mapped]);
+      }
+    }
+
+    const items: VideoCommentThread[] = rootRows.map((row) => {
+      const root = this.toPublicComment(this.mapCommentRow(row, input.userId));
+      return {
+        ...root,
+        replies: repliesByParent.get(root.id) ?? [],
+      };
+    });
+    const nextCursor = cursor + items.length < rootCount ? cursor + items.length : null;
+    return { totalCount, rootCount, items, nextCursor };
+  }
+
+  createVideoComment(input: {
+    userId: string;
+    videoKey: string;
+    body: string;
+    parentId?: string | null;
+    videoTimeSec?: number | null;
+    source?: CommentSource;
+  }):
+    | { ok: true; comment: VideoComment; totalCount: number; rootCount: number }
+    | { ok: false; code: "PARENT_NOT_FOUND"; message: string } {
+    this.ensureProfile(input.userId);
+    const trimmedBody = input.body.trim();
+    const source: CommentSource = input.source === "creator" ? "creator" : "feed";
+    const videoTimeSec =
+      typeof input.videoTimeSec === "number" && Number.isFinite(input.videoTimeSec)
+        ? Math.max(0, Math.min(86400, Number(input.videoTimeSec.toFixed(2))))
+        : null;
+
+    let resolvedParentId: string | null = null;
+    let replyToUserId: string | null = null;
+    let replyToDisplayName: string | null = null;
+
+    if (input.parentId) {
+      const parent = this.db
+        .prepare(
+          `SELECT c.id, c.video_key, c.user_id, c.parent_id, c.author_role, p.display_name
+           FROM video_comments c
+           LEFT JOIN viewer_profiles p ON p.user_id = c.user_id
+           WHERE c.id = ? AND c.user_id = ? AND c.video_key = ?`,
+        )
+        .get(input.parentId, input.userId, input.videoKey) as
+        | {
+            id: string;
+            video_key: string;
+            user_id: string;
+            parent_id: string | null;
+            author_role: string;
+            display_name: string | null;
+          }
+        | undefined;
+      if (!parent) {
+        return {
+          ok: false,
+          code: "PARENT_NOT_FOUND",
+          message: "Không tìm thấy bình luận gốc để trả lời.",
+        };
+      }
+      // TikTok-style 1-level threading: replies to a reply stay attached to the root comment.
+      resolvedParentId = parent.parent_id ? String(parent.parent_id) : String(parent.id);
+      if (parent.parent_id !== null || parent.author_role === "ai") {
+        replyToUserId = String(parent.user_id);
+        replyToDisplayName =
+          parent.author_role === "ai"
+            ? AI_COMMENT_DISPLAY_NAME
+            : parent.display_name?.trim() || parent.user_id;
+      }
+    }
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO video_comments (
+           id, video_key, user_id, parent_id, reply_to_user_id, reply_to_display_name,
+           author_role, body, video_time_sec, source, pinned, ai_status, ai_note,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'user', ?, ?, ?, 0, 'open', NULL, ?, ?)`,
+      )
+      .run(
+        id,
+        input.videoKey,
+        input.userId,
+        resolvedParentId,
+        replyToUserId,
+        replyToDisplayName,
+        trimmedBody,
+        videoTimeSec,
+        source,
+        now,
+        now,
+      );
+
+    const row = this.getCommentRowById(id, input.userId)!;
+    const { totalCount, rootCount } = this.getVideoCommentCountSummary(
+      input.userId,
+      input.videoKey,
+    );
+    return {
+      ok: true,
+      comment: this.toPublicComment(this.mapCommentRow(row, input.userId)),
+      totalCount,
+      rootCount,
+    };
+  }
+
+  updateVideoComment(input: {
+    userId: string;
+    commentId: string;
+    body: string;
+  }):
+    | { ok: true; comment: VideoComment }
+    | { ok: false; statusCode: 403 | 404; code: "COMMENT_NOT_FOUND" | "FORBIDDEN"; message: string } {
+    const existing = this.getCommentRowById(input.commentId, input.userId);
+    if (!existing || existing.user_id !== input.userId) {
+      return {
+        ok: false,
+        statusCode: 404,
+        code: "COMMENT_NOT_FOUND",
+        message: "Không tìm thấy bình luận.",
+      };
+    }
+    if (existing.author_role !== "user") {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: "FORBIDDEN",
+        message: "Không thể chỉnh sửa phản hồi của AI.",
+      };
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`UPDATE video_comments SET body = ?, updated_at = ? WHERE id = ? AND user_id = ?`)
+      .run(input.body.trim(), now, input.commentId, input.userId);
+    const updated = this.getCommentRowById(input.commentId, input.userId)!;
+    return {
+      ok: true,
+      comment: this.toPublicComment(this.mapCommentRow(updated, input.userId)),
+    };
+  }
+
+  deleteVideoComment(input: {
+    userId: string;
+    commentId: string;
+  }):
+    | {
+        ok: true;
+        id: string;
+        videoKey: string;
+        deletedCount: number;
+        totalCount: number;
+        rootCount: number;
+      }
+    | { ok: false; statusCode: 403 | 404; code: "COMMENT_NOT_FOUND" | "FORBIDDEN"; message: string } {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.getCommentRowById(input.commentId, input.userId);
+      if (!existing || existing.user_id !== input.userId) {
+        this.db.exec("ROLLBACK");
+        return {
+          ok: false,
+          statusCode: 404,
+          code: "COMMENT_NOT_FOUND",
+          message: "Không tìm thấy bình luận.",
+        };
+      }
+      if (existing.author_role !== "user") {
+        this.db.exec("ROLLBACK");
+        return {
+          ok: false,
+          statusCode: 403,
+          code: "FORBIDDEN",
+          message: "Không thể xóa phản hồi của AI.",
+        };
+      }
+      const videoKey = String(existing.video_key);
+      const replyCountRow = this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM video_comments WHERE parent_id = ?`)
+        .get(input.commentId) as { cnt?: number } | undefined;
+      const deletedCount = 1 + Number(replyCountRow?.cnt ?? 0);
+      this.db
+        .prepare(`DELETE FROM video_comments WHERE id = ? AND user_id = ?`)
+        .run(input.commentId, input.userId);
+      const { totalCount, rootCount } = this.getVideoCommentCountSummary(input.userId, videoKey);
+      this.db.exec("COMMIT");
+      return {
+        ok: true,
+        id: input.commentId,
+        videoKey,
+        deletedCount,
+        totalCount,
+        rootCount,
+      };
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  toggleVideoCommentLike(input: {
+    userId: string;
+    commentId: string;
+    value: boolean;
+  }):
+    | { ok: true; id: string; liked: boolean; likeCount: number }
+    | { ok: false; code: "COMMENT_NOT_FOUND"; message: string } {
+    const existing = this.getCommentRowById(input.commentId, input.userId);
+    if (!existing || existing.user_id !== input.userId) {
+      return {
+        ok: false,
+        code: "COMMENT_NOT_FOUND",
+        message: "Không tìm thấy bình luận.",
+      };
+    }
+    this.ensureProfile(input.userId);
+    if (input.value) {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO video_comment_likes (comment_id, user_id, created_at)
+           VALUES (?, ?, ?)`,
+        )
+        .run(input.commentId, input.userId, new Date().toISOString());
+    } else {
+      this.db
+        .prepare(`DELETE FROM video_comment_likes WHERE comment_id = ? AND user_id = ?`)
+        .run(input.commentId, input.userId);
+    }
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM video_comment_likes WHERE comment_id = ?`)
+      .get(input.commentId) as { cnt?: number } | undefined;
+    return {
+      ok: true,
+      id: input.commentId,
+      liked: input.value,
+      likeCount: Number(countRow?.cnt ?? 0),
+    };
+  }
+
+  listInternalComments(input: {
+    status?: "open" | "resolved" | "all";
+    userId?: string;
+    videoKey?: string;
+    q?: string;
+    includeAi?: boolean;
+    cursor?: number;
+    limit?: number;
+  }): {
+    totalCount: number;
+    openCount: number;
+    resolvedCount: number;
+    items: Array<VideoComment & { source: CommentSource; aiNote: string | null }>;
+    nextCursor: number | null;
+  } {
+    const cursor = Math.max(0, Math.floor(input.cursor ?? 0));
+    const limit = Math.max(1, Math.min(200, Math.floor(input.limit ?? 50)));
+    const baseClauses: string[] = [];
+    const baseArgs: Array<string | number> = [];
+    if (input.userId) {
+      baseClauses.push("c.user_id = ?");
+      baseArgs.push(input.userId);
+    }
+    if (input.videoKey) {
+      baseClauses.push("c.video_key = ?");
+      baseArgs.push(input.videoKey);
+    }
+    if (input.includeAi === false) {
+      baseClauses.push("c.author_role = 'user'");
+    }
+    if (input.q) {
+      const escaped = input.q.replace(/[\\%_]/g, "\\$&");
+      baseClauses.push("(c.body LIKE ? ESCAPE '\\' OR COALESCE(c.ai_note, '') LIKE ? ESCAPE '\\')");
+      baseArgs.push(`%${escaped}%`, `%${escaped}%`);
+    }
+    const baseWhere = baseClauses.length > 0 ? `WHERE ${baseClauses.join(" AND ")}` : "";
+    const statusRow = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN c.ai_status = 'open' THEN 1 ELSE 0 END), 0) AS open_count,
+           COALESCE(SUM(CASE WHEN c.ai_status = 'resolved' THEN 1 ELSE 0 END), 0) AS resolved_count
+         FROM video_comments c ${baseWhere}`,
+      )
+      .get(...baseArgs) as { open_count?: number; resolved_count?: number } | undefined;
+    const openCount = Number(statusRow?.open_count ?? 0);
+    const resolvedCount = Number(statusRow?.resolved_count ?? 0);
+
+    const clauses = [...baseClauses];
+    const args = [...baseArgs];
+    if (input.status === "open" || input.status === "resolved") {
+      clauses.push("c.ai_status = ?");
+      args.push(input.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const totalCount =
+      input.status === "open"
+        ? openCount
+        : input.status === "resolved"
+          ? resolvedCount
+          : openCount + resolvedCount;
+
+    if (totalCount === 0 || cursor >= totalCount) {
+      return { totalCount, openCount, resolvedCount, items: [], nextCursor: null };
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT
+           c.id, c.video_key, c.user_id, c.parent_id, c.reply_to_display_name,
+           c.author_role, c.body, c.video_time_sec, c.source, c.pinned,
+           c.ai_status, c.ai_note, c.created_at, c.updated_at,
+           p.display_name AS profile_display_name,
+           (SELECT COUNT(*) FROM video_comment_likes l WHERE l.comment_id = c.id) AS like_count,
+           0 AS liked
+         FROM video_comments c
+         LEFT JOIN viewer_profiles p ON p.user_id = c.user_id
+         ${where}
+         ORDER BY c.pinned DESC, c.created_at DESC, c.rowid DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...args, limit, cursor) as unknown as Array<
+      Parameters<RecoStore["mapCommentRow"]>[0]
+    >;
+
+    const items = rows.map((row) => this.mapCommentRow(row));
+    const nextCursor = cursor + items.length < totalCount ? cursor + items.length : null;
+    return { totalCount, openCount, resolvedCount, items, nextCursor };
+  }
+
+  patchInternalComment(input: {
+    commentId: string;
+    aiStatus?: CommentAiStatus;
+    aiNote?: string | null;
+    pinned?: boolean;
+    replyBody?: string;
+  }):
+    | {
+        ok: true;
+        comment: VideoComment & { source: CommentSource; aiNote: string | null };
+        reply: (VideoComment & { source: CommentSource; aiNote: string | null }) | null;
+      }
+    | { ok: false; code: "COMMENT_NOT_FOUND"; message: string } {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.getCommentRowById(input.commentId, "");
+      if (!existing) {
+        this.db.exec("ROLLBACK");
+        return {
+          ok: false,
+          code: "COMMENT_NOT_FOUND",
+          message: "Không tìm thấy bình luận.",
+        };
+      }
+      const nextStatus: CommentAiStatus =
+        input.aiStatus ?? (existing.ai_status === "resolved" ? "resolved" : "open");
+      const nextNote = input.aiNote !== undefined ? input.aiNote : existing.ai_note;
+      const nextPinned = input.pinned !== undefined ? (input.pinned ? 1 : 0) : existing.pinned;
+      this.db
+        .prepare(
+          `UPDATE video_comments
+           SET ai_status = ?, ai_note = ?, pinned = ?
+           WHERE id = ?`,
+        )
+        .run(nextStatus, nextNote, nextPinned, input.commentId);
+
+      let reply: (VideoComment & { source: CommentSource; aiNote: string | null }) | null = null;
+      const trimmedReply = input.replyBody?.trim() ?? "";
+      if (trimmedReply) {
+        const replyId = crypto.randomUUID();
+        const now = new Date().toISOString();
+        const resolvedParentId = existing.parent_id
+          ? String(existing.parent_id)
+          : String(existing.id);
+        const replyToDisplayName =
+          existing.parent_id !== null
+            ? existing.author_role === "ai"
+              ? AI_COMMENT_DISPLAY_NAME
+              : existing.profile_display_name?.trim() || existing.user_id
+            : null;
+        this.db
+          .prepare(
+            `INSERT INTO video_comments (
+               id, video_key, user_id, parent_id, reply_to_user_id, reply_to_display_name,
+               author_role, body, video_time_sec, source, pinned, ai_status, ai_note,
+               created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, 'ai', ?, NULL, 'feed', 0, 'resolved', NULL, ?, ?)`,
+          )
+          .run(
+            replyId,
+            existing.video_key,
+            existing.user_id,
+            resolvedParentId,
+            existing.parent_id !== null ? existing.user_id : null,
+            replyToDisplayName,
+            trimmedReply,
+            now,
+            now,
+          );
+        const replyRow = this.getCommentRowById(replyId, existing.user_id)!;
+        reply = this.mapCommentRow(replyRow);
+      }
+
+      const updatedRow = this.getCommentRowById(input.commentId, existing.user_id)!;
+      this.db.exec("COMMIT");
+      return {
+        ok: true,
+        comment: this.mapCommentRow(updatedRow),
+        reply,
+      };
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
   }
 }

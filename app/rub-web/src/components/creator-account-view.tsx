@@ -64,8 +64,12 @@ export interface CreatorAccountViewProps {
   onCleanViewChange: (value: boolean) => void;
   likedSet: ReadonlySet<string>;
   savedSet: ReadonlySet<string>;
+  commentCounts?: Readonly<Record<string, number>>;
+  commentsVideoKey?: string | null;
   onToggleLike: (videoKey: string) => void;
   onToggleSave: (videoKey: string) => void;
+  onComments?: (video: WarehouseVideo) => void;
+  onActiveVideoChange?: (video: WarehouseVideo | null) => void;
   onDetails: (video: WarehouseVideo) => void;
   onExternalOpen?: (video: WarehouseVideo) => void;
   onWatchCommit: (payload: WatchTelemetryPayload) => void;
@@ -103,8 +107,12 @@ export function CreatorAccountView({
   onCleanViewChange,
   likedSet,
   savedSet,
+  commentCounts,
+  commentsVideoKey = null,
   onToggleLike,
   onToggleSave,
+  onComments,
+  onActiveVideoChange,
   onDetails,
   onExternalOpen,
   onWatchCommit,
@@ -289,7 +297,10 @@ export function CreatorAccountView({
           creatorName={headerName}
           items={items}
           initialIndex={playingIndex}
-          onBack={() => setPlayingIndex(null)}
+          onBack={() => {
+            setPlayingIndex(null);
+            onActiveVideoChange?.(null);
+          }}
           muted={muted}
           onMutedChange={onMutedChange}
           volume={volume}
@@ -310,8 +321,12 @@ export function CreatorAccountView({
           onCleanViewChange={onCleanViewChange}
           likedSet={likedSet}
           savedSet={savedSet}
+          commentCounts={commentCounts}
+          commentsVideoKey={commentsVideoKey}
           onToggleLike={onToggleLike}
           onToggleSave={onToggleSave}
+          onComments={onComments}
+          onActiveVideoChange={onActiveVideoChange}
           onDetails={onDetails}
           onExternalOpen={onExternalOpen}
           onWatchCommit={onWatchCommit}

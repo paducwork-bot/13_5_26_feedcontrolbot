@@ -12,9 +12,9 @@ export interface MobileCaptionVisibilityInput {
 }
 
 /**
- * On mobile viewports, hide the bottom video metadata block whenever the active
- * video actually displays custom subtitles so the subtitle stack owns the clean
- * lower viewport without competing with badges, title, tags, or notices.
+ * Hide the bottom video metadata block whenever the video actually displays
+ * custom subtitles (desktop and mobile) so the subtitle stack does not compete
+ * with badges, title, tags, or notices.
  */
 export function shouldHideMobileVideoCaption(input: MobileCaptionVisibilityInput): boolean {
   if (input.isSlidePost) return false;

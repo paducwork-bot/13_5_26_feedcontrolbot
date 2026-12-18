@@ -420,6 +420,19 @@ describe("AbrCacheManager LRU budget & server HLS routes", () => {
 
       const versioned = await app.inject({ method: "GET", url: itemBefore.hlsUrl! });
       expect(versioned.statusCode).toBe(200);
+      expect(versioned.headers["cache-control"]).toContain("immutable");
+      const versionedSeg = await app.inject({
+        method: "GET",
+        url: `/api/v1/media/douyin/heavy4k/hls/${sha.slice(0, 12)}/v540p_seg_0000.ts`,
+      });
+      expect(versionedSeg.statusCode).toBe(200);
+      expect(versionedSeg.headers["cache-control"]).toContain("immutable");
+      const unversionedSeg = await app.inject({
+        method: "GET",
+        url: "/api/v1/media/douyin/heavy4k/hls/v540p_seg_0000.ts",
+      });
+      expect(unversionedSeg.statusCode).toBe(200);
+      expect(unversionedSeg.headers["cache-control"]).not.toContain("immutable");
       const stale = await app.inject({
         method: "GET", url: "/api/v1/media/douyin/heavy4k/hls/old/v540p_seg_0000.ts",
       });

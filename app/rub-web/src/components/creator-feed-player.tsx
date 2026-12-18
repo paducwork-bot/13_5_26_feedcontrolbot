@@ -12,16 +12,21 @@ import {
   realignFeedScroller,
   resolveFeedScrollIndex,
 } from "../lib/feed-scroller";
-import { isSaveDataConnection, resolveSlidePreloadMode } from "../lib/preload";
+import { resolveSlidePreloadMode } from "../lib/preload";
+import { useFeedPace } from "../lib/use-feed-pace";
+import { useIosMedia } from "../lib/use-ios-media";
 import { useFeedScrollGate } from "../lib/use-feed-scroll-gate";
 import type { HardwareVolumeChangeEvent } from "../lib/use-system-volume";
 import {
   cancelUpcomingPrefetch,
+  canPrimeSecondHls,
+  isVideoHlsReady,
   registerVideosMeta,
   requestAbrWarmupForUpcoming,
   scheduleUpcomingPrefetch,
   setActiveBufferHealth,
   setActiveMediaVideo,
+  syncCacheWindowToSw,
 } from "../lib/video-accelerator";
 import { VideoCard } from "./video-card";
 import type { SlideNavigationTracker, WatchTelemetryPayload } from "./video-player";
@@ -51,8 +56,12 @@ export interface CreatorFeedPlayerProps {
   onCleanViewChange: (value: boolean) => void;
   likedSet: ReadonlySet<string>;
   savedSet: ReadonlySet<string>;
+  commentCounts?: Readonly<Record<string, number>>;
+  commentsVideoKey?: string | null;
   onToggleLike: (videoKey: string) => void;
   onToggleSave: (videoKey: string) => void;
+  onComments?: (video: WarehouseVideo) => void;
+  onActiveVideoChange?: (video: WarehouseVideo | null) => void;
   onDetails: (video: WarehouseVideo) => void;
   onExternalOpen?: (video: WarehouseVideo) => void;
   onWatchCommit: (payload: WatchTelemetryPayload) => void;
@@ -83,14 +92,19 @@ export function CreatorFeedPlayer({
   onCleanViewChange,
   likedSet,
   savedSet,
+  commentCounts,
+  commentsVideoKey = null,
   onToggleLike,
   onToggleSave,
+  onComments,
+  onActiveVideoChange,
   onDetails,
   onExternalOpen,
   onWatchCommit,
 }: CreatorFeedPlayerProps) {
   const safeInitial = Math.max(0, Math.min(items.length - 1, initialIndex));
   const [active, setActive] = useState(safeInitial);
+  useIosMedia(items, active, true);
   const [settledActive, setSettledActive] = useState(safeInitial);
   const [readyKeys, setReadyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [playableKeys, setPlayableKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -98,13 +112,15 @@ export function CreatorFeedPlayer({
     key: string;
     healthy: boolean;
     buffering: boolean;
-  }>({ key: "", healthy: false, buffering: false });
+    prime: boolean;
+  }>({ key: "", healthy: false, buffering: false, prime: false });
   const stageRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLElement>(null);
   const activeRef = useRef(safeInitial);
   activeRef.current = active;
   const scrollSyncRef = useRef(createFeedScrollSyncState());
-  const saveData = useMemo(() => isSaveDataConnection(), []);
+  const { saveData, rapid, limited, advancePreview, highLatency, decoderReady } =
+    useFeedPace(active, creatorName);
   const navTransitionRef = useRef<{
     fromIndex: number;
     toIndex: number;
@@ -222,15 +238,27 @@ export function CreatorFeedPlayer({
     activeBufferHealthy ||
       (activeIsSlidePost && activeVideo && readyKeys.has(activeVideo.key)),
   );
+  const canWarmEarly = Boolean(
+    (rapid || advancePreview) && activeVideo && playableKeys.has(activeVideo.key) && !activeBuffering &&
+      next1Video?.mediaKind === "video" && isVideoHlsReady(next1Video),
+  );
   const next1Ready = Boolean(next1Video && readyKeys.has(next1Video.key));
   const next1Playable = Boolean(next1Video && playableKeys.has(next1Video.key));
+  const primeNextHls = Boolean(
+    !limited && activeVideo && activeBufferState.key === activeVideo.key && activeBufferState.prime &&
+      next1Video?.mediaKind === "video" && isVideoHlsReady(next1Video),
+  );
+  const primeSecondHls = Boolean(
+    activeReady && !activeBuffering && active === settledActive && !saveData && !limited && next1Playable &&
+      !document.hidden && canPrimeSecondHls(next1Video, items[active + 2]),
+  );
 
   const handleBufferHealthChange = useCallback(
-    (videoKey: string, healthy: boolean, buffering: boolean) => {
+    (videoKey: string, healthy: boolean, buffering: boolean, prime: boolean) => {
       setActiveBufferState((prev) =>
-        prev.key === videoKey && prev.healthy === healthy && prev.buffering === buffering
+        prev.key === videoKey && prev.healthy === healthy && prev.buffering === buffering && prev.prime === prime
           ? prev
-          : { key: videoKey, healthy, buffering },
+          : { key: videoKey, healthy, buffering, prime },
       );
     },
     [],
@@ -240,15 +268,28 @@ export function CreatorFeedPlayer({
     setActiveMediaVideo(activeVideo);
   }, [activeVideo?.key]);
 
+  const activeVideoRef = useRef(activeVideo);
+  activeVideoRef.current = activeVideo;
+  const onActiveVideoChangeRef = useRef(onActiveVideoChange);
+  onActiveVideoChangeRef.current = onActiveVideoChange;
   useEffect(() => {
-    if (active !== settledActive || !activeReady || activeBuffering) {
+    onActiveVideoChangeRef.current?.(activeVideoRef.current ?? null);
+  }, [activeVideo?.key]);
+
+  useEffect(() => {
+    if (items.length === 0) return;
+    syncCacheWindowToSw(items, active);
+  }, [active, items]);
+
+  useEffect(() => {
+    if (!canWarmEarly && (active !== settledActive || !activeReady || activeBuffering)) {
       setActiveBufferHealth(false);
       cancelUpcomingPrefetch();
       return;
     }
     setActiveBufferHealth(true);
-    scheduleUpcomingPrefetch(items, active, saveData, { next1Ready });
-  }, [active, activeBuffering, activeReady, items, next1Ready, saveData, settledActive]);
+    scheduleUpcomingPrefetch(items, active, saveData, { next1Ready, rapid, highLatency });
+  }, [active, activeBuffering, activeReady, items, next1Ready, saveData, settledActive, rapid, highLatency, canWarmEarly, limited]);
 
   const markReady = useCallback((key: string) => {
     setReadyKeys((prev) => {
@@ -290,6 +331,7 @@ export function CreatorFeedPlayer({
   );
 
   const activateSlideIndex = useCallback((nextIndex: number) => {
+    if (nextIndex === activeRef.current) return;
     setActive((prev) => {
       if (prev === nextIndex) return prev;
       const wasAuto = pendingAutoNextRef.current;
@@ -326,9 +368,7 @@ export function CreatorFeedPlayer({
   const scrollGate = useFeedScrollGate({
     slides: slideDescriptors,
     active,
-    playableKeys,
-    hasMorePages: false,
-    nextVideoIndex: active + 1 < items.length ? active + 1 : null,
+    primeSecondHls,
     scrollerRef,
     scrollerActive: items.length > 0,
     resetKey: creatorName,
@@ -340,8 +380,8 @@ export function CreatorFeedPlayer({
 
   useEffect(() => {
     if (scrollGate.isScrollActive) return;
+    setSettledActive(active);
     const settleTimer = window.setTimeout(() => {
-      setSettledActive(active);
       requestAbrWarmupForUpcoming(items, active, saveData);
     }, 60);
     return () => {
@@ -425,6 +465,7 @@ export function CreatorFeedPlayer({
       if (event.key === "Escape") {
         if (
           document.fullscreenElement !== null ||
+          document.querySelector(".rub-comments-drawer") !== null ||
           document.querySelector('.video-card[data-landscape-fullscreen="true"]') !== null
         ) {
           return;
@@ -459,7 +500,10 @@ export function CreatorFeedPlayer({
         </span>
       </div>
 
-      <div ref={stageRef} className="creator-player-stage">
+      <div
+        ref={stageRef}
+        className={`creator-player-stage${commentsVideoKey !== null ? " has-comments-open" : ""}`}
+      >
         <section
           ref={scrollerRef}
           className="feed-scroller creator-player-scroller"
@@ -495,15 +539,8 @@ export function CreatorFeedPlayer({
           }}
         >
           {items.map((video, index) => {
-            const isUnlocked = index <= scrollGate.gate.maxScrollableIndex;
-            const isGatedPreload =
-              !isUnlocked && index === scrollGate.mountedGatedPreloadIndex;
-
-            if (!isUnlocked && !isGatedPreload) {
-              return null;
-            }
-
-            if (!isGatedPreload && Math.abs(index - active) > 8) {
+            if (index > scrollGate.gate.maxScrollableIndex) return null;
+            if (index < active - 8 || index > active + 2) {
               return <div className="feed-slide" key={video.key} inert />;
             }
 
@@ -513,23 +550,29 @@ export function CreatorFeedPlayer({
               settledActive,
               activeReady,
               activeBuffering,
+              primeNextHls,
+              primeSecondHls,
+              secondPlayable: index === active + 2 && playableKeys.has(video.key),
+              retainNextHls: scrollGate.retainNextHls,
               next1Ready,
               next1Playable,
-              forceNextPreload: scrollGate.nextScrollDemand,
+              forceNextPreload: scrollGate.nextScrollDemand || (
+                canWarmEarly && decoderReady && !document.hidden && index === active + 1
+              ),
               saveData,
             });
             return (
               <div
-                className={`feed-slide${isGatedPreload ? " is-gated-preload" : ""}`}
+                className="feed-slide"
                 key={video.key}
-                inert={isGatedPreload || (!scrollGate.isScrollActive && active !== index)}
-                aria-hidden={isGatedPreload || undefined}
+                inert={!scrollGate.isScrollActive && active !== index}
               >
                 <VideoCard
                   video={video}
                   active={active === index}
                   preloadMode={preloadMode}
-                  preloadDemandTick={index === active + 1 ? scrollGate.preloadDemandTick : 0}
+                  rapidSwipe={rapid && index === active}
+                  previewOnSwipe={index === active + 1 && scrollGate.previewNext && !saveData}
                   muted={muted}
                   onMutedChange={onMutedChange}
                   volume={volume}
@@ -552,6 +595,9 @@ export function CreatorFeedPlayer({
                   onToggleLike={() => onToggleLike(video.key)}
                   saved={savedSet.has(video.key)}
                   onToggleSave={() => onToggleSave(video.key)}
+                  commentCount={commentCounts?.[video.key] ?? 0}
+                  commentsOpen={commentsVideoKey === video.key}
+                  onComments={onComments ? () => onComments(video) : undefined}
                   index={index}
                   onDetails={() => onDetails(video)}
                   onOpenCreator={() => onBack()}
@@ -564,8 +610,8 @@ export function CreatorFeedPlayer({
                   onPlayableChange={(playable) => handlePlayableChange(video.key, playable)}
                   onBufferHealthChange={
                     active === index
-                      ? (healthy, buffering) =>
-                          handleBufferHealthChange(video.key, healthy, buffering)
+                      ? (healthy, buffering, prime) =>
+                          handleBufferHealthChange(video.key, healthy, buffering, prime)
                       : undefined
                   }
                   onDispose={() => unmarkReady(video.key)}

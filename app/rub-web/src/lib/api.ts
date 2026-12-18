@@ -7,9 +7,12 @@ import {
   authActionResponseSchema,
   authStatusResponseSchema,
   bootstrapResponseSchema,
+  type CommentSource,
+  createVideoCommentResponseSchema,
   creatorAccountResponseSchema,
   type CreatorSortMode,
   deleteAccountResponseSchema,
+  deleteVideoCommentResponseSchema,
   eventAckResponseSchema,
   type ExerciseAttemptRequest,
   exerciseAttemptResponseSchema,
@@ -46,8 +49,11 @@ import {
   type SubtitleTranslateStreamRequest,
   systemVolumeStateSchema,
   type SystemVolumeUpdate,
+  toggleCommentLikeResponseSchema,
   topicsResponseSchema,
+  updateVideoCommentResponseSchema,
   userInteractionsStateSchema,
+  videoCommentsResponseSchema,
   videoDetailsSchema,
   warehouseVideoSchema,
   type WatchEventRequest,
@@ -310,6 +316,70 @@ export const api = {
       await request("/v1/interactions/save", {
         method: "POST",
         body: JSON.stringify({ videoKey, value, sessionId }),
+      }),
+    );
+  },
+
+  async videoComments(
+    platform: Platform,
+    postId: string,
+    params: { cursor?: number; limit?: number } = {},
+    signal?: AbortSignal,
+  ) {
+    const search = new URLSearchParams();
+    search.set("cursor", String(params.cursor ?? 0));
+    search.set("limit", String(params.limit ?? 30));
+    return videoCommentsResponseSchema.parse(
+      await request(
+        `/v1/videos/${encodeURIComponent(platform)}/${encodeURIComponent(postId)}/comments?${search.toString()}`,
+        { signal },
+      ),
+    );
+  },
+
+  async createVideoComment(
+    platform: Platform,
+    postId: string,
+    payload: {
+      body: string;
+      parentId?: string | null;
+      videoTimeSec?: number | null;
+      source?: CommentSource;
+    },
+  ) {
+    return createVideoCommentResponseSchema.parse(
+      await request(
+        `/v1/videos/${encodeURIComponent(platform)}/${encodeURIComponent(postId)}/comments`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      ),
+    );
+  },
+
+  async updateVideoComment(commentId: string, body: string) {
+    return updateVideoCommentResponseSchema.parse(
+      await request(`/v1/comments/${encodeURIComponent(commentId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ body }),
+      }),
+    );
+  },
+
+  async deleteVideoComment(commentId: string) {
+    return deleteVideoCommentResponseSchema.parse(
+      await request(`/v1/comments/${encodeURIComponent(commentId)}`, {
+        method: "DELETE",
+      }),
+    );
+  },
+
+  async toggleCommentLike(commentId: string, value: boolean) {
+    return toggleCommentLikeResponseSchema.parse(
+      await request(`/v1/comments/${encodeURIComponent(commentId)}/like`, {
+        method: "POST",
+        body: JSON.stringify({ value }),
       }),
     );
   },

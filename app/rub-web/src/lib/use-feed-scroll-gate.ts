@@ -5,40 +5,40 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
 import {
+  canResumeFeedGesture,
   computeFeedScrollGate,
   createFeedScrollSnapController,
+  type PendingFeedGesture,
   type FeedGateSlideDescriptor,
   type FeedScrollGateResult,
   type FeedScrollSnapController,
-  type FrozenFeedScrollGateSnapshot,
   getFeedGateSlideId,
+  incomingSlidePhase,
+  isCommittedFeedSwipe,
   isEventInsideScrollableDescendant,
-  resolveEffectiveFeedScrollGate,
 } from "./feed-scroller";
 import { triggerMobileHaptic } from "./mobile-long-press";
 
-const WHEEL_TRIGGER_COOLDOWN_MS = 500;
-const POST_TRANSITION_WHEEL_GRACE_MS = 450;
+const WHEEL_BURST_GAP_MS = 160;
 const HAPTIC_COOLDOWN_MS = 750;
+const LOADING_PILL_DELAY_MS = 180;
 const LOADING_PILL_AUTO_HIDE_MS = 2800;
 const TOUCH_SWIPE_UP_MIN_PX = 28;
 const TOUCH_VERTICAL_RATIO = 1.25;
-const EMPTY_UNLOCKED_IDS: ReadonlySet<string> = new Set();
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export interface UseFeedScrollGateOptions {
   slides: readonly FeedGateSlideDescriptor[];
   active: number;
-  playableKeys: ReadonlySet<string>;
   hasMorePages?: boolean;
-  nextVideoIndex?: number | null;
+  primeSecondHls?: boolean;
   scrollerRef: RefObject<HTMLElement | null>;
   scrollerActive?: boolean;
+  gestureEnabled?: boolean;
   resetKey?: number | string;
   isIndexSyncSuppressed?: (nowMs: number) => boolean;
   onDemandNextLoad?: () => void;
@@ -48,10 +48,10 @@ export interface UseFeedScrollGateOptions {
 
 export interface UseFeedScrollGateReturn {
   gate: FeedScrollGateResult;
-  mountedGatedPreloadIndex: number | null;
+  retainNextHls: boolean;
   isScrollActive: boolean;
   nextScrollDemand: boolean;
-  preloadDemandTick: number;
+  previewNext: boolean;
   showLoadingBar: boolean;
   showLoadingPill: boolean;
   triggerBlockedScrollDown: (options?: { queueAutoAdvance?: boolean }) => void;
@@ -62,17 +62,17 @@ export interface UseFeedScrollGateReturn {
   handleScrollerWheel: (event: ReactWheelEvent<HTMLElement>) => void;
   handleScrollerTouchStart: (event: ReactTouchEvent<HTMLElement>) => void;
   handleScrollerTouchMove: (event: ReactTouchEvent<HTMLElement>) => void;
-  handleScrollerTouchEnd: () => void;
+  handleScrollerTouchEnd: (event: ReactTouchEvent<HTMLElement>) => void;
 }
 
 export function useFeedScrollGate({
   slides,
   active,
-  playableKeys,
   hasMorePages = false,
-  nextVideoIndex,
+  primeSecondHls = false,
   scrollerRef,
   scrollerActive = true,
+  gestureEnabled = true,
   resetKey = 0,
   isIndexSyncSuppressed,
   onDemandNextLoad,
@@ -80,19 +80,16 @@ export function useFeedScrollGate({
   onSettledIndex,
 }: UseFeedScrollGateOptions): UseFeedScrollGateReturn {
   const [isScrollActive, setIsScrollActive] = useState(false);
-  const [nextScrollDemand, setNextScrollDemand] = useState(false);
-  const [preloadDemandTick, setPreloadDemandTick] = useState(0);
+  const [pageRequested, setPageRequested] = useState(false);
+  const [approachingFrom, setApproachingFrom] = useState<number | null>(null);
+  const [previewFrom, setPreviewFrom] = useState<number | null>(null);
+  const lastPosition = useRef<number | null>(null);
   const [pillVisible, setPillVisible] = useState(false);
 
-  const everUnlockedRef = useRef<{ epoch: number | string; ids: Set<string> }>({
-    epoch: resetKey,
-    ids: new Set(),
-  });
-  const frozenSnapshotRef = useRef<{
+  const [frozenTrack, setFrozenTrack] = useState<{
     epoch: number | string;
-    snapshot: FrozenFeedScrollGateSnapshot;
+    maxIndex: number;
   } | null>(null);
-  const lastRenderedSnapshotRef = useRef<FrozenFeedScrollGateSnapshot | null>(null);
   const resetKeyRef = useRef(resetKey);
   resetKeyRef.current = resetKey;
 
@@ -109,86 +106,29 @@ export function useFeedScrollGate({
   const onSettledIndexRef = useRef(onSettledIndex);
   onSettledIndexRef.current = onSettledIndex;
 
-  // Read-only in render (React 19 concurrent / StrictMode safe); mutations live in useLayoutEffect below.
-  const activeUnlockedIds =
-    everUnlockedRef.current.epoch === resetKey ? everUnlockedRef.current.ids : EMPTY_UNLOCKED_IDS;
-
-  const liveGate = useMemo(
-    () =>
-      computeFeedScrollGate({
-        slides,
-        activeIndex: active,
-        playableKeys,
-        everUnlockedIds: activeUnlockedIds,
-        hasMorePages,
-        nextVideoIndex,
-      }),
-    [active, activeUnlockedIds, hasMorePages, nextVideoIndex, playableKeys, slides],
+  const gate = computeFeedScrollGate({
+    itemCount: slides.length,
+    activeIndex: active,
+    hasMorePages,
+    frozenMaxIndex: frozenTrack?.epoch === resetKey ? frozenTrack.maxIndex : undefined,
+  });
+  // Transfer an in-flight +2 fetch to +1 without tearing down its video element
+  // when the active index flips halfway through native scroll deceleration.
+  const warming = useRef<{ id: string; epoch: number | string } | null>(null);
+  const upcoming = slides[active + 1];
+  const second = slides[active + 2];
+  const retainNextHls = Boolean(
+    upcoming &&
+    warming.current?.epoch === resetKey &&
+    warming.current.id === getFeedGateSlideId(upcoming, active + 1),
   );
-
-  const activeFrozenSnapshot =
-    isScrollActive && frozenSnapshotRef.current?.epoch === resetKey
-      ? frozenSnapshotRef.current.snapshot
-      : null;
-
-  const effective = useMemo(
-    () =>
-      resolveEffectiveFeedScrollGate({
-        slides,
-        activeIndex: active,
-        liveGate,
-        nextVideoIndex,
-        isScrollActive: isScrollActive && activeFrozenSnapshot !== null,
-        frozenSnapshot: activeFrozenSnapshot,
-        playableKeys,
-        everUnlockedIds: activeUnlockedIds,
-      }),
-    [
-      active,
-      activeFrozenSnapshot,
-      activeUnlockedIds,
-      isScrollActive,
-      liveGate,
-      nextVideoIndex,
-      playableKeys,
-      slides,
-    ],
-  );
-  const gate = effective.gate;
-
-  // Commit unlocked slide IDs & last rendered DOM snapshot only after React commits the tree
-  // so discarded concurrent renders never poison the scroll-freeze snapshot or unlocked set.
   useIsomorphicLayoutEffect(() => {
-    if (everUnlockedRef.current.epoch !== resetKey) {
-      everUnlockedRef.current = { epoch: resetKey, ids: new Set() };
-      frozenSnapshotRef.current = null;
-      lastRenderedSnapshotRef.current = null;
+    if (primeSecondHls && second && gate.maxScrollableIndex >= active + 2) {
+      warming.current = { id: getFeedGateSlideId(second, active + 2), epoch: resetKey };
+    } else if (!retainNextHls) {
+      warming.current = null;
     }
-    if (!isScrollActive && slides.length > 0) {
-      const unlockedLimit = Math.min(slides.length - 1, liveGate.maxScrollableIndex);
-      for (let i = 0; i <= unlockedLimit; i += 1) {
-        const slide = slides[i];
-        if (slide) {
-          everUnlockedRef.current.ids.add(getFeedGateSlideId(slide, i));
-        }
-      }
-    }
-    if (!isScrollActive || lastRenderedSnapshotRef.current === null) {
-      lastRenderedSnapshotRef.current = {
-        maxScrollableIndex: gate.maxScrollableIndex,
-        mountedGatedPreloadIndex: effective.mountedGatedPreloadIndex,
-        mountedGatedPreloadId: effective.mountedGatedPreloadId,
-      };
-    }
-  }, [
-    effective.mountedGatedPreloadId,
-    effective.mountedGatedPreloadIndex,
-    gate.maxScrollableIndex,
-    isScrollActive,
-    liveGate.maxScrollableIndex,
-    resetKey,
-    slides,
-  ]);
+  }, [active, gate.maxScrollableIndex, primeSecondHls, resetKey, retainNextHls, second]);
 
   const effectiveGateRef = useRef(gate);
   effectiveGateRef.current = gate;
@@ -202,10 +142,16 @@ export function useFeedScrollGate({
       getActiveIndex: () => activeRef.current,
       isIndexSyncSuppressed: (nowMs) => Boolean(isIndexSyncSuppressedRef.current?.(nowMs)),
       onScrollActiveChange: (scrollMoving) => {
-        frozenSnapshotRef.current =
-          scrollMoving && lastRenderedSnapshotRef.current
-            ? { epoch: resetKeyRef.current, snapshot: lastRenderedSnapshotRef.current }
-            : null;
+        setFrozenTrack(
+          scrollMoving
+            ? { epoch: resetKeyRef.current, maxIndex: effectiveGateRef.current.maxScrollableIndex }
+            : null,
+        );
+        if (!scrollMoving) {
+          lastPosition.current = null;
+          setApproachingFrom(null);
+          setPreviewFrom(null);
+        }
         setIsScrollActive(scrollMoving);
       },
       onSettledIndex: (index) => {
@@ -214,17 +160,29 @@ export function useFeedScrollGate({
     });
   }
 
-  const prevActiveRef = useRef(active);
-  const lastActiveChangeMsRef = useRef(0);
-  const lastWheelTriggerMsRef = useRef(0);
+  const lastWheelMsRef = useRef(-Infinity);
+  const pendingWheelPixels = useRef<number | null>(null);
   const lastHapticMsRef = useRef(0);
   const pillTimerRef = useRef<number | null>(null);
   const queuedAdvanceActiveRef = useRef<number | null>(null);
+  const [gesture, setGesture] = useState<PendingFeedGesture | null>(null);
+  const currentId = slides[active] ? getFeedGateSlideId(slides[active], active) : null;
+  const nextId = upcoming ? getFeedGateSlideId(upcoming, active + 1) : null;
+  const rememberGesture = useCallback(() => {
+    if (!currentId || !gestureEnabled) return;
+    setGesture({
+      from: currentId,
+      to: nextId,
+      epoch: resetKey,
+      releasedAt: performance.now(),
+    });
+  }, [currentId, gestureEnabled, nextId, resetKey]);
 
   const touchRef = useRef<{
     startX: number;
     startY: number;
     startActive: number;
+    peakDy: number;
     startedAtBottom: boolean;
     target: EventTarget | null;
     triggered: boolean;
@@ -251,6 +209,10 @@ export function useFeedScrollGate({
 
   useEffect(() => {
     snapControllerRef.current?.reset();
+    setFrozenTrack(null);
+    lastPosition.current = null;
+    setApproachingFrom(null);
+    setPreviewFrom(null);
     setIsScrollActive(false);
   }, [resetKey]);
 
@@ -261,30 +223,64 @@ export function useFeedScrollGate({
     [],
   );
 
-  // Reset demand & grace window whenever active slide or feed epoch changes
+  // Reset demand whenever active slide or feed epoch changes.
   useEffect(() => {
-    if (prevActiveRef.current !== active) {
-      prevActiveRef.current = active;
-      lastActiveChangeMsRef.current = performance.now();
-    }
-    setNextScrollDemand(false);
+    touchRef.current = null;
+    setPageRequested(false);
     setPillVisible(false);
     clearPillTimer();
     queuedAdvanceActiveRef.current = null;
   }, [active, clearPillTimer, resetKey]);
 
-  // Unlock UI cleanly the instant the next slide becomes playable (or end-of-feed is reached)
   useEffect(() => {
-    if (liveGate.isNextGated) return;
-    setNextScrollDemand(false);
+    const cancel = () => {
+      touchRef.current = null;
+      setGesture(null);
+    };
+    window.addEventListener("blur", cancel);
+    document.addEventListener("visibilitychange", cancel);
+    return () => {
+      window.removeEventListener("blur", cancel);
+      document.removeEventListener("visibilitychange", cancel);
+    };
+  }, []);
+
+  // Resume a pending pagination gesture once the new page joins the scroll track.
+  useEffect(() => {
+    const validGesture =
+      gesture &&
+      scrollerActive &&
+      gestureEnabled &&
+      !document.hidden &&
+      canResumeFeedGesture(gesture, currentId, nextId, resetKey, performance.now());
+    if (gesture && !validGesture) setGesture(null);
+    if (gate.isNextGated) return;
+    setPageRequested(false);
     setPillVisible(false);
     clearPillTimer();
 
-    if (!isScrollActive && gate.canScrollDown && queuedAdvanceActiveRef.current === active) {
+    if (
+      !isScrollActive &&
+      gate.canScrollDown &&
+      (validGesture || queuedAdvanceActiveRef.current === active)
+    ) {
+      setGesture(null);
       queuedAdvanceActiveRef.current = null;
       onAutoAdvanceReadyRef.current?.();
     }
-  }, [active, clearPillTimer, gate.canScrollDown, isScrollActive, liveGate.isNextGated]);
+  }, [
+    active,
+    clearPillTimer,
+    currentId,
+    gate.canScrollDown,
+    gesture,
+    gestureEnabled,
+    isScrollActive,
+    gate.isNextGated,
+    nextId,
+    resetKey,
+    scrollerActive,
+  ]);
 
   useEffect(() => clearPillTimer, [clearPillTimer]);
 
@@ -293,67 +289,96 @@ export function useFeedScrollGate({
   }, []);
 
   const clearQueuedAutoAdvance = useCallback(() => {
+    setGesture(null);
     queuedAdvanceActiveRef.current = null;
   }, []);
 
   const handleScrollerScroll = useCallback(() => {
     snapControllerRef.current?.notifyScroll();
-  }, []);
+    const el = scrollerRef.current;
+    if (!el || !el.clientHeight) return;
+    // Start the incoming player during a real forward drag, before the
+    // midpoint activates it. A reverse drag or a new active index cancels it.
+    const from = activeRef.current;
+    const position = el.scrollTop / el.clientHeight;
+    const phase = incomingSlidePhase(position - from, position > (lastPosition.current ?? from));
+    lastPosition.current = position;
+    setApproachingFrom(phase ? from : null);
+    setPreviewFrom(phase === "preview" ? from : null);
+  }, [scrollerRef]);
 
   const beginProgrammaticScroll = useCallback(() => {
+    setGesture(null);
     snapControllerRef.current?.beginProgrammaticScroll();
   }, []);
 
   const triggerBlockedScrollDown = useCallback(
     (options?: { queueAutoAdvance?: boolean }) => {
-      if (!liveGate.isNextGated) return;
+      if (!gate.isNextGated) return;
       if (options?.queueAutoAdvance) {
         queuedAdvanceActiveRef.current = activeRef.current;
       }
-      setNextScrollDemand(true);
-      setPreloadDemandTick((tick) => tick + 1);
-      setPillVisible(true);
+      setPageRequested(true);
       clearPillTimer();
+      // The thin bar responds immediately. Avoid flashing a message and
+      // vibrating on swipes that complete within a few frames.
       pillTimerRef.current = window.setTimeout(() => {
-        pillTimerRef.current = null;
-        setPillVisible(false);
-      }, LOADING_PILL_AUTO_HIDE_MS);
-
-      const now = performance.now();
-      if (now - lastHapticMsRef.current >= HAPTIC_COOLDOWN_MS) {
-        lastHapticMsRef.current = now;
-        triggerMobileHaptic("light");
-      }
+        setPillVisible(true);
+        const now = performance.now();
+        if (now - lastHapticMsRef.current >= HAPTIC_COOLDOWN_MS) {
+          lastHapticMsRef.current = now;
+          triggerMobileHaptic("light");
+        }
+        pillTimerRef.current = window.setTimeout(() => {
+          pillTimerRef.current = null;
+          setPillVisible(false);
+        }, LOADING_PILL_AUTO_HIDE_MS);
+      }, LOADING_PILL_DELAY_MS);
 
       onDemandNextLoadRef.current?.();
     },
-    [clearPillTimer, liveGate.isNextGated],
+    [clearPillTimer, gate.isNextGated],
   );
 
   const handleScrollerWheel = useCallback(
     (event: ReactWheelEvent<HTMLElement>) => {
       snapControllerRef.current?.notifyUserGesture();
+      const now = performance.now();
+      const freshBurst = now - lastWheelMsRef.current >= WHEEL_BURST_GAP_MS;
+      lastWheelMsRef.current = now;
+      if (freshBurst) pendingWheelPixels.current = 0;
       if (event.deltaY < 0) {
+        pendingWheelPixels.current = null;
+        setGesture(null);
         queuedAdvanceActiveRef.current = null;
         return;
       }
-      if (!liveGate.isNextGated) return;
-      if (event.deltaY < 6 || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
-      if (isEventInsideScrollableDescendant(event.target, scrollerRef.current)) return;
-
-      const now = performance.now();
-      // Ignore macOS trackpad momentum events immediately following a completed slide transition
-      if (now - lastActiveChangeMsRef.current < POST_TRANSITION_WHEEL_GRACE_MS) return;
-      if (now - lastWheelTriggerMsRef.current < WHEEL_TRIGGER_COOLDOWN_MS) return;
-      lastWheelTriggerMsRef.current = now;
+      // Trackpads can start with several tiny deltas. Consume at most one
+      // request per burst, including when native scrolling handled its start.
+      if (pendingWheelPixels.current === null) return;
+      if (
+        gate.canScrollDown ||
+        !gate.hasNextSlide ||
+        event.ctrlKey ||
+        event.deltaY <= Math.abs(event.deltaX) ||
+        isEventInsideScrollableDescendant(event.target, scrollerRef.current)
+      ) {
+        pendingWheelPixels.current = null;
+        return;
+      }
+      pendingWheelPixels.current += event.deltaY;
+      if (event.deltaMode === 0 && pendingWheelPixels.current < 6) return;
+      pendingWheelPixels.current = null;
+      rememberGesture();
       triggerBlockedScrollDown();
     },
-    [liveGate.isNextGated, scrollerRef, triggerBlockedScrollDown],
+    [gate.canScrollDown, gate.hasNextSlide, rememberGesture, scrollerRef, triggerBlockedScrollDown],
   );
 
   const handleScrollerTouchStart = useCallback(
     (event: ReactTouchEvent<HTMLElement>) => {
       snapControllerRef.current?.notifyUserGesture();
+      setGesture(null);
       if (event.touches.length !== 1) {
         touchRef.current = null;
         return;
@@ -371,6 +396,7 @@ export function useFeedScrollGate({
         startX: touch.clientX,
         startY: touch.clientY,
         startActive: activeRef.current,
+        peakDy: 0,
         startedAtBottom,
         target: event.target,
         triggered: false,
@@ -382,10 +408,11 @@ export function useFeedScrollGate({
   const handleScrollerTouchMove = useCallback(
     (event: ReactTouchEvent<HTMLElement>) => {
       const state = touchRef.current;
-      if (!state || state.triggered || event.touches.length !== 1) return;
+      if (!state || event.touches.length !== 1) return;
       const touch = event.touches[0];
       if (!touch) return;
       const dy = state.startY - touch.clientY;
+      state.peakDy = Math.max(state.peakDy, dy);
       const dx = Math.abs(touch.clientX - state.startX);
 
       // Swiping down (moving toward previous video) cancels any queued auto-next
@@ -394,7 +421,13 @@ export function useFeedScrollGate({
         return;
       }
 
-      if (!liveGate.isNextGated || !state.startedAtBottom || state.startActive !== activeRef.current) {
+      if (
+        state.triggered ||
+        gate.canScrollDown ||
+        !gate.hasNextSlide ||
+        !state.startedAtBottom ||
+        state.startActive !== activeRef.current
+      ) {
         return;
       }
       if (dy < TOUCH_SWIPE_UP_MIN_PX || dy <= dx * TOUCH_VERTICAL_RATIO) return;
@@ -403,21 +436,43 @@ export function useFeedScrollGate({
       state.triggered = true;
       triggerBlockedScrollDown();
     },
-    [liveGate.isNextGated, scrollerRef, triggerBlockedScrollDown],
+    [gate.canScrollDown, gate.hasNextSlide, scrollerRef, triggerBlockedScrollDown],
   );
 
-  const handleScrollerTouchEnd = useCallback(() => {
-    touchRef.current = null;
-  }, []);
+  const handleScrollerTouchEnd = useCallback(
+    (event: ReactTouchEvent<HTMLElement>) => {
+      const state = touchRef.current;
+      touchRef.current = null;
+      const touch = event.changedTouches[0];
+      if (
+        !state?.triggered ||
+        !touch ||
+        event.type !== "touchend" ||
+        event.touches.length ||
+        state.startActive !== activeRef.current
+      )
+        return;
+      if (
+        isCommittedFeedSwipe(
+          touch.clientX - state.startX,
+          state.startY - touch.clientY,
+          state.peakDy,
+        )
+      ) {
+        rememberGesture();
+      }
+    },
+    [rememberGesture],
+  );
 
   return {
     gate,
-    mountedGatedPreloadIndex: effective.mountedGatedPreloadIndex,
+    retainNextHls,
     isScrollActive,
-    nextScrollDemand,
-    preloadDemandTick,
-    showLoadingBar: liveGate.isNextGated && nextScrollDemand,
-    showLoadingPill: liveGate.isNextGated && pillVisible,
+    nextScrollDemand: approachingFrom === active && upcoming?.kind === "video",
+    previewNext: gestureEnabled && previewFrom === active && upcoming?.kind === "video",
+    showLoadingBar: gate.isNextGated && pageRequested,
+    showLoadingPill: gate.isNextGated && pillVisible,
     triggerBlockedScrollDown,
     queueAutoAdvance,
     clearQueuedAutoAdvance,

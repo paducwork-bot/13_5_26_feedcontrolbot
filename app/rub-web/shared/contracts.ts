@@ -347,8 +347,140 @@ export const userInteractionsStateSchema = z.object({
   displayName: z.string().min(1).max(120),
   likedKeys: z.array(z.string()),
   savedKeys: z.array(z.string()),
+  commentCounts: z.record(z.string(), z.number().int().nonnegative()).optional(),
 });
 export type UserInteractionsState = z.infer<typeof userInteractionsStateSchema>;
+
+export const commentIdSchema = z.string().uuid();
+
+export const commentAuthorRoleSchema = z.enum(["user", "ai"]);
+export type CommentAuthorRole = z.infer<typeof commentAuthorRoleSchema>;
+
+export const commentAiStatusSchema = z.enum(["open", "resolved"]);
+export type CommentAiStatus = z.infer<typeof commentAiStatusSchema>;
+
+export const commentSourceSchema = z.enum(["feed", "creator"]);
+export type CommentSource = z.infer<typeof commentSourceSchema>;
+
+export const videoCommentSchema = z.object({
+  id: commentIdSchema,
+  videoKey: videoKeySchema,
+  parentId: commentIdSchema.nullable(),
+  replyToDisplayName: z.string().min(1).max(120).nullable(),
+  userId: z.string().min(1).max(64),
+  authorDisplayName: z.string().min(1).max(120),
+  authorRole: commentAuthorRoleSchema,
+  body: z.string().min(1).max(2000),
+  videoTimeSec: z.number().min(0).max(86400).nullable(),
+  likeCount: z.number().int().nonnegative(),
+  liked: z.boolean(),
+  pinned: z.boolean(),
+  aiStatus: commentAiStatusSchema,
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  canEdit: z.boolean(),
+  canDelete: z.boolean(),
+});
+export type VideoComment = z.infer<typeof videoCommentSchema>;
+
+export const videoCommentThreadSchema = videoCommentSchema.extend({
+  replies: z.array(videoCommentSchema),
+});
+export type VideoCommentThread = z.infer<typeof videoCommentThreadSchema>;
+
+export const videoCommentsQuerySchema = z.object({
+  cursor: z.coerce.number().int().min(0).max(100000).default(0),
+  limit: z.coerce.number().int().min(1).max(100).default(30),
+});
+export type VideoCommentsQuery = z.infer<typeof videoCommentsQuerySchema>;
+
+export const videoCommentsResponseSchema = z.object({
+  videoKey: videoKeySchema,
+  totalCount: z.number().int().nonnegative(),
+  rootCount: z.number().int().nonnegative(),
+  items: z.array(videoCommentThreadSchema),
+  nextCursor: z.number().int().nonnegative().nullable(),
+});
+export type VideoCommentsResponse = z.infer<typeof videoCommentsResponseSchema>;
+
+export const createVideoCommentRequestSchema = z.object({
+  body: z.string().trim().min(1, "Vui lòng nhập nội dung bình luận.").max(2000),
+  parentId: commentIdSchema.nullable().optional(),
+  videoTimeSec: z.number().min(0).max(86400).nullable().optional(),
+  source: commentSourceSchema.default("feed"),
+});
+export type CreateVideoCommentRequest = z.infer<typeof createVideoCommentRequestSchema>;
+
+export const createVideoCommentResponseSchema = z.object({
+  comment: videoCommentSchema,
+  totalCount: z.number().int().nonnegative(),
+  rootCount: z.number().int().nonnegative(),
+});
+export type CreateVideoCommentResponse = z.infer<typeof createVideoCommentResponseSchema>;
+
+export const updateVideoCommentRequestSchema = z.object({
+  body: z.string().trim().min(1, "Vui lòng nhập nội dung bình luận.").max(2000),
+});
+export type UpdateVideoCommentRequest = z.infer<typeof updateVideoCommentRequestSchema>;
+
+export const updateVideoCommentResponseSchema = z.object({
+  comment: videoCommentSchema,
+});
+export type UpdateVideoCommentResponse = z.infer<typeof updateVideoCommentResponseSchema>;
+
+export const deleteVideoCommentResponseSchema = z.object({
+  ok: z.boolean(),
+  id: commentIdSchema,
+  videoKey: videoKeySchema,
+  deletedCount: z.number().int().nonnegative(),
+  totalCount: z.number().int().nonnegative(),
+  rootCount: z.number().int().nonnegative(),
+});
+export type DeleteVideoCommentResponse = z.infer<typeof deleteVideoCommentResponseSchema>;
+
+export const toggleCommentLikeRequestSchema = z.object({
+  value: z.boolean(),
+});
+export type ToggleCommentLikeRequest = z.infer<typeof toggleCommentLikeRequestSchema>;
+
+export const toggleCommentLikeResponseSchema = z.object({
+  ok: z.boolean(),
+  id: commentIdSchema,
+  liked: z.boolean(),
+  likeCount: z.number().int().nonnegative(),
+});
+export type ToggleCommentLikeResponse = z.infer<typeof toggleCommentLikeResponseSchema>;
+
+export const internalCommentsQuerySchema = z.object({
+  status: z.enum(["open", "resolved", "all"]).default("all"),
+  userId: userIdSchema.optional(),
+  videoKey: videoKeySchema.optional(),
+  q: z.string().trim().min(1).max(200).optional(),
+  includeAi: z
+    .union([z.boolean(), z.enum(["1", "0", "true", "false"])])
+    .transform((v) => v === true || v === "1" || v === "true")
+    .default(true),
+  cursor: z.coerce.number().int().min(0).max(100000).default(0),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+});
+export type InternalCommentsQuery = z.infer<typeof internalCommentsQuerySchema>;
+
+export const internalCommentPatchRequestSchema = z
+  .object({
+    aiStatus: commentAiStatusSchema.optional(),
+    aiNote: z.string().trim().max(4000).nullable().optional(),
+    pinned: z.boolean().optional(),
+    replyBody: z.string().trim().min(1).max(2000).optional(),
+  })
+  .refine(
+    (v) =>
+      v.aiStatus !== undefined ||
+      v.aiNote !== undefined ||
+      v.pinned !== undefined ||
+      v.replyBody !== undefined,
+    { message: "At least one update field must be provided" },
+  );
+export type InternalCommentPatchRequest = z.infer<typeof internalCommentPatchRequestSchema>;
 
 export const eventAckResponseSchema = z.object({
   ok: z.boolean(),
@@ -1090,7 +1222,7 @@ export const VIDEO_ARCHETYPE_LABELS_VI: Record<VideoArchetype, string> = {
 export const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
 
 export const playbackPreferencesSchema = z.object({
-  muted: z.boolean().default(true),
+  muted: z.boolean().default(false),
   volume: z.number().min(0).max(1).default(1),
   playbackRate: z.number().min(0.5).max(3).default(1),
   autoNext: z.boolean().default(false),
@@ -1151,6 +1283,7 @@ export const bootstrapResponseSchema = z.object({
   interactions: userInteractionsStateSchema.optional(),
   subtitleSettings: subtitleSettingsSchema.optional(),
   playbackPreferences: playbackPreferencesSchema.optional(),
+  systemVolume: systemVolumeStateSchema.optional(),
   learningMode: learningModeSchema.optional(),
   learningModeSource: learningModeSourceSchema.optional(),
   focusScore: z.number().min(0).max(100).optional(),

@@ -25,22 +25,8 @@ export interface FeedScrollGateResult {
   hasNextSlide: boolean;
   /** Whether scrolling down to `activeIndex + 1` is currently allowed. */
   canScrollDown: boolean;
-  /** True when a next slide exists (or more pages exist) but is not playable yet. */
+  /** Only pagination can block a forward gesture. */
   isNextGated: boolean;
-  /** Index of the single off-flow slide to keep mounted so it can finish preloading, or null. */
-  gatedPreloadIndex: number | null;
-}
-
-export interface FrozenFeedScrollGateSnapshot {
-  maxScrollableIndex: number;
-  mountedGatedPreloadIndex: number | null;
-  mountedGatedPreloadId: string | null;
-}
-
-export interface EffectiveFeedScrollGate {
-  gate: FeedScrollGateResult;
-  mountedGatedPreloadIndex: number | null;
-  mountedGatedPreloadId: string | null;
 }
 
 export interface FeedScrollSnapSettleResult {
@@ -53,14 +39,51 @@ export interface FeedScrollSnapSettleResult {
 const DEFAULT_SUPPRESS_MS = 180;
 const DEFAULT_SNAP_TOLERANCE_PX = 1.5;
 
+// A small drag can wake the loader. Only a committed swipe may move the feed
+// after release, and dragging back toward the origin withdraws that intent.
+export function isCommittedFeedSwipe(dx: number, dy: number, peakDy: number): boolean {
+  return dy >= 56 && dy > Math.abs(dx) * 1.25 && peakDy - dy < 28;
+}
+
+export interface PendingFeedGesture {
+  from: string;
+  to: string | null;
+  epoch: number | string;
+  releasedAt: number;
+}
+
+export function canResumeFeedGesture(
+  gesture: PendingFeedGesture,
+  currentId: string | null,
+  nextId: string | null,
+  epoch: number | string,
+  now: number,
+): boolean {
+  return (
+    now - gesture.releasedAt < 500 &&
+    gesture.epoch === epoch &&
+    gesture.from === currentId &&
+    (gesture.to === null || gesture.to === nextId)
+  );
+}
+
 export function getFeedGateSlideId(slide: FeedGateSlideDescriptor, index: number): string {
   if (slide.id) return slide.id;
   return slide.kind === "video" ? `video:${slide.key}` : `exercise:${index}`;
 }
+
+// Preload during a shallow drag, then let a buffered clip move silently.
+// The midpoint still controls the active slide, sound and watch telemetry.
+export function incomingSlidePhase(offset: number, advancing: boolean) {
+  if (!(offset >= 0.1 && offset < 0.5)) return null;
+  return advancing && offset >= 0.2 ? "preview" : "preload";
+}
+
 const SCROLL_GATE_IGNORED_OVERLAY_SELECTOR = [
   ".od-settings-backdrop",
   ".mobile-sheet-backdrop",
   ".mid-video-check-overlay",
+  "[data-hold-seek]",
   ".od-list-body",
   "dialog",
   "[role='dialog']",
@@ -71,184 +94,28 @@ const SCROLL_GATE_IGNORED_OVERLAY_SELECTOR = [
 ].join(", ");
 
 /**
- * Computes the TikTok-style forward scroll gate for the vertical feed:
- * - Current slide and all earlier slides (`0..activeIndex`) remain freely scrollable.
- * - Forward slides unlock contiguously ONLY when ready to display/play immediately:
- *   exercise cards are instantly interactive; video/carousel slides require presence in `playableKeys`.
- * - The first unready forward slide (`gatedPreloadIndex`) stays mounted off-flow so it can finish
- *   preloading without adding scrollable height below the current slide.
+ * Every known slide has a snap target, even with zero media bytes. Freeze the
+ * track length during WebKit deceleration if another page arrives mid-swipe.
  */
-export function computeFeedScrollGate(params: {
-  slides: readonly FeedGateSlideDescriptor[];
+export function computeFeedScrollGate({
+  itemCount,
+  activeIndex,
+  hasMorePages = false,
+  frozenMaxIndex,
+}: {
+  itemCount: number;
   activeIndex: number;
-  playableKeys: ReadonlySet<string>;
-  everUnlockedIds?: ReadonlySet<string>;
   hasMorePages?: boolean;
-  nextVideoIndex?: number | null;
+  frozenMaxIndex?: number;
 }): FeedScrollGateResult {
-  const {
-    slides,
-    playableKeys,
-    everUnlockedIds,
-    hasMorePages = false,
-    nextVideoIndex,
-  } = params;
-  if (slides.length === 0) {
-    return {
-      maxScrollableIndex: 0,
-      hasNextSlide: hasMorePages,
-      canScrollDown: false,
-      isNextGated: hasMorePages,
-      gatedPreloadIndex: null,
-    };
-  }
-
-  const clampedActive = Math.max(0, Math.min(slides.length - 1, params.activeIndex));
-  let maxScrollableIndex = clampedActive;
-
-  while (maxScrollableIndex + 1 < slides.length) {
-    const candidateIndex = maxScrollableIndex + 1;
-    const candidate = slides[candidateIndex];
-    if (!candidate) break;
-    const wasUnlocked = Boolean(
-      everUnlockedIds?.has(getFeedGateSlideId(candidate, candidateIndex)),
-    );
-    if (candidate.kind === "video" && !playableKeys.has(candidate.key) && !wasUnlocked) {
-      break;
-    }
-    maxScrollableIndex += 1;
-  }
-
-  const hasImmediateSlide = clampedActive + 1 < slides.length;
-  const hasNextSlide = hasImmediateSlide || hasMorePages;
-  const canScrollDown = maxScrollableIndex > clampedActive;
-  const isNextGated = hasNextSlide && !canScrollDown;
-
-  let gatedPreloadIndex: number | null = null;
-  if (maxScrollableIndex + 1 < slides.length) {
-    gatedPreloadIndex = maxScrollableIndex + 1;
-  } else if (
-    typeof nextVideoIndex === "number" &&
-    nextVideoIndex > maxScrollableIndex &&
-    nextVideoIndex < slides.length
-  ) {
-    gatedPreloadIndex = nextVideoIndex;
-  }
-
+  const lastIndex = Math.max(0, itemCount - 1);
+  const active = Math.max(0, Math.min(lastIndex, activeIndex));
+  const maxScrollableIndex = Math.max(active, Math.min(lastIndex, frozenMaxIndex ?? lastIndex));
   return {
     maxScrollableIndex,
-    hasNextSlide,
-    canScrollDown,
-    isNextGated,
-    gatedPreloadIndex,
-  };
-}
-
-/**
- * Resolves the gate & off-flow preload slot to render in `.feed-scroller`.
- * While a swipe or smooth scroll is actively in progress (`isScrollActive`), freezes
- * `maxScrollableIndex` and `mountedGatedPreloadIndex` at their pre-scroll snapshot so
- * iOS WebKit's `scroll-snap-type: y mandatory` deceleration is never aborted mid-flight
- * by dynamic `scrollHeight` or snap-child mutations.
- */
-export function resolveEffectiveFeedScrollGate(params: {
-  slides: readonly FeedGateSlideDescriptor[];
-  activeIndex: number;
-  liveGate: FeedScrollGateResult;
-  nextVideoIndex?: number | null;
-  isScrollActive: boolean;
-  frozenSnapshot: FrozenFeedScrollGateSnapshot | null;
-  playableKeys?: ReadonlySet<string>;
-  everUnlockedIds?: ReadonlySet<string>;
-}): EffectiveFeedScrollGate {
-  const {
-    slides,
-    activeIndex,
-    liveGate,
-    nextVideoIndex,
-    isScrollActive,
-    frozenSnapshot,
-    playableKeys,
-    everUnlockedIds,
-  } = params;
-  if (slides.length === 0) {
-    return {
-      gate: liveGate,
-      mountedGatedPreloadIndex: null,
-      mountedGatedPreloadId: null,
-    };
-  }
-
-  const lastIndex = slides.length - 1;
-  const clampedActive = Math.max(0, Math.min(lastIndex, activeIndex));
-  const livePreloadIdx = liveGate.gatedPreloadIndex;
-  const liveMountedIdx =
-    livePreloadIdx !== null &&
-    livePreloadIdx > liveGate.maxScrollableIndex &&
-    livePreloadIdx <= lastIndex &&
-    (livePreloadIdx === clampedActive + 1 ||
-      (typeof nextVideoIndex === "number" && livePreloadIdx === nextVideoIndex))
-      ? livePreloadIdx
-      : null;
-  const liveMountedSlide = liveMountedIdx !== null ? slides[liveMountedIdx] : undefined;
-  const liveMountedId =
-    liveMountedIdx !== null && liveMountedSlide
-      ? getFeedGateSlideId(liveMountedSlide, liveMountedIdx)
-      : null;
-
-  if (!isScrollActive || !frozenSnapshot) {
-    return {
-      gate: liveGate,
-      mountedGatedPreloadIndex: liveMountedIdx,
-      mountedGatedPreloadId: liveMountedId,
-    };
-  }
-
-  let frozenMax = Math.max(
-    clampedActive,
-    Math.min(lastIndex, Math.max(0, frozenSnapshot.maxScrollableIndex)),
-  );
-  if (playableKeys || everUnlockedIds) {
-    for (let i = clampedActive + 1; i <= frozenMax; i += 1) {
-      const candidate = slides[i];
-      if (!candidate || candidate.kind !== "video") continue;
-      const wasUnlocked = Boolean(everUnlockedIds?.has(getFeedGateSlideId(candidate, i)));
-      if (!playableKeys?.has(candidate.key) && !wasUnlocked) {
-        frozenMax = i - 1;
-        break;
-      }
-    }
-  }
-  let frozenMountedIdx: number | null = null;
-  let frozenMountedId: string | null = null;
-  if (
-    frozenSnapshot.mountedGatedPreloadIndex !== null &&
-    frozenSnapshot.mountedGatedPreloadIndex > frozenMax &&
-    frozenSnapshot.mountedGatedPreloadIndex <= lastIndex
-  ) {
-    const candidate = slides[frozenSnapshot.mountedGatedPreloadIndex];
-    if (candidate) {
-      const candidateId = getFeedGateSlideId(candidate, frozenSnapshot.mountedGatedPreloadIndex);
-      if (
-        frozenSnapshot.mountedGatedPreloadId === null ||
-        candidateId === frozenSnapshot.mountedGatedPreloadId
-      ) {
-        frozenMountedIdx = frozenSnapshot.mountedGatedPreloadIndex;
-        frozenMountedId = candidateId;
-      }
-    }
-  }
-
-  return {
-    gate: {
-      maxScrollableIndex: frozenMax,
-      hasNextSlide: liveGate.hasNextSlide,
-      canScrollDown: frozenMax > clampedActive,
-      isNextGated: liveGate.isNextGated,
-      gatedPreloadIndex: frozenMountedIdx,
-    },
-    mountedGatedPreloadIndex: frozenMountedIdx,
-    mountedGatedPreloadId: frozenMountedId,
+    hasNextSlide: active < lastIndex || hasMorePages,
+    canScrollDown: active < maxScrollableIndex,
+    isNextGated: active === lastIndex && hasMorePages,
   };
 }
 

@@ -8,8 +8,9 @@ import {
   User,
   X,
 } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  type CommentSource,
   type FeedDurationTier,
   type FeedSlideItem,
   type FocusLanguage,
@@ -50,6 +51,11 @@ const PersonalProfileView = lazy(() =>
 const VideoDetailsDialog = lazy(() =>
   import("../components/video-details-dialog").then((mod) => ({ default: mod.VideoDetailsDialog })),
 );
+const VideoCommentsDrawer = lazy(() =>
+  import("../components/video-comments-drawer").then((mod) => ({
+    default: mod.VideoCommentsDrawer,
+  })),
+);
 import { api } from "../lib/api";
 import {
   clearFeedScrollSuppression,
@@ -61,18 +67,22 @@ import {
 import { loadSavedKeys, persistSavedKeys } from "../lib/format";
 import {
   findAdjacentVideoSlideIndices,
-  isSaveDataConnection,
   resolveSlidePreloadMode,
 } from "../lib/preload";
 import { SubtitleSettingsProvider } from "../lib/subtitle-settings-context";
+import { prependIosHistory } from "../lib/ios-media";
+import { useIosMedia } from "../lib/use-ios-media";
+import { useFeedPace } from "../lib/use-feed-pace";
 import { useFeedScrollGate } from "../lib/use-feed-scroll-gate";
 import { usePlaybackPreferences } from "../lib/use-playback-preferences";
 import { useSystemVolume } from "../lib/use-system-volume";
 import {
   cancelUpcomingPrefetch,
+  canPrimeSecondHls,
   consumeInitialBootstrapFeed,
   DEFAULT_LOOKAHEAD_VIDEOS,
   getInitialSessionId,
+  getIosHistory,
   isVideoHlsReady,
   peekBootstrapData,
   registerVideosMeta,
@@ -83,6 +93,7 @@ import {
   setActiveMediaVideo,
   subscribeActivePlaybackBucket,
   subscribeHlsReady,
+  syncCacheWindowToSw,
 } from "../lib/video-accelerator";
 
 type ViewMode = "feed" | "saved" | "profile";
@@ -268,12 +279,14 @@ export function FeedScreen() {
   const [topicsData, setTopicsData] = useState<TopicsResponse | null>(
     () => initialBoot?.topics ?? peekBootstrapData()?.topics ?? null,
   );
+  const history = initialBoot?.feed ? getIosHistory() : [];
+  const initialIndex = Math.max(0, history.length - 1);
   const [slides, setSlides] = useState<FeedSlideItem[]>(() =>
-    initialBoot?.feed ? buildSlidesFromFeedResponse(initialBoot.feed) : [],
+    initialBoot?.feed ? prependIosHistory(buildSlidesFromFeedResponse(initialBoot.feed), history) : [],
   );
   const items = useMemo(() => extractVideosFromSlides(slides), [slides]);
   const [totalCount, setTotalCount] = useState(() => initialBoot?.feed?.total ?? 0);
-  const [active, setActive] = useState(0);
+  const [active, setActive] = useState(initialIndex);
   const [nextCursor, setNextCursor] = useState<number | null>(
     () => initialBoot?.feed?.nextCursor ?? null,
   );
@@ -282,6 +295,10 @@ export function FeedScreen() {
   const [reload, setReload] = useState(0);
 
   const [detailsVideo, setDetailsVideo] = useState<WarehouseVideo | null>(null);
+  const [commentsState, setCommentsState] = useState<{
+    video: WarehouseVideo;
+    source: CommentSource;
+  } | null>(null);
   const [activeCreator, setActiveCreator] = useState<ActiveCreatorTarget | null>(null);
   const [busy, setBusy] = useState(false);
   const [loadMoreFailed, setLoadMoreFailed] = useState(false);
@@ -367,8 +384,11 @@ export function FeedScreen() {
   const [savedKeys, setSavedKeys] = useState<string[]>(
     () => initialBoot?.interactions?.savedKeys ?? loadSavedKeys(user?.userId),
   );
+  const [commentCounts, setCommentCounts] = useState<Record<string, number>>(
+    () => initialBoot?.interactions?.commentCounts ?? {},
+  );
   const [notice, setNotice] = useState("");
-  const [settledActive, setSettledActive] = useState(0);
+  const [settledActive, setSettledActive] = useState(initialIndex);
   const [readyKeys, setReadyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [playableKeys, setPlayableKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [scrollGateEpoch, setScrollGateEpoch] = useState(0);
@@ -387,7 +407,15 @@ export function FeedScreen() {
   const usedInitialTopicsBootRef = useRef(Boolean(initialBoot?.topics));
   const usedInitialInteractionsBootRef = useRef(Boolean(initialBoot?.interactions));
   const feedEpochRef = useRef(0);
-  const activeRef = useRef(0);
+  const initialScroll = useRef(initialIndex);
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (element && initialScroll.current > 0) {
+      element.scrollTop = initialScroll.current * element.clientHeight;
+      initialScroll.current = 0;
+    }
+  }, []);
+  const activeRef = useRef(initialIndex);
   activeRef.current = active;
   const slidesRef = useRef<FeedSlideItem[]>([]);
   slidesRef.current = slides;
@@ -421,7 +449,7 @@ export function FeedScreen() {
     direction: "next",
     wasVisitedBefore: false,
   });
-  const visitedSlidesRef = useRef<Set<number>>(new Set([0]));
+  const visitedSlidesRef = useRef<Set<number>>(new Set(Array.from({ length: initialIndex + 1 }, (_, i) => i)));
   const pendingAutoNextRef = useRef(false);
 
   const navigationTracker = useMemo<SlideNavigationTracker>(
@@ -440,7 +468,8 @@ export function FeedScreen() {
     [],
   );
 
-  const saveData = useMemo(() => isSaveDataConnection(), []);
+  const { saveData, rapid, limited, advancePreview, highLatency, decoderReady } =
+    useFeedPace(active, scrollGateEpoch);
   const [isTabHidden, setIsTabHidden] = useState<boolean>(
     () => typeof document !== "undefined" && document.visibilityState === "hidden",
   );
@@ -451,9 +480,29 @@ export function FeedScreen() {
   const likedSet = useMemo(() => new Set(likedKeys), [likedKeys]);
   const savedSet = useMemo(() => new Set(savedKeys), [savedKeys]);
   const detailsOpen = detailsVideo !== null;
+  const commentsOpen = commentsState !== null;
   const isFeedPaused = viewMode === "profile" || activeCreator !== null;
   const activeSlide = slides[active];
   const activeVideo = activeSlide?.kind === "video" ? activeSlide.video : undefined;
+
+  useEffect(() => {
+    if (!commentsState) return;
+    if (viewMode === "profile") {
+      setCommentsState(null);
+      return;
+    }
+    if (commentsState.source === "feed") {
+      if (activeCreator || !activeVideo) {
+        setCommentsState(null);
+        return;
+      }
+      if (activeVideo.key !== commentsState.video.key) {
+        setCommentsState({ video: activeVideo, source: "feed" });
+      }
+    } else if (!activeCreator) {
+      setCommentsState(null);
+    }
+  }, [activeCreator, activeVideo, commentsState, viewMode]);
   useEffect(() => {
     if (isTabHidden || isFeedPaused || viewMode !== "feed" || !activeVideo?.decisionId) return;
     // Record only the visible active card. A watch can arrive first or recover a missed POST.
@@ -485,10 +534,21 @@ export function FeedScreen() {
       activeBufferHealthy ||
       (activeIsSlidePost && activeVideo && readyKeys.has(activeVideo.key)),
   );
+  const canWarmEarly = Boolean(
+    (rapid || advancePreview) && activeVideo && playableKeys.has(activeVideo.key) && !activeBuffering &&
+      next1Video?.mediaKind === "video" && isVideoHlsReady(next1Video),
+  );
   const next1Ready = Boolean(next1Video && readyKeys.has(next1Video.key));
   const next1Playable = Boolean(next1Video && playableKeys.has(next1Video.key));
+  const second = slides[active + 2];
+  const primeSecondHls = Boolean(
+    activeVideo && activeReady && !activeBuffering && active === settledActive &&
+      !saveData && !limited && !isFeedPaused && !isTabHidden && next1Playable &&
+      adjacentVideoIndices.nextVideoIndex === active + 1 && second?.kind === "video" &&
+      canPrimeSecondHls(next1Video, second.video),
+  );
   const primeNextHls = Boolean(
-    !isFeedPaused &&
+    !limited && !isFeedPaused &&
       !isTabHidden &&
       activeVideo &&
       activeBufferState.key === activeVideo.key &&
@@ -753,15 +813,23 @@ export function FeedScreen() {
     setActiveMediaVideo(activeVideo);
   }, [activeVideo, isFeedPaused]);
 
+  useIosMedia(items, activeVideoIdx, !isFeedPaused && !!activeVideo);
+
+  // Protect recently watched videos and the next five previews from early eviction.
+  useEffect(() => {
+    if (isFeedPaused || items.length === 0) return;
+    syncCacheWindowToSw(items, activeVideoIdx, {
+      includeAnchorInPrevious: !activeVideo,
+    });
+  }, [activeVideo, activeVideoIdx, isFeedPaused, items]);
+
   // Also warm server HLS ABR for the 5-video lookahead window when tab goes hidden
   useEffect(() => {
     if (!isTabHidden || viewMode !== "feed" || isFeedPaused || saveData) return;
     requestAbrWarmupForUpcoming(items, activeVideoIdx, saveData);
   }, [activeVideoIdx, isFeedPaused, isTabHidden, items, saveData, viewMode]);
 
-  // Progressive multi-wave buffering waterfall:
-  // - Foreground: active (>=5s healthy) -> active+1 DOM -> continuous waves across active & +1..+5 in SW RAM+Disk
-  // - Background (tab hidden): bypasses DOM decode gates (activeReady/next1Ready) so SW keeps deepening active + 5 upcoming videos!
+  // Keep upcoming previews short even when tab visibility suspends DOM decoding.
   useEffect(() => {
     if (viewMode !== "feed" || isFeedPaused || saveData) {
       setActiveBufferHealth(false);
@@ -777,7 +845,7 @@ export function FeedScreen() {
       });
       return;
     }
-    if (active !== settledActive || !activeReady || activeBuffering) {
+    if (!canWarmEarly && (active !== settledActive || !activeReady || activeBuffering)) {
       setActiveBufferHealth(false);
       cancelUpcomingPrefetch();
       return;
@@ -785,6 +853,8 @@ export function FeedScreen() {
     setActiveBufferHealth(true);
     scheduleUpcomingPrefetch(items, activeVideoIdx, saveData, {
       next1Ready,
+      rapid,
+      highLatency,
       isHidden: false,
     });
   }, [
@@ -799,6 +869,10 @@ export function FeedScreen() {
     isTabHidden,
     items,
     next1Ready,
+    rapid,
+    highLatency,
+    canWarmEarly,
+    limited,
     saveData,
     settledActive,
     viewMode,
@@ -868,6 +942,7 @@ export function FeedScreen() {
         if (controller.signal.aborted) return;
         setLikedKeys(state.likedKeys);
         setSavedKeys(state.savedKeys);
+        setCommentCounts(state.commentCounts ?? {});
         persistSavedKeys(state.savedKeys, state.userId || user?.userId);
       })
       .catch(() => {
@@ -1305,9 +1380,46 @@ export function FeedScreen() {
     [scheduleTailRerank],
   );
 
+  const toggleComments = useCallback((video: WarehouseVideo, source: CommentSource) => {
+    setCommentsState((current) =>
+      current && current.video.key === video.key && current.source === source
+        ? null
+        : { video, source },
+    );
+  }, []);
+
+  const toggleCreatorComments = useCallback(
+    (video: WarehouseVideo) => toggleComments(video, "creator"),
+    [toggleComments],
+  );
+
+  const closeComments = useCallback(() => setCommentsState(null), []);
+
+  const handleCommentCountChange = useCallback((videoKey: string, totalCount: number) => {
+    setCommentCounts((prev) => {
+      const current = prev[videoKey] ?? 0;
+      if (current === totalCount) return prev;
+      if (totalCount <= 0) {
+        const next = { ...prev };
+        delete next[videoKey];
+        return next;
+      }
+      return { ...prev, [videoKey]: totalCount };
+    });
+  }, []);
+
+  const handleCreatorActiveVideoChange = useCallback((video: WarehouseVideo | null) => {
+    setCommentsState((current) => {
+      if (!current || current.source !== "creator") return current;
+      if (!video) return null;
+      return current.video.key === video.key ? current : { video, source: "creator" };
+    });
+  }, []);
+
   const openCreatorFromVideo = useCallback(
     (video: WarehouseVideo) => {
       setDetailsVideo(null);
+      setCommentsState(null);
       setActiveCreator({
         id: video.creatorId,
         displayName: video.creator,
@@ -1341,6 +1453,7 @@ export function FeedScreen() {
 
   const openCreatorById = useCallback(
     (creatorId: string, displayName?: string, creatorPlatform?: Platform) => {
+      setCommentsState(null);
       setActiveCreator({ id: creatorId, displayName, platform: creatorPlatform });
     },
     [],
@@ -1348,6 +1461,7 @@ export function FeedScreen() {
 
   const playVideoFromProfile = useCallback(
     (videoKey: string, creatorId: string, creatorName?: string, creatorPlatform?: Platform) => {
+      setCommentsState(null);
       setActiveCreator({
         id: creatorId,
         displayName: creatorName,
@@ -1446,6 +1560,7 @@ export function FeedScreen() {
   );
 
   const activateSlideIndex = useCallback((nextIndex: number) => {
+    if (nextIndex === activeRef.current) return;
     setActive((prev) => {
       if (prev === nextIndex) return prev;
       const wasAuto = pendingAutoNextRef.current;
@@ -1492,9 +1607,9 @@ export function FeedScreen() {
   const scrollGate = useFeedScrollGate({
     slides: slideDescriptors,
     active,
-    playableKeys,
     hasMorePages,
-    nextVideoIndex: adjacentVideoIndices.nextVideoIndex,
+    primeSecondHls,
+    gestureEnabled: !isFeedPaused && !detailsOpen && !isTabHidden,
     scrollerRef: scroller,
     scrollerActive: hasFeedScroller,
     resetKey: scrollGateEpoch,
@@ -1522,8 +1637,8 @@ export function FeedScreen() {
       const pruned = pruneExpiredExercisesAfterIndex(current, active);
       return pruned.prunedCount > 0 ? pruned.slides : current;
     });
+    setSettledActive(active);
     const settleTimer = window.setTimeout(() => {
-      setSettledActive(active);
       requestAbrWarmupForUpcoming(itemsRef.current, activeVideoIdx, saveData);
     }, 40);
     return () => {
@@ -1786,7 +1901,9 @@ export function FeedScreen() {
 
   return (
     <SubtitleSettingsProvider userId={user?.userId}>
-      <div className={`app-shell${isSidebarCollapsed ? " sidebar-collapsed" : ""}`}>
+      <div
+        className={`app-shell${isSidebarCollapsed ? " sidebar-collapsed" : ""}${commentsOpen ? " has-comments-open" : ""}`}
+      >
       <FeedSidebar
         collapsed={isSidebarCollapsed}
         isOverlay={isSidebarOverlay}
@@ -1876,7 +1993,11 @@ export function FeedScreen() {
         />
 
         <div className="feed-stage" hidden={viewMode === "profile"}>
-          <section ref={feedColumnRef} className="feed-column" aria-label="Feed video tự kho">
+          <section
+            ref={feedColumnRef}
+            className={`feed-column${commentsOpen ? " has-comments-open" : ""}`}
+            aria-label="Feed video tự kho"
+          >
             {loading ? (
               <div className="empty-state" role="status">
                 <span className="loading-mark" />
@@ -1970,17 +2091,9 @@ export function FeedScreen() {
                       !midVideoMuted &&
                       exerciseIntensity >= 0.25;
                     return slides.map((slide, index) => {
-                      const isUnlocked = index <= scrollGate.gate.maxScrollableIndex;
-                      const isGatedPreload =
-                        !isUnlocked && index === scrollGate.mountedGatedPreloadIndex;
-
-                      // Keep unready future slides out of the vertical scroll track (TikTok load gate)
-                      if (!isUnlocked && !isGatedPreload) {
-                        return null;
-                      }
-
-                      // Window far-offscreen earlier slides to lightweight height-preserving placeholders.
-                      if (!isGatedPreload && Math.abs(index - active) > 8) {
+                      if (index > scrollGate.gate.maxScrollableIndex) return null;
+                      // Reserve snap positions without mounting distant players or posters.
+                      if (index < active - 8 || (index > active + 2 && index !== nextVideoIndex)) {
                         return <div className="feed-slide" key={slide.id} inert />;
                       }
                       if (slide.kind === "exercise") {
@@ -2032,27 +2145,30 @@ export function FeedScreen() {
                         activeReady,
                         activeBuffering,
                         primeNextHls,
+                        primeSecondHls,
+                        secondPlayable: index === active + 2 && playableKeys.has(video.key),
+                        retainNextHls: scrollGate.retainNextHls,
                         next1Ready,
                         next1Playable,
-                        forceNextPreload: scrollGate.nextScrollDemand,
+                        forceNextPreload: scrollGate.nextScrollDemand || (
+                          canWarmEarly && decoderReady && !isFeedPaused && !isTabHidden && index === active + 1
+                        ),
                         saveData,
                         prevVideoIndex,
                         nextVideoIndex,
                       });
                       return (
                       <div
-                        className={`feed-slide${isGatedPreload ? " is-gated-preload" : ""}`}
+                        className="feed-slide"
                         key={slide.id}
-                        inert={isGatedPreload || (!scrollGate.isScrollActive && active !== index)}
-                        aria-hidden={isGatedPreload || undefined}
+                        inert={!scrollGate.isScrollActive && active !== index}
                       >
                         <VideoCard
                           video={video}
                           active={active === index && !isFeedPaused}
                           preloadMode={preloadMode}
-                          preloadDemandTick={
-                            index === nextVideoIndex ? scrollGate.preloadDemandTick : 0
-                          }
+                          rapidSwipe={rapid && index === active}
+                          previewOnSwipe={index === active + 1 && scrollGate.previewNext && !saveData}
                           muted={effectiveMuted}
                           onMutedChange={handleMutedChange}
                           volume={effectiveVolume}
@@ -2075,6 +2191,12 @@ export function FeedScreen() {
                           onToggleLike={() => toggleLike(video.key)}
                           saved={savedSet.has(video.key)}
                           onToggleSave={() => toggleSave(video.key)}
+                          commentCount={commentCounts[video.key] ?? 0}
+                          commentsOpen={
+                            commentsState?.source === "feed" &&
+                            commentsState.video.key === video.key
+                          }
+                          onComments={() => toggleComments(video, "feed")}
                           index={index}
                           onDetails={() => openDetails(video)}
                           onOpenCreator={openCreatorFromVideo}
@@ -2191,7 +2313,10 @@ export function FeedScreen() {
             fallbackName={activeCreator.displayName}
             fallbackPlatform={activeCreator.platform}
             initialPlayVideoKey={activeCreator.initialPlayVideoKey}
-            onClose={() => setActiveCreator(null)}
+            onClose={() => {
+              setCommentsState((current) => (current?.source === "creator" ? null : current));
+              setActiveCreator(null);
+            }}
             muted={effectiveMuted}
             onMutedChange={handleMutedChange}
             volume={effectiveVolume}
@@ -2212,8 +2337,14 @@ export function FeedScreen() {
             onCleanViewChange={setCleanView}
             likedSet={likedSet}
             savedSet={savedSet}
+            commentCounts={commentCounts}
+            commentsVideoKey={
+              commentsState?.source === "creator" ? commentsState.video.key : null
+            }
             onToggleLike={toggleLike}
             onToggleSave={toggleSave}
+            onComments={toggleCreatorComments}
+            onActiveVideoChange={handleCreatorActiveVideoChange}
             onDetails={openDetails}
             onExternalOpen={handleExternalOpen}
             onWatchCommit={handleWatchCommit}
@@ -2287,6 +2418,19 @@ export function FeedScreen() {
             <X size={16} />
           </button>
         </div>
+      )}
+
+      {commentsState && (
+        <Suspense fallback={null}>
+          <VideoCommentsDrawer
+            video={commentsState.video}
+            source={commentsState.source}
+            initialCount={commentCounts[commentsState.video.key] ?? 0}
+            currentUserDisplayName={user?.displayName || "Bạn"}
+            onClose={closeComments}
+            onCountChange={handleCommentCountChange}
+          />
+        </Suspense>
       )}
 
       {detailsVideo && (

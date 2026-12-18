@@ -224,6 +224,26 @@ describe("subtitle parsing, script detection, and tokenization", () => {
       }),
     ).toBe(false);
 
+    // CSS rule hiding .video-caption and bottom scrim applies at root scope (desktop + mobile)
+    const videoCardCss = fs.readFileSync(
+      path.resolve(import.meta.dirname, "../src/styles/video-card.css"),
+      "utf8",
+    );
+    const mobileMediaStart = videoCardCss.indexOf("@media (max-width: 650px) {\n  .video-card {");
+    expect(mobileMediaStart).toBeGreaterThan(0);
+    const baseCss = videoCardCss.slice(0, mobileMediaStart);
+    const subtitleHideBlock =
+      baseCss.match(/\.video-card\[data-subtitles-visible="true"\]\s+\.video-caption[^{]*\{[^}]+\}/)?.[0] ??
+      "";
+    expect(subtitleHideBlock).toContain("display: none;");
+    expect(subtitleHideBlock).toContain(
+      '.video-card[data-subtitles-visible="true"][data-clean-view="false"] .player-frame::after',
+    );
+    expect(subtitleHideBlock).toContain(
+      '.video-card[data-orientation][data-subtitles-visible="true"][data-clean-view="false"]',
+    );
+    expect(subtitleHideBlock).not.toContain(".douyin-action-rail");
+
     // Long-press slop detection
     expect(exceededLongPressSlop({ startX: 100, startY: 500, clientX: 104, clientY: 505 })).toBe(
       false,

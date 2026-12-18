@@ -1,15 +1,31 @@
 import type { BootstrapResponse, WarehouseVideo } from "../../shared/contracts";
+import {
+  bindIosViewer,
+  hasIosCache,
+  IOS_DISK_BYTES,
+  IOS_HISTORY,
+  recoverIosFeed,
+  resetIosMedia,
+} from "./ios-media";
 import { api } from "./api";
+import { mediaLink } from "./media-network";
 import { resetBootstrapRequest } from "./bootstrap-request";
-import { isSaveDataConnection } from "./preload";
+import {
+  isFastPreloadLink,
+  isSaveDataConnection,
+  PREVIEW_SECONDS,
+  type NetworkInformationLike,
+} from "./preload";
 
 export { getInitialSessionId } from "./bootstrap-request";
 
 export const SW_HEAD_BLOCK_BYTES = 512 * 1024; // 512 KiB Block 0 (matches legacy block bounds tests)
 export const SW_BLOCK1_BYTES = 512 * 1024; // 512 KiB Block 1
 export const SW_STEADY_BLOCK_BYTES = 1024 * 1024; // 1 MiB aligned steady blocks (Block 2+)
+const PLAYBACK_BUCKET_SEC = 20;
 const SHORT_VIDEO_MAX_SEC = 12.0; // Short clips (<=12s) unlock preload once >=50% or >=4s buffered
 const NORMAL_VIDEO_HEALTHY_BUFFER_SEC = 5.0; // Normal/long videos unlock sequential preload once >=5s buffered ahead
+export const DEFAULT_LOOKBEHIND_VIDEOS = 3; // Pin 3 recently watched videos above active inside SW RAM/Disk LRU
 export const DEFAULT_LOOKAHEAD_VIDEOS = 5; // Keep window tight at 5 upcoming videos so live feed reranking stays fresh!
 
 export type HlsTierName = "540p" | "1080p" | "1440p";
@@ -64,6 +80,7 @@ export type ProgressivePrefetchItem =
 
 export interface ProgressivePrefetchPlan {
   mode: "background" | "foreground";
+  rapid?: boolean;
   items: ProgressivePrefetchItem[];
 }
 
@@ -147,14 +164,30 @@ export function loadHlsModule(): Promise<typeof import("hls.js/light")> {
   return hlsModulePromise;
 }
 
-let nativeHlsSupported: boolean | undefined;
+let autoUsesNative: boolean | undefined;
 
 export function preferNativeHls(mode: VideoQualityMode): boolean {
   if (mode !== "auto" || typeof document === "undefined") return false;
-  nativeHlsSupported ??= Boolean(
+  // Managed Media Source routes playlist and segment requests through the
+  // same service worker that receives the app's background downloads.
+  if (hasIosCache() && "ManagedMediaSource" in window) return false;
+  // Some browsers advertise native HLS but bypass the shared preview
+  // cache. Only opt into managed loading when AVC/AAC can be decoded.
+  if (autoUsesNative !== undefined) return autoUsesNative;
+  const managed = (globalThis as typeof globalThis & {
+    ManagedMediaSource?: typeof MediaSource;
+  }).ManagedMediaSource;
+  const chromium = typeof window !== "undefined" &&
+    ("chrome" in window || /(?:Chrome|Chromium)\//.test(globalThis.navigator?.userAgent ?? ""));
+  const source = managed ?? (chromium ? window.MediaSource : undefined);
+  if (source?.isTypeSupported?.('video/mp4; codecs="avc1.4d001f, mp4a.40.2"')) {
+    autoUsesNative = false;
+    return false;
+  }
+  autoUsesNative = Boolean(
     document.createElement("video").canPlayType("application/vnd.apple.mpegurl"),
   );
-  return nativeHlsSupported;
+  return autoUsesNative;
 }
 
 export function loadVideoQualityMode(): VideoQualityMode {
@@ -208,6 +241,24 @@ export function subscribeHlsReady(listener: () => void): () => void {
 export function isVideoHlsReady(video: Pick<WarehouseVideo, "key" | "hlsUrl" | "hlsReady">): boolean {
   if (!video.hlsUrl) return false;
   return Boolean(video.hlsReady || hlsReadyKeySet.has(video.key));
+}
+
+type HlsCandidate = Pick<WarehouseVideo, "key" | "mediaKind" | "hlsUrl" | "hlsReady">;
+
+/** Limit speculative decoding to an uninterrupted run of adaptive videos. */
+export function canPrimeSecondHls(
+  next: HlsCandidate | undefined,
+  second: HlsCandidate | undefined,
+): boolean {
+  if (next?.mediaKind !== "video" || second?.mediaKind !== "video") return false;
+  if (!isVideoHlsReady(next) || !isVideoHlsReady(second)) return false;
+  const device = globalThis.navigator as Navigator & {
+    connection?: NetworkInformationLike;
+    deviceMemory?: number;
+  };
+  if (device?.connection && !isFastPreloadLink(device.connection)) return false;
+  if (device?.deviceMemory && device.deviceMemory <= 4) return false;
+  return loadVideoQualityMode() === "auto";
 }
 
 export function resolveHlsMasterUrl(video: Pick<WarehouseVideo, "hlsUrl" | "videoVersion">): string | null {
@@ -288,7 +339,7 @@ export function reportActivePlaybackPosition(
     : activePlaybackState.videoKey === videoKey
       ? activePlaybackState.durationSec
       : 0;
-  const bucket20s = Math.floor(safeTime / 20);
+  const bucket20s = Math.floor(safeTime / PLAYBACK_BUCKET_SEC);
   const sameVideo = activePlaybackState.videoKey === videoKey;
   const bucketAdvanced = sameVideo && bucket20s > activePlaybackState.bucket20s;
   activePlaybackState = {
@@ -336,7 +387,7 @@ export function resolvePrefetchBudget(env?: PrefetchBudgetEnv): PrefetchBudget {
       perVideoMaxBytes: 0,
       perVideoMaxSec: 0,
       mp4ChunkBytes: 1024 * 1024,
-      wave1Sec: 4,
+      wave1Sec: PREVIEW_SECONDS,
       activeWave1Sec: 6,
       stepSec: 8,
     };
@@ -349,7 +400,9 @@ export function resolvePrefetchBudget(env?: PrefetchBudgetEnv): PrefetchBudget {
     isMobileViewport ||
     (typeof deviceMemoryGb === "number" && deviceMemoryGb > 0 && deviceMemoryGb < 4);
 
-  const baseDiskBudget = isConstrained ? 96 * 1024 * 1024 : 250 * 1024 * 1024;
+  const baseDiskBudget = hasIosCache()
+    ? IOS_DISK_BYTES
+    : (isConstrained ? 96 : 250) * 1024 * 1024;
   const quota = env?.storageQuotaBytes ?? resolvedStorageQuotaBytes;
   const usage = env?.storageUsageBytes ?? resolvedStorageUsageBytes;
   let diskBudgetBytes = baseDiskBudget;
@@ -370,7 +423,7 @@ export function resolvePrefetchBudget(env?: PrefetchBudgetEnv): PrefetchBudget {
       perVideoMaxBytes: 12 * 1024 * 1024,
       perVideoMaxSec: 45,
       mp4ChunkBytes: 1024 * 1024,
-      wave1Sec: 6,
+      wave1Sec: PREVIEW_SECONDS,
       activeWave1Sec: 10,
       stepSec: 10,
     };
@@ -385,7 +438,7 @@ export function resolvePrefetchBudget(env?: PrefetchBudgetEnv): PrefetchBudget {
     perVideoMaxBytes: 30 * 1024 * 1024,
     perVideoMaxSec: 90,
     mp4ChunkBytes: 2 * 1024 * 1024,
-    wave1Sec: 6,
+    wave1Sec: PREVIEW_SECONDS,
     activeWave1Sec: 12,
     stepSec: 12,
   };
@@ -416,34 +469,16 @@ function detectMobileViewport(): boolean {
   return false;
 }
 
-/**
- * Computes optimal byte budget to pre-warm ONLY the first few seconds of an upcoming
- * feed slide based on its real bitrate and distance from the active slide.
- */
+/** Estimate a two-second MP4 preview from average bitrate, capped to one chunk. */
 export function computePrefetchTargetBytes(
   video: Pick<WarehouseVideo, "videoSizeBytes" | "durationSec">,
-  rankOffset: number,
+  chunkBytes: number,
 ): number {
   const size = video.videoSizeBytes ?? 0;
   const dur = video.durationSec ?? 0;
-  const bytesPerSec = size > 0 && dur > 0 ? size / dur : 250 * 1024; // Default ~2 Mbps estimate
-
-  let desired: number;
-  if (rankOffset <= 1) {
-    // Next slide (+1): ~6s head (1.5 MiB .. 2.5 MiB)
-    desired = Math.max(1536 * 1024, Math.min(2560 * 1024, Math.ceil(bytesPerSec * 6)));
-  } else if (rankOffset === 2) {
-    // Slide +2: ~5s head (1 MiB .. 2 MiB)
-    desired = Math.max(1024 * 1024, Math.min(2048 * 1024, Math.ceil(bytesPerSec * 5)));
-  } else if (rankOffset === 3) {
-    // Slide +3: ~4s head (768 KiB .. 1.5 MiB)
-    desired = Math.max(768 * 1024, Math.min(1536 * 1024, Math.ceil(bytesPerSec * 4)));
-  } else {
-    // Slide +4/+5: ~3s head (512 KiB .. 1 MiB)
-    desired = Math.max(512 * 1024, Math.min(1024 * 1024, Math.ceil(bytesPerSec * 3)));
-  }
-
-  return size > 0 ? Math.min(size, desired) : desired;
+  const estimate =
+    size > 0 && dur > 0 ? Math.ceil((size / dur) * PREVIEW_SECONDS) : SW_HEAD_BLOCK_BYTES;
+  return Math.min(size || chunkBytes, chunkBytes, Math.max(256 * 1024, estimate));
 }
 
 export interface BufferHealthInput {
@@ -486,6 +521,9 @@ export function isBufferHealthyForPreload({
 }
 
 export interface BuildProgressivePlanOptions {
+  rapid?: boolean;
+  highLatency?: boolean;
+  limited?: boolean;
   isHidden: boolean;
   next1Ready: boolean;
   activeCurrentTimeSec?: number;
@@ -496,9 +534,67 @@ export interface BuildProgressivePlanOptions {
 }
 
 /**
+ * Resolves `hls.js` `backBufferLength` (seconds retained in MSE SourceBuffer behind `currentTime`)
+ * so looping back to 0:00 or swiping up to `-1` does not discard the video that just finished playing.
+ */
+export function resolveHlsBackBufferLength(env?: PrefetchBudgetEnv): number {
+  const budget = resolvePrefetchBudget(env);
+  if (budget.profile === "desktop") return 90;
+  if (budget.profile === "mobile") return 45;
+  return 30;
+}
+
+export interface CacheWindowUrls {
+  previousUrls: string[];
+  upcomingUrls: string[];
+}
+
+export function collectCacheWindowUrls(
+  items: readonly WarehouseVideo[],
+  activeIndex: number,
+  options?: {
+    lookbehind?: number;
+    lookahead?: number;
+    includeAnchorInPrevious?: boolean;
+  },
+): CacheWindowUrls {
+  const previousUrls: string[] = [];
+  const upcomingUrls: string[] = [];
+  if (items.length === 0 || activeIndex < 0) {
+    return { previousUrls, upcomingUrls };
+  }
+  const clampedActive = Math.min(items.length - 1, activeIndex);
+  const lookbehind = Math.max(0, options?.lookbehind ?? DEFAULT_LOOKBEHIND_VIDEOS);
+  const lookahead = Math.max(0, options?.lookahead ?? DEFAULT_LOOKAHEAD_VIDEOS);
+  const seen = new Set<string>();
+
+  const prevStart = options?.includeAnchorInPrevious ? clampedActive : clampedActive - 1;
+  for (let i = prevStart; i >= 0 && previousUrls.length < lookbehind; i -= 1) {
+    const video = items[i];
+    if (!video) continue;
+    const url = resolveVideoStreamUrl(video) ?? resolveHlsMasterUrl(video);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    previousUrls.push(url);
+  }
+
+  for (let i = clampedActive + 1; i < items.length && upcomingUrls.length < lookahead; i += 1) {
+    const video = items[i];
+    if (!video) continue;
+    const url = resolveVideoStreamUrl(video) ?? resolveHlsMasterUrl(video);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    upcomingUrls.push(url);
+  }
+
+  return { previousUrls, upcomingUrls };
+}
+
+/**
  * Pure, platform-agnostic planner that produces a multi-wave progressive prefetch plan
  * for the active video + up to 5 upcoming videos (`active` + `+1..+5`).
- * Portable across Web Service Worker and future mobile app native cache layers.
+ * Only the active video gets a deep buffer. Upcoming items share the same
+ * short preview budget so reranking or rapid skips do not fetch entire clips.
  */
 export function buildProgressivePrefetchPlan(
   items: readonly WarehouseVideo[],
@@ -510,36 +606,47 @@ export function buildProgressivePrefetchPlan(
     return null;
   }
 
-  // While visible, wait until DOM <video preload="auto"> on active+1 decodes frame 0 before SW warms tail;
-  // while hidden, Chrome suspends DOM video decoding so we bypass the next1Ready gate completely!
-  const next1 = items[activeIndex + 1];
-  const next1HasVideo = Boolean(next1 && next1.videoUrl);
-  if (!options.isHidden && next1HasVideo && !options.next1Ready) {
-    return null;
-  }
+  // Native players may never decode a frame before activation.
+  // Warm just their opening range until frame 0 is ready, keeping the rest idle.
+  const waitingForNext =
+    !options.isHidden && items[activeIndex + 1]?.videoUrl && !options.next1Ready;
 
   const qualityMode = options.qualityMode ?? loadVideoQualityMode();
   const preferOriginal = qualityMode === "original";
-  const deepTier = resolvePreferredHlsTier(
+  const deepTier = options.limited && qualityMode === "auto" ? "540p" : resolvePreferredHlsTier(
     qualityMode,
     options.observedHlsHeight !== undefined ? options.observedHlsHeight : observedHlsHeight,
   );
   const activeTime = Math.max(0, options.activeCurrentTimeSec ?? 0);
 
-  // During the ~300ms tail-rerank window right after tab hide, warm only pinned slides (active & +1)
-  // so zero bytes are wasted on +2..+5 slides that scheduleTailRerank is about to replace.
-  const maxOffset = options.deferTailBehindActivePlusOne
-    ? 1
-    : Math.max(1, budget.lookaheadCount);
+  // When a round trip alone approaches one swipe, overlap the next two
+  // openings. Never expand the window for manual high tiers or MP4.
+  const next = items[activeIndex + 1];
+  const second = items[activeIndex + 2];
+  const overlap =
+    options.highLatency &&
+    qualityMode === "auto" &&
+    next?.mediaKind === "video" &&
+    second?.mediaKind === "video" &&
+    isVideoHlsReady(next) &&
+    isVideoHlsReady(second);
+  const parallel =
+    !options.isHidden &&
+    !options.deferTailBehindActivePlusOne &&
+    (overlap || (options.rapid && !options.limited));
+  let maxOffset = Math.max(1, budget.lookaheadCount);
+  if (parallel) maxOffset = Math.min(2, maxOffset);
+  else if (options.limited || options.deferTailBehindActivePlusOne || waitingForNext) maxOffset = 1;
 
   const planItems: ProgressivePrefetchItem[] = [];
 
-  for (let offset = 0; offset <= maxOffset; offset += 1) {
+  // During quick skips the player handles its own stream. Start deeper
+  // caching on the first playback bucket tick, or when the tab goes idle.
+  const warmActive = options.isHidden || (!options.limited && activeTime >= PLAYBACK_BUCKET_SEC);
+  for (let offset = warmActive ? 0 : 1; offset <= maxOffset; offset += 1) {
     const video = items[activeIndex + offset];
     if (!video) continue;
 
-    // When visible, active video is already streaming directly on DOM; still allow active deepening
-    // from currentTime forward once healthy, or always include active when tab is hidden.
     const isActive = offset === 0;
     const durSec =
       typeof video.durationSec === "number" && Number.isFinite(video.durationSec) && video.durationSec > 0
@@ -550,11 +657,17 @@ export function buildProgressivePrefetchPlan(
       const hlsUrl = resolveHlsMasterUrl(video);
       if (hlsUrl) {
         const startSec = isActive ? Math.floor(activeTime) : 0;
-        const uncappedMax = startSec + budget.perVideoMaxSec;
-        const maxSec = durSec > 0 ? Math.min(durSec, uncappedMax) : uncappedMax;
         if (durSec > 0 && startSec >= durSec - 0.5) {
           continue;
         }
+        const targetWave1 = isActive ? budget.activeWave1Sec : budget.wave1Sec;
+        const remainingSec = durSec > 0 ? Math.max(0.5, durSec - startSec) : 0;
+        const wave1Sec = remainingSec > 0 ? Math.min(targetWave1, remainingSec) : targetWave1;
+        const maxSec = !isActive || options.limited
+          ? wave1Sec
+          : remainingSec > 0
+            ? Math.min(durSec, startSec + budget.perVideoMaxSec)
+            : startSec + budget.perVideoMaxSec;
         // Match hls.js startLevel: manual 1440p/1080p starts on that tier, auto starts on 540p
         // for cold slides and continues on deepTier for active slides already past startup.
         const startupTier: HlsTierName =
@@ -570,11 +683,9 @@ export function buildProgressivePrefetchPlan(
           startupTier,
           deepTier,
           startSec,
-          wave1Sec: isActive ? budget.activeWave1Sec : budget.wave1Sec,
-          maxSec: Math.max(startSec + budget.wave1Sec, maxSec),
+          wave1Sec,
+          maxSec: Math.max(startSec + wave1Sec, maxSec),
           stepSec: budget.stepSec,
-          // When visible, active DOM & active+1 DOM already cover the opening few seconds
-          skipWave1: !options.isHidden && offset === 1 && options.next1Ready,
         });
         continue;
       }
@@ -596,10 +707,15 @@ export function buildProgressivePrefetchPlan(
       continue;
     }
 
-    // Align Wave 1 to chunkBytes so moving a slide from +5 -> +4 -> ... -> active never re-fetches!
-    const wave1Bytes = sizeBytes > 0 ? Math.min(sizeBytes - startByte, chunkBytes) : chunkBytes;
+    const wave1Bytes = isActive
+      ? Math.min(chunkBytes, sizeBytes > 0 ? sizeBytes - startByte : chunkBytes)
+      : computePrefetchTargetBytes(video, chunkBytes);
     const rawMax = startByte + budget.perVideoMaxBytes;
-    const maxBytes = sizeBytes > 0 ? Math.min(sizeBytes, rawMax) : rawMax;
+    const maxBytes = !isActive || options.limited
+      ? startByte + wave1Bytes
+      : sizeBytes > 0
+        ? Math.min(sizeBytes, rawMax)
+        : rawMax;
 
     planItems.push({
       kind: "mp4",
@@ -610,19 +726,21 @@ export function buildProgressivePrefetchPlan(
       wave1Bytes: Math.max(1, wave1Bytes),
       maxBytes: Math.max(startByte + wave1Bytes, maxBytes),
       chunkBytes,
-      skipWave1: !options.isHidden && offset === 1 && options.next1Ready,
     });
   }
 
   if (planItems.length === 0) return null;
   return {
     mode: options.isHidden ? "background" : "foreground",
+    ...(parallel ? { rapid: true } : {}),
     items: planItems,
   };
 }
 
 let swRegistrationStarted = false;
 let pendingActiveMsg: { url: string | null; sizeBytes: number } | null = null;
+let pendingCacheWindowMsg: CacheWindowUrls | null = null;
+let lastCacheWindowSig = "";
 let pendingMetaItems: Array<{ url: string; sizeBytes: number }> = [];
 
 function getActiveSw(): ServiceWorker | null {
@@ -666,6 +784,18 @@ function flushPendingSwMessages(): void {
     const active = pendingActiveMsg;
     postToSw({ type: "SET_ACTIVE_MEDIA", url: active.url, sizeBytes: active.sizeBytes });
   }
+  if (pendingCacheWindowMsg) {
+    const win = pendingCacheWindowMsg;
+    if (
+      postToSw({
+        type: "SET_CACHE_WINDOW",
+        previousUrls: win.previousUrls,
+        upcomingUrls: win.upcomingUrls,
+      })
+    ) {
+      lastCacheWindowSig = `${win.previousUrls.join(",")}|${win.upcomingUrls.join(",")}`;
+    }
+  }
 }
 
 export function initVideoAccelerator(): void {
@@ -692,8 +822,16 @@ export function initVideoAccelerator(): void {
 
   navigator.serviceWorker.addEventListener("controllerchange", () => {
     budgetSentToSw = false;
+    lastCacheWindowSig = "";
     flushPendingSwMessages();
   });
+
+  if (hasIosCache()) {
+    // iOS can reap the worker without changing the page's controller.
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) flushPendingSwMessages();
+    });
+  }
 
   window.addEventListener("rub:unauthorized", () => {
     clearAcceleratorMediaCache();
@@ -728,6 +866,46 @@ export function setActiveMediaVideo(video: WarehouseVideo | null | undefined): v
   const sizeBytes = video?.videoSizeBytes ?? 0;
   pendingActiveMsg = { url, sizeBytes };
   postToSw({ type: "SET_ACTIVE_MEDIA", url, sizeBytes });
+  if (
+    video?.mediaKind !== "video" ||
+    !isVideoHlsReady(video) ||
+    isSaveDataConnection() ||
+    globalThis.document?.hidden
+  ) return;
+  const mode = loadVideoQualityMode();
+  if (mode !== "540p" && (mode !== "auto" || preferNativeHls(mode))) return;
+  const hlsUrl = resolveHlsMasterUrl(video);
+  if (hlsUrl) warmHlsOpening(hlsUrl, "540p");
+}
+
+function warmHlsOpening(hlsUrl: string, startupTier: HlsTierName) {
+  postToSw({
+    type: "WARM_IMMEDIATE_HEAD",
+    item: { kind: "hls", hlsUrl, startupTier, wave1Sec: PREVIEW_SECONDS, parallel: true },
+  });
+}
+
+export function syncCacheWindowToSw(
+  items: readonly WarehouseVideo[],
+  activeIndex: number,
+  options?: { includeAnchorInPrevious?: boolean },
+): void {
+  const win = collectCacheWindowUrls(items, activeIndex, {
+    ...options,
+    lookbehind: hasIosCache() ? IOS_HISTORY : DEFAULT_LOOKBEHIND_VIDEOS,
+  });
+  const sig = `${win.previousUrls.join(",")}|${win.upcomingUrls.join(",")}`;
+  pendingCacheWindowMsg = win;
+  if (sig === lastCacheWindowSig && getActiveSw()) return;
+  if (
+    postToSw({
+      type: "SET_CACHE_WINDOW",
+      previousUrls: win.previousUrls,
+      upcomingUrls: win.upcomingUrls,
+    })
+  ) {
+    lastCacheWindowSig = sig;
+  }
 }
 
 export function setActiveBufferHealth(healthy: boolean): void {
@@ -751,15 +929,8 @@ export function prefetchImmediateVideoHead(video: WarehouseVideo | null | undefi
     if (!preferNativeHls(qualityMode)) void loadHlsModule().catch(() => {});
     const hlsUrl = resolveHlsMasterUrl(video);
     if (hlsUrl) {
-      postToSw({
-        type: "WARM_IMMEDIATE_HEAD",
-        item: {
-          kind: "hls",
-          hlsUrl,
-          startupTier: qualityMode === "1440p" || qualityMode === "1080p" ? qualityMode : "540p",
-          wave1Sec: 4,
-        },
-      });
+      const tier = qualityMode === "1440p" || qualityMode === "1080p" ? qualityMode : "540p";
+      warmHlsOpening(hlsUrl, tier);
       return;
     }
   }
@@ -768,7 +939,7 @@ export function prefetchImmediateVideoHead(video: WarehouseVideo | null | undefi
   if (url) {
     const sizeBytes = video.videoSizeBytes ?? 0;
     const chunkBytes = budget.mp4ChunkBytes;
-    const targetBytes = sizeBytes > 0 ? Math.min(sizeBytes, chunkBytes) : chunkBytes;
+    const targetBytes = computePrefetchTargetBytes(video, chunkBytes);
     postToSw({
       type: "WARM_IMMEDIATE_HEAD",
       item: { kind: "mp4", url, sizeBytes, targetBytes },
@@ -822,6 +993,8 @@ export function scheduleUpcomingPrefetch(
   activeIndex: number,
   saveData: boolean,
   options?: {
+    rapid?: boolean;
+    highLatency?: boolean;
     next1Ready?: boolean;
     isHidden?: boolean;
     deferTailBehindActivePlusOne?: boolean;
@@ -838,8 +1011,16 @@ export function scheduleUpcomingPrefetch(
 
   const activeItem = items[activeIndex];
   const isHidden = Boolean(options?.isHidden);
+  if (isHidden && hasIosCache() && getActiveSw()) {
+    // The native queue owns background traffic. Avoid a duplicate SW fetch.
+    cancelUpcomingPrefetch();
+    return;
+  }
   const plan = buildProgressivePrefetchPlan(items, activeIndex, {
     isHidden,
+    rapid: options?.rapid,
+    highLatency: options?.highLatency,
+    limited: mediaLink() === "limited",
     next1Ready: options?.next1Ready ?? true,
     activeCurrentTimeSec: getActivePlaybackPosition(activeItem?.key),
     deferTailBehindActivePlusOne: options?.deferTailBehindActivePlusOne,
@@ -863,7 +1044,10 @@ export function invalidateAcceleratorMediaUrl(url: string | null | undefined): v
 }
 
 export function clearAcceleratorMediaCache(): void {
+  resetIosMedia();
   pendingActiveMsg = null;
+  pendingCacheWindowMsg = null;
+  lastCacheWindowSig = "";
   pendingMetaItems = [];
   postToSw({ type: "CLEAR_MEDIA_CACHE" });
   if (typeof caches !== "undefined") {
@@ -880,6 +1064,11 @@ export function clearAcceleratorMediaCache(): void {
 }
 
 // Single-RTT Cold-Start Bootstrap Cache
+let iosHistory: WarehouseVideo[] = [];
+export function getIosHistory() {
+  return iosHistory;
+}
+
 let bootstrapGeneration = 0;
 let bootstrapPromise: Promise<BootstrapResponse | null> | null = null;
 let bootstrapData: BootstrapResponse | null = null;
@@ -890,13 +1079,19 @@ export function startBootstrapPrefetch(): Promise<BootstrapResponse | null> {
   const generation = bootstrapGeneration;
   bootstrapPromise = api
     .bootstrap()
-    .then((data) => {
+    .then(async (data) => {
       if (!data || generation !== bootstrapGeneration) return null;
+      if (hasIosCache() && data.auth.authenticated && data.auth.user && data.feed) {
+        bindIosViewer(data.auth.user.userId, clearAcceleratorMediaCache);
+        const history = await recoverIosFeed((keys, signal) => api.videosByKeys(keys, signal));
+        if (generation !== bootstrapGeneration) return null;
+        iosHistory = history;
+      }
       bootstrapData = data;
       if (data.feed && data.feed.items.length > 0) {
         registerVideosMeta(data.feed.items);
         // Warm the poster and media before the player mounts.
-        prefetchImmediateVideoHead(data.feed.items[0]);
+        prefetchImmediateVideoHead(iosHistory.at(-1) ?? data.feed.items[0]);
         const mode = loadVideoQualityMode();
         if (
           !isSaveDataConnection() &&
@@ -924,6 +1119,7 @@ export function consumeInitialBootstrapFeed(): BootstrapResponse | null {
 }
 
 export function resetBootstrapCache(): void {
+  iosHistory = [];
   bootstrapGeneration += 1;
   resetBootstrapRequest();
   bootstrapPromise = null;

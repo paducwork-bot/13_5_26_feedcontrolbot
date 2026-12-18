@@ -147,8 +147,12 @@ export function MediaCarouselPlayer({
   const feedSlideIndexRef = useRef(feedSlideIndex);
   feedSlideIndexRef.current = feedSlideIndex;
   const volumeDragStartRef = useRef<number | null>(null);
-  const displayedVolume =
-    muted || audioStatus === "blocked" ? 0 : hardwareVolumeOnly ? 1 : Math.max(0, Math.min(1, volume));
+  const autoplayBlocked = audioStatus === "blocked" && !muted;
+  const displayedVolume = muted
+    ? 0
+    : hardwareVolumeOnly
+      ? 1
+      : Math.max(0, Math.min(1, volume));
   const mediaGain = systemVolumeSynced || hardwareVolumeOnly ? 1 : toPerceptualGain(volume);
   const effectiveVolumeRef = useRef(displayedVolume);
   effectiveVolumeRef.current = displayedVolume;
@@ -933,7 +937,7 @@ export function MediaCarouselPlayer({
         togglePlayback();
       } else if ((event.key === "m" || event.key === "M") && hasAnyAudio) {
         event.preventDefault();
-        toggleAudioMute(displayedVolume > 0);
+        toggleAudioMute(!autoplayBlocked && displayedVolume > 0);
       } else if ((event.key === "=" || event.key === "+") && hasAnyAudio) {
         event.preventDefault();
         applyVolumeLevel(effectiveVolumeRef.current + 0.06, { immediate: true, countGesture: true });
@@ -951,6 +955,7 @@ export function MediaCarouselPlayer({
     active,
     advanceSlide,
     applyVolumeLevel,
+    autoplayBlocked,
     displayedVolume,
     hasAnyAudio,
     isCarousel,
@@ -1266,8 +1271,8 @@ export function MediaCarouselPlayer({
           autoNext={autoNext}
           onAutoNextChange={onAutoNextChange}
           hasAudio={hasAnyAudio}
-          muted={muted}
-          onToggleMute={() => toggleAudioMute(!muted)}
+          muted={muted || autoplayBlocked}
+          onToggleMute={() => toggleAudioMute(!autoplayBlocked && !muted)}
           canFullscreen={Boolean(document.fullscreenEnabled)}
           isFullscreen={fullscreen}
           onToggleFullscreen={() => void toggleFullscreen()}
@@ -1378,12 +1383,13 @@ export function MediaCarouselPlayer({
               {hasAnyAudio && (
                 <VolumeControl
                   displayedVolume={displayedVolume}
+                  autoplayBlocked={autoplayBlocked}
                   systemSynced={systemVolumeSynced}
                   systemSource={systemVolumeSource}
                   hardwareVolumeOnly={hardwareVolumeOnly}
                   canConnectLocalBridge={canConnectLocalBridge}
                   onConnectLocalBridge={onConnectLocalBridge}
-                  onToggleMute={() => toggleAudioMute(displayedVolume > 0)}
+                  onToggleMute={() => toggleAudioMute(!autoplayBlocked && displayedVolume > 0)}
                   onChangeVolume={applyVolumeLevel}
                   onDragStart={() => {
                     volumeDragStartRef.current = effectiveVolumeRef.current;
@@ -1461,11 +1467,11 @@ export function MediaCarouselPlayer({
                       type="button"
                       className="mobile-only-option"
                       onClick={() => {
-                        toggleAudioMute(!muted);
+                        toggleAudioMute(!autoplayBlocked && !muted);
                         closeOptions();
                       }}
                     >
-                      {muted ? "Bật âm thanh" : "Tắt âm thanh"}
+                      {muted || autoplayBlocked ? "Bật âm thanh" : "Tắt âm thanh"}
                     </button>
                   )}
                   {document.fullscreenEnabled && (

@@ -648,6 +648,15 @@ describe("rub.onlydict.com domain defaults & Apple App Store compliance", () => 
 
       // 3. Advance clock past 15-minute accessToken expiry and fire 2 concurrent requests
       nowMs += 16 * 60_000;
+      const background = await app.inject({
+        method: "GET",
+        url: "/api/v1/media/tiktok/demo/video?v=abcdef012345",
+        headers: { host: "rub.onlydict.com", cookie: initialCookie!, "x-rub-background": "1" },
+      });
+      expect(background.statusCode).toBe(401);
+      expect(background.headers["set-cookie"]).toBeUndefined();
+      expect(refreshCalls).toBe(0);
+
       const [r1, r2] = await Promise.all([
         app.inject({
           method: "GET",

@@ -8,10 +8,11 @@ import {
   Heart,
   Image as ImageIcon,
   Images,
+  MessageCircle,
   Music,
   Subtitles,
 } from "lucide-react";
-import { type CSSProperties, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { type CSSProperties, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   type ExerciseAttemptResponse,
   MEDIA_KIND_LABELS,
@@ -40,10 +41,56 @@ import {
   type WatchTelemetryPayload,
 } from "./video-player";
 
-export function VideoCard({
+// Keep the expensive player and controls out of unrelated feed renders.
+// The parent binds these handlers to the current slide and navigation state.
+// Stable delegates always call the latest committed callbacks, including when
+// pagination changes the availability of next/previous actions.
+export function VideoCard(props: VideoCardProps) {
+  const latest = useRef(props);
+  useLayoutEffect(() => {
+    latest.current = props;
+  });
+  const events = useMemo(() => ({
+    onToggleLike: () => latest.current.onToggleLike(),
+    onToggleSave: () => latest.current.onToggleSave(),
+    onDetails: () => latest.current.onDetails(),
+    onComments: () => latest.current.onComments?.(),
+    onOpenCreator: (video: WarehouseVideo) => latest.current.onOpenCreator?.(video),
+    onPrev: () => latest.current.onPrev?.(),
+    onNext: () => latest.current.onNext?.(),
+    onReady: () => latest.current.onReady?.(),
+    onDispose: () => latest.current.onDispose?.(),
+    onPlayableChange: (ready: boolean) => latest.current.onPlayableChange?.(ready),
+    onBufferHealthChange: (healthy: boolean, buffering: boolean, prime: boolean) =>
+      latest.current.onBufferHealthChange?.(healthy, buffering, prime),
+    onMidVideoExerciseResult: (res: ExerciseAttemptResponse) =>
+      latest.current.onMidVideoExerciseResult?.(res),
+    onMuteMidVideoForSession: () => latest.current.onMuteMidVideoForSession?.(),
+  }), []);
+  return (
+    <MemoCard
+      {...props}
+      {...events}
+      onPrev={props.onPrev && events.onPrev}
+      onNext={props.onNext && events.onNext}
+      onComments={props.onComments && events.onComments}
+      onOpenCreator={props.onOpenCreator && events.onOpenCreator}
+      onBufferHealthChange={props.onBufferHealthChange && events.onBufferHealthChange}
+      onMidVideoExerciseResult={props.onMidVideoExerciseResult && events.onMidVideoExerciseResult}
+      onMuteMidVideoForSession={props.onMuteMidVideoForSession && events.onMuteMidVideoForSession}
+    />
+  );
+}
+
+const MemoCard = memo(CardContent);
+type VideoCardProps = Parameters<typeof CardContent>[0];
+
+function CardContent({
   video,
   active,
   preloadMode,
+  previewOnSwipe,
+  rapidSwipe,
   muted,
   onMutedChange,
   volume = 1,
@@ -66,6 +113,9 @@ export function VideoCard({
   onToggleLike,
   saved,
   onToggleSave,
+  commentCount = 0,
+  commentsOpen = false,
+  onComments,
   index,
   onDetails,
   onOpenCreator,
@@ -76,7 +126,6 @@ export function VideoCard({
   onPlayableChange,
   onBufferHealthChange,
   onDispose,
-  preloadDemandTick = 0,
   onWatchCommit,
   navigationTracker,
   getFullscreenTarget,
@@ -87,6 +136,8 @@ export function VideoCard({
   video: WarehouseVideo;
   active: boolean;
   preloadMode: SlidePreloadMode;
+  previewOnSwipe?: boolean;
+  rapidSwipe?: boolean;
   muted: boolean;
   onMutedChange: (muted: boolean) => void;
   volume?: number;
@@ -109,6 +160,9 @@ export function VideoCard({
   onToggleLike: () => void;
   saved: boolean;
   onToggleSave: () => void;
+  commentCount?: number;
+  commentsOpen?: boolean;
+  onComments?: () => void;
   index: number;
   onDetails: () => void;
   onOpenCreator?: (video: WarehouseVideo) => void;
@@ -119,7 +173,6 @@ export function VideoCard({
   onPlayableChange?: (playable: boolean) => void;
   onBufferHealthChange?: (healthy: boolean, buffering: boolean, primeNextHls: boolean) => void;
   onDispose?: () => void;
-  preloadDemandTick?: number;
   onWatchCommit?: (payload: WatchTelemetryPayload) => void;
   navigationTracker?: SlideNavigationTracker;
   getFullscreenTarget?: () => HTMLElement | null;
@@ -253,6 +306,8 @@ export function VideoCard({
               active={active}
               slideIndex={index}
               preloadMode={preloadMode}
+              previewOnSwipe={previewOnSwipe}
+              rapidSwipe={rapidSwipe}
               muted={muted}
               onMutedChange={onMutedChange}
               volume={volume}
@@ -277,7 +332,6 @@ export function VideoCard({
               onPlayableChange={onPlayableChange}
               onBufferHealthChange={onBufferHealthChange}
               onDispose={onDispose}
-              preloadDemandTick={preloadDemandTick}
               onWatchCommit={onWatchCommit}
               navigationTracker={navigationTracker}
               onIntrinsicSize={handleIntrinsicSize}
@@ -484,6 +538,30 @@ export function VideoCard({
                 : "Thích"}
           </span>
         </button>
+
+        {onComments && (
+          <button
+            type="button"
+            className={`rail-action-btn rail-comment${commentCount > 0 ? " has-comments" : ""}${commentsOpen ? " is-active" : ""}`}
+            aria-pressed={commentsOpen}
+            aria-label={
+              commentCount > 0 ? `Mở bình luận (${commentCount} bình luận)` : "Mở bình luận video"
+            }
+            title={commentsOpen ? "Đóng bình luận" : "Bình luận"}
+            onClick={onComments}
+          >
+            <span className="rail-icon-wrap">
+              <MessageCircle
+                size={25}
+                fill={commentsOpen || commentCount > 0 ? "currentColor" : "none"}
+                strokeWidth={2.1}
+              />
+            </span>
+            <span className="rail-count">
+              {commentCount > 0 ? formatCompactCount(commentCount) : "Bình luận"}
+            </span>
+          </button>
+        )}
 
         <button
           type="button"

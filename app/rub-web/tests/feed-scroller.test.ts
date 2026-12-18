@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  canResumeFeedGesture,
   clearFeedScrollSuppression,
   computeFeedScrollGate,
   createFeedScrollSnapController,
@@ -13,12 +14,32 @@ import {
   type FeedScrollSnapDocumentLike,
   type FeedScrollSnapElement,
   forceRealignFeedScroller,
+  isCommittedFeedSwipe,
   realignFeedScroller,
-  resolveEffectiveFeedScrollGate,
   resolveFeedScrollIndex,
   resolveFeedScrollSnapSettle,
   resolveFullscreenTargetElement,
 } from "../src/lib/feed-scroller.js";
+
+describe("blocked forward swipe", () => {
+  it("ignores taps, horizontal movement and a drag back before release", () => {
+    expect(isCommittedFeedSwipe(8, 90, 95)).toBe(true);
+    expect(isCommittedFeedSwipe(0, 32, 32)).toBe(false);
+    expect(isCommittedFeedSwipe(90, 98, 98)).toBe(false);
+    expect(isCommittedFeedSwipe(0, 80, 120)).toBe(false);
+    expect(isCommittedFeedSwipe(0, -92, 2)).toBe(false);
+  });
+
+  it("expires after 500ms and never crosses a replacement or a feed reset", () => {
+    const gesture = { from: "a", to: "b", epoch: 1, releasedAt: 100 };
+    expect(canResumeFeedGesture(gesture, "a", "b", 1, 599)).toBe(true);
+    expect(canResumeFeedGesture(gesture, "a", "b", 1, 600)).toBe(false);
+    expect(canResumeFeedGesture(gesture, "a", "c", 1, 130)).toBe(false);
+    expect(canResumeFeedGesture(gesture, "c", "b", 1, 130)).toBe(false);
+    expect(canResumeFeedGesture(gesture, "a", "b", 2, 130)).toBe(false);
+    expect(canResumeFeedGesture({ ...gesture, to: null }, "a", "b", 1, 130)).toBe(true);
+  });
+});
 
 describe("feed-scroller fullscreen and resize sync", () => {
   it("prefers the feed container over an individual video card as fullscreen target", () => {
@@ -131,117 +152,30 @@ describe("feed-scroller fullscreen and resize sync", () => {
   });
 });
 
-describe("TikTok-style forward scroll load gate", () => {
-  it("blocks scrolling down until the next video is playable, while keeping it mounted off-flow to preload", () => {
-    const slides = [
-      { kind: "video" as const, key: "v0" },
-      { kind: "video" as const, key: "v1" },
-      { kind: "video" as const, key: "v2" },
-    ];
-    const locked = computeFeedScrollGate({
-      slides,
-      activeIndex: 0,
-      playableKeys: new Set(["v0"]),
-      hasMorePages: true,
-      nextVideoIndex: 1,
-    });
-    expect(locked).toEqual({
-      maxScrollableIndex: 0,
-      hasNextSlide: true,
-      canScrollDown: false,
-      isNextGated: true,
-      gatedPreloadIndex: 1,
-    });
-
-    // Once v1 becomes playable, v1 unlocks immediately while unready v2 stays gated
-    const unlockedV1 = computeFeedScrollGate({
-      slides,
-      activeIndex: 0,
-      playableKeys: new Set(["v0", "v1"]),
-      hasMorePages: true,
-      nextVideoIndex: 1,
-    });
-    expect(unlockedV1).toEqual({
-      maxScrollableIndex: 1,
-      hasNextSlide: true,
-      canScrollDown: true,
-      isNextGated: false,
-      gatedPreloadIndex: 2,
-    });
+describe("feed navigation independent of media readiness", () => {
+  it("keeps all known slides reachable on cold start and repeated skips", () => {
+    for (const activeIndex of [0, 1, 2, 1, 0]) {
+      expect(computeFeedScrollGate({ itemCount: 4, activeIndex, hasMorePages: true })).toEqual({
+        maxScrollableIndex: 3,
+        hasNextSlide: true,
+        canScrollDown: true,
+        isNextGated: false,
+      });
+    }
   });
 
-  it("allows scrolling onto instant exercise cards while still gating the next unready video behind them", () => {
-    const slides = [
-      { kind: "video" as const, key: "v0" },
-      { kind: "exercise" as const },
-      { kind: "exercise" as const },
-      { kind: "video" as const, key: "v1" },
-    ];
-
-    // On v0: exercises 1 & 2 are instantly ready; v1 stays off-flow in gatedPreloadIndex=3
-    const onV0 = computeFeedScrollGate({
-      slides,
-      activeIndex: 0,
-      playableKeys: new Set(["v0"]),
-      nextVideoIndex: 3,
-    });
-    expect(onV0).toEqual({
-      maxScrollableIndex: 2,
-      hasNextSlide: true,
-      canScrollDown: true,
-      isNextGated: false,
-      gatedPreloadIndex: 3,
-    });
-
-    // On exercise 2 (right before unready v1): scrolling down to v1 is blocked until v1 finishes loading
-    const onEx2 = computeFeedScrollGate({
-      slides,
-      activeIndex: 2,
-      playableKeys: new Set(["v0"]),
-      nextVideoIndex: 3,
-    });
-    expect(onEx2).toEqual({
-      maxScrollableIndex: 2,
-      hasNextSlide: true,
-      canScrollDown: false,
-      isNextGated: true,
-      gatedPreloadIndex: 3,
-    });
-  });
-
-  it("gates the last loaded slide while more pages exist, and releases cleanly at true end-of-feed", () => {
-    const slides = [
-      { kind: "video" as const, key: "v0" },
-      { kind: "video" as const, key: "v1" },
-    ];
-
-    const waitingForNextPage = computeFeedScrollGate({
-      slides,
-      activeIndex: 1,
-      playableKeys: new Set(["v0", "v1"]),
-      hasMorePages: true,
-    });
-    expect(waitingForNextPage).toEqual({
-      maxScrollableIndex: 1,
-      hasNextSlide: true,
-      canScrollDown: false,
-      isNextGated: true,
-      gatedPreloadIndex: null,
-    });
-
-    const trueEndOfFeed = computeFeedScrollGate({
-      slides,
-      activeIndex: 1,
-      playableKeys: new Set(["v0", "v1"]),
-      hasMorePages: false,
-    });
-    expect(trueEndOfFeed).toEqual({
-      maxScrollableIndex: 1,
-      hasNextSlide: false,
-      canScrollDown: false,
-      isNextGated: false,
-      gatedPreloadIndex: null,
-    });
+  it("only waits at the page boundary when more items are available", () => {
+    for (const itemCount of [0, 1, 12]) {
+      const activeIndex = Math.max(0, itemCount - 1);
+      for (const hasMorePages of [true, false]) {
+        expect(computeFeedScrollGate({ itemCount, activeIndex, hasMorePages })).toEqual({
+          maxScrollableIndex: activeIndex,
+          hasNextSlide: hasMorePages,
+          canScrollDown: false,
+          isNextGated: hasMorePages,
+        });
+      }
+    }
   });
 
   it("enforces maxScrollableIndex as a defense-in-depth realign guard while always allowing scroll up", () => {
@@ -271,178 +205,29 @@ describe("TikTok-style forward scroll load gate", () => {
     expect(allowedUp).toEqual({ kind: "activate", nextIndex: 1 });
   });
 
-  it("never re-gates previously unlocked slides when scrolling back up past disposed videos, while still gating newly swapped slides", () => {
-    const slides = [
-      { kind: "video" as const, key: "v0", id: "video:v0" },
-      { kind: "video" as const, key: "v1", id: "video:v1" },
-      { kind: "video" as const, key: "v2", id: "video:v2" },
-      { kind: "video" as const, key: "v3", id: "video:v3" },
-    ];
-    const everUnlockedIds = new Set(["video:v0", "video:v1", "video:v2"]);
-
-    // v1 was unmounted & removed from playableKeys while watching v3; swiping back up to v0 keeps v1 & v2 in-flow
-    const scrolledUp = computeFeedScrollGate({
-      slides,
-      activeIndex: 0,
-      playableKeys: new Set(["v0"]),
-      everUnlockedIds,
+  it("keeps the track stable while a page arrives during WebKit deceleration", () => {
+    const feed = { itemCount: 24, activeIndex: 11 };
+    expect(computeFeedScrollGate({ ...feed, frozenMaxIndex: 11 })).toEqual({
+      maxScrollableIndex: 11,
+      hasNextSlide: true,
+      canScrollDown: false,
+      isNextGated: false,
     });
-    expect(scrolledUp.maxScrollableIndex).toBe(2);
-    expect(scrolledUp.gatedPreloadIndex).toBe(3);
-
-    // Replacing v2 with a brand-new slide (e.g., EN -> ZH Focus Language switch) still gates the new slide
-    const switchedSlides = [
-      { kind: "video" as const, key: "v0", id: "video:v0" },
-      { kind: "video" as const, key: "v_zh_new", id: "video:v_zh_new" },
-    ];
-    const afterSwitch = computeFeedScrollGate({
-      slides: switchedSlides,
-      activeIndex: 0,
-      playableKeys: new Set(["v0"]),
-      everUnlockedIds,
+    expect(computeFeedScrollGate(feed)).toMatchObject({
+      maxScrollableIndex: 23,
+      canScrollDown: true,
     });
-    expect(afterSwitch.maxScrollableIndex).toBe(0);
-    expect(afterSwitch.isNextGated).toBe(true);
-    expect(afterSwitch.gatedPreloadIndex).toBe(1);
+  });
+
+  it("clamps the frozen track when exercise pruning shortens the page", () => {
+    expect(computeFeedScrollGate({ itemCount: 2, activeIndex: 0, frozenMaxIndex: 3 }))
+      .toMatchObject({ maxScrollableIndex: 1, canScrollDown: true });
+    expect(computeFeedScrollGate({ itemCount: 2, activeIndex: 1, frozenMaxIndex: 0 }))
+      .toMatchObject({ maxScrollableIndex: 1, canScrollDown: false });
   });
 });
 
-describe("mid-scroll gate freeze and post-scroll snap settle (iOS WKWebView guard)", () => {
-  it("freezes maxScrollableIndex and avoids inserting a new gated preload child while scrolling", () => {
-    const slides = [
-      { kind: "video" as const, key: "v0", id: "video:v0" },
-      { kind: "video" as const, key: "v1", id: "video:v1" },
-      { kind: "video" as const, key: "v2", id: "video:v2" },
-    ];
-
-    // Before swipe on slide 0: v1 is unlocked, v2 is not mounted yet
-    const preLive = computeFeedScrollGate({
-      slides,
-      activeIndex: 0,
-      playableKeys: new Set(["v0", "v1"]),
-      nextVideoIndex: 1,
-    });
-    const preEffective = resolveEffectiveFeedScrollGate({
-      slides,
-      activeIndex: 0,
-      liveGate: preLive,
-      nextVideoIndex: 1,
-      isScrollActive: false,
-      frozenSnapshot: null,
-    });
-    expect(preEffective.gate.maxScrollableIndex).toBe(1);
-    expect(preEffective.mountedGatedPreloadIndex).toBeNull();
-
-    const snapshot = {
-      maxScrollableIndex: preEffective.gate.maxScrollableIndex,
-      mountedGatedPreloadIndex: preEffective.mountedGatedPreloadIndex,
-      mountedGatedPreloadId: preEffective.mountedGatedPreloadId,
-    };
-
-    // Mid-swipe: active crossed 50% to slide 1 AND v2 finishes loading in SW cache
-    const midLive = computeFeedScrollGate({
-      slides,
-      activeIndex: 1,
-      playableKeys: new Set(["v0", "v1", "v2"]),
-      nextVideoIndex: 2,
-    });
-    const frozen = resolveEffectiveFeedScrollGate({
-      slides,
-      activeIndex: 1,
-      liveGate: midLive,
-      nextVideoIndex: 2,
-      isScrollActive: true,
-      frozenSnapshot: snapshot,
-    });
-    expect(frozen.gate.maxScrollableIndex).toBe(1);
-    expect(frozen.mountedGatedPreloadIndex).toBeNull();
-    expect(frozen.gate.isNextGated).toBe(false);
-
-    // Once scroll settles, v2 unlocks cleanly
-    const settled = resolveEffectiveFeedScrollGate({
-      slides,
-      activeIndex: 1,
-      liveGate: midLive,
-      nextVideoIndex: 2,
-      isScrollActive: false,
-      frozenSnapshot: null,
-    });
-    expect(settled.gate.maxScrollableIndex).toBe(2);
-    expect(settled.mountedGatedPreloadIndex).toBeNull();
-  });
-
-  it("keeps an already-mounted off-flow preload slide mounted off-flow when it turns playable mid-swipe", () => {
-    const slides = [
-      { kind: "video" as const, key: "v0", id: "video:v0" },
-      { kind: "exercise" as const, id: "exercise:1" },
-      { kind: "video" as const, key: "v1", id: "video:v1" },
-    ];
-    const snapshot = {
-      maxScrollableIndex: 1,
-      mountedGatedPreloadIndex: 2,
-      mountedGatedPreloadId: "video:v1",
-    };
-    const midLive = computeFeedScrollGate({
-      slides,
-      activeIndex: 1,
-      playableKeys: new Set(["v0", "v1"]),
-      nextVideoIndex: 2,
-    });
-    const frozen = resolveEffectiveFeedScrollGate({
-      slides,
-      activeIndex: 1,
-      liveGate: midLive,
-      nextVideoIndex: 2,
-      isScrollActive: true,
-      frozenSnapshot: snapshot,
-    });
-    // Keeps index 2 in `.is-gated-preload` so <video> stays alive without mutating scrollHeight mid-snap
-    expect(frozen.gate.maxScrollableIndex).toBe(1);
-    expect(frozen.mountedGatedPreloadIndex).toBe(2);
-    expect(frozen.mountedGatedPreloadId).toBe("video:v1");
-
-    // If the slide list shrinks/replaces index 2 with a different ID, clamps safely without mounting a wrong node
-    const replaced = [
-      { kind: "video" as const, key: "v0", id: "video:v0" },
-      { kind: "exercise" as const, id: "exercise:1" },
-      { kind: "video" as const, key: "v_other", id: "video:v_other" },
-    ];
-    const frozenReplaced = resolveEffectiveFeedScrollGate({
-      slides: replaced,
-      activeIndex: 1,
-      liveGate: midLive,
-      nextVideoIndex: 2,
-      isScrollActive: true,
-      frozenSnapshot: snapshot,
-    });
-    expect(frozenReplaced.mountedGatedPreloadIndex).toBeNull();
-
-    // If a mid-scroll splice removes an exercise and shifts an unready, never-unlocked video into <= frozenMax,
-    // frozenMax stops before that unready video so it cannot slip in-flow unexpectedly
-    const splicedSlides = [
-      { kind: "video" as const, key: "v0", id: "video:v0" },
-      { kind: "video" as const, key: "v1_unready", id: "video:v1_unready" },
-    ];
-    const frozenSpliced = resolveEffectiveFeedScrollGate({
-      slides: splicedSlides,
-      activeIndex: 0,
-      liveGate: computeFeedScrollGate({
-        slides: splicedSlides,
-        activeIndex: 0,
-        playableKeys: new Set(["v0"]),
-      }),
-      isScrollActive: true,
-      frozenSnapshot: {
-        maxScrollableIndex: 1,
-        mountedGatedPreloadIndex: null,
-        mountedGatedPreloadId: null,
-      },
-      playableKeys: new Set(["v0"]),
-      everUnlockedIds: new Set(["video:v0"]),
-    });
-    expect(frozenSpliced.gate.maxScrollableIndex).toBe(0);
-  });
-
+describe("post-scroll snap settle (iOS WKWebView guard)", () => {
   it("detects mid-way iOS scroll-snap stalls and ignores subpixel rounding within tolerance", () => {
     expect(
       resolveFeedScrollSnapSettle({ clientHeight: 834, scrollTop: 2 * 834, itemCount: 5 }),

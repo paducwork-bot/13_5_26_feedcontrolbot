@@ -36,9 +36,17 @@ export function saveLocalPlaybackPreferences(
   }
 }
 
+function resolveInitialPlaybackPreferences(userId?: string | null): PlaybackPreferences {
+  const boot = peekBootstrapData();
+  if (boot?.playbackPreferences && (!userId || boot.auth.user?.userId === userId)) {
+    return boot.playbackPreferences;
+  }
+  return loadLocalPlaybackPreferences(userId);
+}
+
 export function usePlaybackPreferences(userId?: string | null) {
   const [preferences, setPreferences] = useState<PlaybackPreferences>(() =>
-    loadLocalPlaybackPreferences(userId),
+    resolveInitialPlaybackPreferences(userId),
   );
   const pendingPatchRef = useRef<PlaybackPreferencesPatch>({});
   const flushTimerRef = useRef<number | null>(null);

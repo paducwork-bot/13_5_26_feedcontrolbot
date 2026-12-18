@@ -1,30 +1,40 @@
 /* eslint-disable no-restricted-globals */
 /**
- * Rub Warehouse Progressive 2-Tier Media Prefetch Service Worker (v10)
+ * Rub Warehouse Progressive 2-Tier Media Prefetch Service Worker (v11)
  *
- * Design principles (zero-config across desktop & mobile, zero-ReadableStream):
+ * Design principles (desktop and mobile):
  * 1. Two-tier cache:
  *    - Hot RAM LRU (32 MiB desktop / 16 MiB mobile) for <1ms synchronous hits.
  *    - Persistent Disk Cache API (`rub-media-prefetch-v2`, 250 MiB desktop / 96 MiB mobile)
- *      so prefetched HLS segments & chunked MP4 blocks survive browser SW termination
+ *      so watched & prefetched HLS segments and MP4 blocks survive browser SW termination
  *      while the user switches tabs, returning in ~2-5ms from SSD on return.
- * 2. Zero overhead on cache misses: once the lightweight key-only disk index hydrates
- *    (0 body reads on wake), uncached requests return synchronously (`return;`) so the
- *    browser streams natively via C++ HTTP/2 without JS/IPC interception.
- * 3. Progressive multi-wave sequential warmup (`WARM_PROGRESSIVE_QUEUE`), strictly ONE fetch
- *    at a time wrapped in `event.waitUntil(...)`:
- *    - Wave 1: quick ~6s head across the 5-video lookahead window (+ active continuation).
- *    - Wave 2: deepen pinned slides (`active` and `active+1`, immune to feed reranking).
- *    - Wave 3..N: continuous round-robin deepening across the window until every short clip
- *      is 100% cached or long videos hit their per-video cap, matching the active HLS tier.
- * 4. Logout or HTTP 401 wipes RAM, Disk Prefetch Cache, and Static Poster Cache completely.
+ * 2. Window-aware LRU eviction (`SET_CACHE_WINDOW`):
+ *    - Evicts out-of-window entries (older than -3 or displaced by rerank) first, then the
+ *      pinned outer window (-3..-1 watched & +2..+5 upcoming), then +1, then active (0).
+ * 3. Write-through playback caching:
+ *    - Cached hits serve directly from RAM/Disk; bounded cache misses (HLS <= 4 MiB, MP4
+ *      ranges 64 KiB..4 MiB or EOF when disk budget > 0) return `fetch(req)` immediately
+ *      and persist `resp.clone()` asynchronously via `event.waitUntil(...)`.
+ *    - Explicit MP4 byte ranges crossing contiguous cached chunk boundaries are stitched
+ *      into a single HTTP 206 response without hitting the network.
+ *    - Larger versioned ranges with a cached prefix stream missing bytes on demand.
+ *    - `?sw=0`, suffix ranges, tiny probes, and Save-Data (`diskBudgetBytes === 0`) still
+ *      return synchronously without interception.
+ * 4. Progressive warmup (`WARM_PROGRESSIVE_QUEUE`) normally visits one clip at a time.
+ *    A versioned HLS opening can fetch its playlists and one segment together.
+ *    Rapid swipes or high latency can overlap two previews.
+ *    - Wave 1: short preview across the 5-video lookahead window (+ active when hidden).
+ *    - Wave 2..N: deepen active playback up to its cap while
+ *      keeping `+1..+5` capped at their opening seconds so watched videos stay cached.
+ * 5. Logout or HTTP 401 wipes RAM, Disk Prefetch Cache, and Static Poster Cache completely.
  */
 
-const SW_VERSION = "rub-media-sw-v10";
+const SW_VERSION = "rub-media-sw-v11";
 const STATIC_CACHE_NAME = "rub-static-media-v1";
 const DISK_PREFETCH_CACHE_NAME = "rub-media-prefetch-v2";
 const STATIC_CACHE_MAX_ENTRIES = 320;
-const MAX_SINGLE_CHUNK_BYTES = 4 * 1024 * 1024; // Hard cap 4 MiB per individual MP4 chunk fetch
+const MAX_SINGLE_CHUNK_BYTES = 4 * 1024 * 1024; // Hard cap 4 MiB per individual MP4/HLS chunk
+const MIN_WRITE_THROUGH_MP4_BYTES = 64 * 1024; // Skip tiny Range probes (e.g. Safari bytes=0-1)
 const DEFAULT_HLS_SEG_SEC = 2.0;
 
 let ramBudgetBytes = 32 * 1024 * 1024; // 32 MiB RAM LRU (adaptive via CONFIGURE_BUDGET)
@@ -61,8 +71,22 @@ const diskLruOrder = new Map();
 let diskBytesUsed = 0;
 
 let activeCanonicalKey = "";
+/** @type {Set<string>} */
+let pinnedPrevKeys = new Set();
+/** @type {Set<string>} */
+let pinnedPrevHlsPrefixes = new Set();
+let pinnedNextKey = "";
+let pinnedNextHlsPrefix = "";
+/** @type {Set<string>} */
+let pinnedUpcomingKeys = new Set();
+/** @type {Set<string>} */
+let pinnedUpcomingHlsPrefixes = new Set();
+let cacheEpoch = 0;
+const pendingHls = new Map();
+const mp4Streams = new Set();
 let allowBackgroundWarm = false;
 let warmSerial = 0;
+let currentPlanKey = "";
 /** @type {AbortController | null} */
 let currentWarmAbort = null;
 /** @type {AbortController | null} */
@@ -105,10 +129,108 @@ function canonicalizeMediaUrl(rawUrl) {
   }
 }
 
+function extractHlsPrefixFromKey(canonicalKey) {
+  if (!canonicalKey) return "";
+  const basePath = canonicalKey.split("?")[0] || canonicalKey;
+  if (basePath.endsWith("/video")) {
+    return `${basePath.slice(0, -"/video".length)}/hls/`;
+  }
+  const hlsIdx = basePath.indexOf("/hls/");
+  if (hlsIdx >= 0) {
+    return basePath.slice(0, hlsIdx + "/hls/".length);
+  }
+  return "";
+}
+
 function getActiveHlsPrefix() {
-  if (!activeCanonicalKey) return "";
-  const basePath = activeCanonicalKey.split("?")[0] || activeCanonicalKey;
-  return basePath.replace(/\/video$/, "/hls/");
+  return extractHlsPrefixFromKey(activeCanonicalKey);
+}
+
+function matchesAnyPrefix(value, prefixes) {
+  for (const prefix of prefixes) {
+    if (prefix && value.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+/**
+ * Eviction priority tier (lower is evicted first):
+ *   0 = unpinned (outside the window or displaced by feed rerank)
+ *   1 = outer pinned window (3 watched on web, up to 10 on iOS, plus +2..+5 heads)
+ *   2 = immediate next video (+1)
+ *   3 = active video (0)
+ */
+function getEvictionTier(kind, ownerKey, activeHlsPrefix) {
+  if (kind === "mp4") {
+    if (activeCanonicalKey && ownerKey === activeCanonicalKey) return 3;
+    if (pinnedNextKey && ownerKey === pinnedNextKey) return 2;
+    if (pinnedPrevKeys.has(ownerKey) || pinnedUpcomingKeys.has(ownerKey)) return 1;
+    return 0;
+  }
+  if (activeHlsPrefix && ownerKey.startsWith(activeHlsPrefix)) return 3;
+  if (pinnedNextHlsPrefix && ownerKey.startsWith(pinnedNextHlsPrefix)) return 2;
+  if (
+    matchesAnyPrefix(ownerKey, pinnedPrevHlsPrefixes) ||
+    matchesAnyPrefix(ownerKey, pinnedUpcomingHlsPrefixes)
+  ) {
+    return 1;
+  }
+  return 0;
+}
+
+function updatePinnedCacheWindow(previousUrls, upcomingUrls) {
+  const nextPrevKeys = new Set();
+  const nextPrevPrefixes = new Set();
+  if (Array.isArray(previousUrls)) {
+    for (const raw of previousUrls.slice(0, 10)) {
+      if (typeof raw !== "string") continue;
+      const canonical = canonicalizeMediaUrl(raw);
+      if (!canonical) continue;
+      const basePath = canonical.split("?")[0] || canonical;
+      if (MEDIA_RANGE_PATH_RE.test(basePath)) nextPrevKeys.add(canonical);
+      const prefix = extractHlsPrefixFromKey(canonical);
+      if (prefix) nextPrevPrefixes.add(prefix);
+    }
+  }
+
+  let nextImmediateKey = "";
+  let nextImmediatePrefix = "";
+  const nextUpKeys = new Set();
+  const nextUpPrefixes = new Set();
+  if (Array.isArray(upcomingUrls)) {
+    let assignedImmediate = false;
+    for (const raw of upcomingUrls.slice(0, 12)) {
+      if (typeof raw !== "string") continue;
+      const canonical = canonicalizeMediaUrl(raw);
+      if (!canonical) continue;
+      const basePath = canonical.split("?")[0] || canonical;
+      const isRange = MEDIA_RANGE_PATH_RE.test(basePath);
+      const prefix = extractHlsPrefixFromKey(canonical);
+      if (!isRange && !prefix) continue;
+      if (!assignedImmediate) {
+        assignedImmediate = true;
+        if (isRange) nextImmediateKey = canonical;
+        if (prefix) nextImmediatePrefix = prefix;
+      } else {
+        if (isRange) nextUpKeys.add(canonical);
+        if (prefix) nextUpPrefixes.add(prefix);
+      }
+    }
+  }
+
+  pinnedPrevKeys = nextPrevKeys;
+  pinnedPrevHlsPrefixes = nextPrevPrefixes;
+  pinnedNextKey = nextImmediateKey;
+  pinnedNextHlsPrefix = nextImmediatePrefix;
+  pinnedUpcomingKeys = nextUpKeys;
+  pinnedUpcomingHlsPrefixes = nextUpPrefixes;
+  // A rerank or reverse swipe may displace a pending handoff. Never abort a
+  // transfer that still has a player or a live queue waiting for it.
+  for (const [path, flight] of pendingHls) {
+    if (!flight.users && getEvictionTier("hls", path, getActiveHlsPrefix()) < 2) {
+      flight.controller.abort();
+    }
+  }
 }
 
 function parseContentRangeHeader(headerValue) {
@@ -126,7 +248,8 @@ function parseClientRangeHeader(headerValue) {
   if (!headerValue) return null;
   const trimmed = headerValue.trim();
   if (!trimmed.startsWith("bytes=")) return null;
-  const spec = trimmed.slice(6).split(",")[0]?.trim();
+  if (trimmed.includes(",")) return null;
+  const spec = trimmed.slice(6).trim();
   if (!spec || !spec.includes("-")) return null;
   const [rawStart, rawEnd] = spec.split("-", 2);
   if (rawStart === "") {
@@ -135,12 +258,13 @@ function parseClientRangeHeader(headerValue) {
   }
   if (!/^\d+$/.test(rawStart)) return null;
   const start = Number(rawStart);
+  if (!Number.isSafeInteger(start)) return null;
   if (rawEnd === "") {
     return { kind: "open", start };
   }
   if (!/^\d+$/.test(rawEnd)) return null;
   const end = Number(rawEnd);
-  if (end < start) return null;
+  if (!Number.isSafeInteger(end) || end < start) return null;
   return { kind: "explicit", start, end };
 }
 
@@ -190,10 +314,12 @@ function removeDiskMp4Record(canonicalKey, cacheUrl) {
 async function ensureDiskIndex() {
   if (diskIndexLoaded) return;
   if (diskIndexPromise) return diskIndexPromise;
+  const epoch = cacheEpoch;
   diskIndexPromise = (async () => {
     try {
       const cache = await caches.open(DISK_PREFETCH_CACHE_NAME);
       const keys = await cache.keys();
+      if (epoch !== cacheEpoch) return;
       diskHlsIndex.clear();
       diskMp4Index.clear();
       diskLruOrder.clear();
@@ -262,16 +388,11 @@ async function evictDiskToBudget(neededBytes, cacheInstance = null) {
   const cache = cacheInstance ?? (await caches.open(DISK_PREFETCH_CACHE_NAME));
   const activeHlsPrefix = getActiveHlsPrefix();
 
-  // Pass 1: evict non-active entries oldest-first; Pass 2 (if still over budget): evict oldest anyway
-  for (let pass = 0; pass < 2; pass += 1) {
+  // Evict oldest-first by protection tier: unpinned (0) -> outer window (1) -> next1 (2) -> active (3)
+  for (let pass = 0; pass <= 3; pass += 1) {
     for (const [cacheUrl, meta] of Array.from(diskLruOrder.entries())) {
       if (diskBytesUsed + neededBytes <= diskBudgetBytes) return;
-      if (pass === 0) {
-        if (meta.kind === "mp4" && meta.ownerKey === activeCanonicalKey) continue;
-        if (meta.kind === "hls" && activeHlsPrefix && meta.ownerKey.startsWith(activeHlsPrefix)) {
-          continue;
-        }
-      }
+      if (getEvictionTier(meta.kind, meta.ownerKey, activeHlsPrefix) > pass) continue;
       diskLruOrder.delete(cacheUrl);
       diskBytesUsed = Math.max(0, diskBytesUsed - meta.size);
       if (meta.kind === "hls") {
@@ -285,9 +406,17 @@ async function evictDiskToBudget(neededBytes, cacheInstance = null) {
   }
 }
 
-async function putDiskHls(pathname, entry) {
-  if (diskBudgetBytes <= 0 || !entry?.data || entry.data.byteLength === 0) return;
+async function putDiskHls(pathname, entry, expectedEpoch = cacheEpoch) {
+  if (
+    diskBudgetBytes <= 0 ||
+    !entry?.data ||
+    entry.data.byteLength === 0 ||
+    entry.data.byteLength > diskBudgetBytes
+  ) {
+    return;
+  }
   await ensureDiskIndex();
+  if (expectedEpoch !== cacheEpoch) return;
   try {
     const cache = await caches.open(DISK_PREFETCH_CACHE_NAME);
     const prev = diskHlsIndex.get(pathname);
@@ -302,6 +431,7 @@ async function putDiskHls(pathname, entry) {
     }
 
     await evictDiskToBudget(entry.data.byteLength, cache);
+    if (expectedEpoch !== cacheEpoch || entry.data.byteLength > diskBudgetBytes) return;
     const headers = new Headers({
       "Content-Type": entry.contentType || "application/octet-stream",
       "Content-Length": String(entry.data.byteLength),
@@ -309,20 +439,32 @@ async function putDiskHls(pathname, entry) {
     if (entry.etag) headers.set("ETag", entry.etag);
 
     await cache.put(cacheUrl, new Response(entry.data, { status: 200, headers }));
+    if (expectedEpoch !== cacheEpoch) {
+      await cache.delete(cacheUrl).catch(() => {});
+      return;
+    }
     diskHlsIndex.set(pathname, { cacheUrl, size: entry.data.byteLength });
     diskLruOrder.set(cacheUrl, { kind: "hls", ownerKey: pathname, size: entry.data.byteLength });
     diskBytesUsed += entry.data.byteLength;
   } catch {
     // QuotaExceededError or transient Cache API error: free 25% disk cache and continue on RAM tier
-    if (diskBytesUsed > 0) {
+    if (diskBytesUsed > 0 && expectedEpoch === cacheEpoch) {
       void evictDiskToBudget(Math.ceil(diskBudgetBytes * 0.25)).catch(() => {});
     }
   }
 }
 
-async function putDiskMp4Chunk(chunk) {
-  if (diskBudgetBytes <= 0 || !chunk?.data || chunk.data.byteLength === 0) return;
+async function putDiskMp4Chunk(chunk, expectedEpoch = cacheEpoch) {
+  if (
+    diskBudgetBytes <= 0 ||
+    !chunk?.data ||
+    chunk.data.byteLength === 0 ||
+    chunk.data.byteLength > diskBudgetBytes
+  ) {
+    return;
+  }
   await ensureDiskIndex();
+  if (expectedEpoch !== cacheEpoch) return;
   try {
     const cache = await caches.open(DISK_PREFETCH_CACHE_NAME);
     const cacheUrl = buildDiskMp4CacheUrl(
@@ -337,6 +479,7 @@ async function putDiskMp4Chunk(chunk) {
     }
 
     await evictDiskToBudget(chunk.data.byteLength, cache);
+    if (expectedEpoch !== cacheEpoch || chunk.data.byteLength > diskBudgetBytes) return;
     const headers = new Headers({
       "Content-Type": chunk.contentType || "video/mp4",
       "Content-Length": String(chunk.data.byteLength),
@@ -348,6 +491,10 @@ async function putDiskMp4Chunk(chunk) {
 
     // Store as HTTP 200 inside Cache API (Fetch spec forbids Cache.put on HTTP 206!)
     await cache.put(cacheUrl, new Response(chunk.data, { status: 200, headers }));
+    if (expectedEpoch !== cacheEpoch) {
+      await cache.delete(cacheUrl).catch(() => {});
+      return;
+    }
     addDiskMp4Record(chunk.canonicalKey, {
       cacheUrl,
       start: chunk.start,
@@ -361,7 +508,7 @@ async function putDiskMp4Chunk(chunk) {
     });
     diskBytesUsed += chunk.data.byteLength;
   } catch {
-    if (diskBytesUsed > 0) {
+    if (diskBytesUsed > 0 && expectedEpoch === cacheEpoch) {
       void evictDiskToBudget(Math.ceil(diskBudgetBytes * 0.25)).catch(() => {});
     }
   }
@@ -369,11 +516,11 @@ async function putDiskMp4Chunk(chunk) {
 
 function evictRamToBudget(neededBytes) {
   const activeHlsPrefix = getActiveHlsPrefix();
-  for (let pass = 0; pass < 2; pass += 1) {
+  for (let pass = 0; pass <= 3; pass += 1) {
     while (ramBytesUsed + neededBytes > ramBudgetBytes && (ramMp4Chunks.size > 0 || ramHlsCache.size > 0)) {
       let victimKey = undefined;
       for (const [k, chunk] of ramMp4Chunks.entries()) {
-        if (pass === 0 && chunk.canonicalKey === activeCanonicalKey) continue;
+        if (getEvictionTier("mp4", chunk.canonicalKey, activeHlsPrefix) > pass) continue;
         victimKey = k;
         break;
       }
@@ -393,7 +540,7 @@ function evictRamToBudget(neededBytes) {
 
       let victimHls = undefined;
       for (const k of ramHlsCache.keys()) {
-        if (pass === 0 && activeHlsPrefix && k.startsWith(activeHlsPrefix)) continue;
+        if (getEvictionTier("hls", k, activeHlsPrefix) > pass) continue;
         victimHls = k;
         break;
       }
@@ -410,7 +557,7 @@ function evictRamToBudget(neededBytes) {
 
 function putRamMp4Chunk(chunk) {
   if (!chunk || !chunk.data || chunk.data.byteLength === 0 || !(chunk.totalSize > 0)) return;
-  if (chunk.data.byteLength > MAX_SINGLE_CHUNK_BYTES) return;
+  if (chunk.data.byteLength > MAX_SINGLE_CHUNK_BYTES || chunk.data.byteLength > ramBudgetBytes) return;
   const key = makeRamChunkKey(chunk.canonicalKey, chunk.start, chunk.end);
   const existing = ramMp4Chunks.get(key);
   if (existing) {
@@ -437,7 +584,10 @@ function findCoveringRamMp4Chunk(canonicalKey, parsedRange) {
     const chunk = ramMp4Chunks.get(key);
     if (!chunk) continue;
     if (parsedRange.start < chunk.start || parsedRange.start > chunk.end) continue;
-    if (parsedRange.kind === "explicit" && parsedRange.end > chunk.end) continue;
+    if (parsedRange.kind === "explicit") {
+      const clampedEnd = Math.min(parsedRange.end, chunk.totalSize - 1);
+      if (clampedEnd > chunk.end) continue;
+    }
     if (!bestChunk || chunk.end > bestChunk.end) {
       bestKey = key;
       bestChunk = chunk;
@@ -457,7 +607,10 @@ function findCoveringDiskMp4Record(canonicalKey, parsedRange) {
   let best = null;
   for (const rec of list) {
     if (parsedRange.start < rec.start || parsedRange.start > rec.end) continue;
-    if (parsedRange.kind === "explicit" && parsedRange.end > rec.end) continue;
+    if (parsedRange.kind === "explicit") {
+      const clampedEnd = Math.min(parsedRange.end, rec.totalSize - 1);
+      if (clampedEnd > rec.end) continue;
+    }
     if (!best || rec.end > best.end) {
       best = rec;
     }
@@ -465,25 +618,107 @@ function findCoveringDiskMp4Record(canonicalKey, parsedRange) {
   return best;
 }
 
-function hasMp4ByteRangeCached(canonicalKey, start, end) {
-  const keys = ramMp4ByCanonical.get(canonicalKey);
-  if (keys) {
-    for (const key of keys) {
+/**
+ * Resolves a minimal sequence of contiguous/overlapping cached MP4 segments covering an
+ * explicit byte range (e.g. when a browser request crosses a 1-2 MiB chunk boundary).
+ */
+function findCoveringMp4Span(canonicalKey, parsedRange, ramOnly = false) {
+  if (!parsedRange || parsedRange.kind !== "explicit") return null;
+  const descriptors = [];
+  const ramKeys = ramMp4ByCanonical.get(canonicalKey);
+  if (ramKeys) {
+    for (const key of ramKeys) {
       const chunk = ramMp4Chunks.get(key);
-      if (chunk && chunk.start <= start && chunk.end >= end) {
-        return { covered: true, totalSize: chunk.totalSize };
+      if (chunk && chunk.totalSize > 0) {
+        descriptors.push({
+          source: "ram",
+          ramKey: key,
+          chunk,
+          start: chunk.start,
+          end: chunk.end,
+          totalSize: chunk.totalSize,
+        });
       }
     }
   }
-  const diskList = diskMp4Index.get(canonicalKey);
-  if (diskList) {
-    for (const rec of diskList) {
-      if (rec.start <= start && rec.end >= end) {
-        return { covered: true, totalSize: rec.totalSize };
+  if (!ramOnly) {
+    const diskList = diskMp4Index.get(canonicalKey);
+    if (diskList) {
+      for (const rec of diskList) {
+        if (rec.totalSize > 0) {
+          descriptors.push({
+            source: "disk",
+            rec,
+            start: rec.start,
+            end: rec.end,
+            totalSize: rec.totalSize,
+          });
+        }
       }
     }
   }
-  return { covered: false, totalSize: 0 };
+  if (descriptors.length === 0) return null;
+
+  descriptors.sort((a, b) => a.start - b.start || b.end - a.end || (a.source === "ram" ? -1 : 1));
+
+  const picked = [];
+  let cursor = parsedRange.start;
+  let totalSize = 0;
+  let targetEnd = parsedRange.end;
+
+  while (cursor <= targetEnd) {
+    let best = null;
+    for (const desc of descriptors) {
+      if (desc.start > cursor) break;
+      if (desc.end < cursor) continue;
+      if (totalSize > 0 && desc.totalSize !== totalSize) continue;
+      if (!best || desc.end > best.end || (desc.end === best.end && desc.source === "ram" && best.source !== "ram")) {
+        best = desc;
+      }
+    }
+    if (!best) return null;
+    if (totalSize === 0) {
+      totalSize = best.totalSize;
+      targetEnd = Math.min(parsedRange.end, totalSize - 1);
+      if (targetEnd < parsedRange.start) return null;
+      if (targetEnd - parsedRange.start + 1 > MAX_SINGLE_CHUNK_BYTES) return null;
+    }
+    picked.push(best);
+    cursor = best.end + 1;
+  }
+
+  return picked.length > 0 ? { start: parsedRange.start, end: targetEnd, totalSize, parts: picked } : null;
+}
+
+function advancePastCachedMp4Prefix(canonicalKey, start, end) {
+  let cursor = start;
+  let knownTotal = 0;
+  while (cursor <= end) {
+    const ramHit = findCoveringRamMp4Chunk(canonicalKey, { kind: "open", start: cursor });
+    const diskHit = findCoveringDiskMp4Record(canonicalKey, { kind: "open", start: cursor });
+    let bestEnd = -1;
+    let bestTotal = 0;
+    if (ramHit && ramHit.end > bestEnd) {
+      bestEnd = ramHit.end;
+      bestTotal = ramHit.totalSize;
+    }
+    if (diskHit && diskHit.end > bestEnd) {
+      bestEnd = diskHit.end;
+      bestTotal = diskHit.totalSize;
+    }
+    if (bestEnd < cursor) break;
+    if (bestTotal > 0) knownTotal = bestTotal;
+    cursor = bestEnd + 1;
+  }
+  return { nextStart: cursor, totalSize: knownTotal };
+}
+
+function hasMp4ByteRangeCached(canonicalKey, start, end) {
+  const { nextStart, totalSize } = advancePastCachedMp4Prefix(canonicalKey, start, end);
+  if (nextStart > end) {
+    return { covered: true, totalSize };
+  }
+  return { covered: false, totalSize };
 }
 
 function getRamHls(pathname) {
@@ -496,7 +731,7 @@ function getRamHls(pathname) {
 
 function putRamHls(pathname, entry) {
   if (!entry || !entry.data || entry.data.byteLength === 0) return;
-  if (entry.data.byteLength > MAX_SINGLE_CHUNK_BYTES) return;
+  if (entry.data.byteLength > MAX_SINGLE_CHUNK_BYTES || entry.data.byteLength > ramBudgetBytes) return;
   const existing = ramHlsCache.get(pathname);
   if (existing) {
     ramBytesUsed = Math.max(0, ramBytesUsed - existing.data.byteLength);
@@ -522,6 +757,12 @@ async function deleteMediaEverywhere(canonicalKey) {
   // Evict HLS RAM entries
   const basePath = canonicalKey.split("?")[0] || canonicalKey;
   const hlsPrefix = basePath.replace(/\/video$/, "/hls/");
+  for (const [key, flight] of pendingHls) {
+    if (key.startsWith(hlsPrefix)) {
+      flight.controller.abort();
+      pendingHls.delete(key);
+    }
+  }
   for (const key of Array.from(ramHlsCache.keys())) {
     if (key.startsWith(hlsPrefix)) {
       const hit = ramHlsCache.get(key);
@@ -572,6 +813,7 @@ function cancelImmediateWarm() {
 
 function cancelWarmQueue() {
   warmSerial += 1;
+  currentPlanKey = "";
   if (currentWarmAbort) {
     currentWarmAbort.abort();
     currentWarmAbort = null;
@@ -579,6 +821,11 @@ function cancelWarmQueue() {
 }
 
 async function clearAllCaches() {
+  cacheEpoch += 1;
+  for (const flight of pendingHls.values()) flight.controller.abort();
+  pendingHls.clear();
+  for (const controller of mp4Streams) controller.abort();
+  mp4Streams.clear();
   cancelImmediateWarm();
   cancelWarmQueue();
   ramMp4Chunks.clear();
@@ -591,6 +838,12 @@ async function clearAllCaches() {
   diskBytesUsed = 0;
   diskIndexLoaded = true;
   activeCanonicalKey = "";
+  pinnedPrevKeys.clear();
+  pinnedPrevHlsPrefixes.clear();
+  pinnedNextKey = "";
+  pinnedNextHlsPrefix = "";
+  pinnedUpcomingKeys.clear();
+  pinnedUpcomingHlsPrefixes.clear();
   allowBackgroundWarm = false;
   await Promise.allSettled([
     caches.delete(STATIC_CACHE_NAME),
@@ -634,12 +887,14 @@ function buildHlsResponse(entry, accelTag) {
 }
 
 async function readDiskHlsEntry(pathname) {
+  const epoch = cacheEpoch;
   await ensureDiskIndex();
   const rec = diskHlsIndex.get(pathname);
   if (!rec) return null;
   try {
     const cache = await caches.open(DISK_PREFETCH_CACHE_NAME);
     const resp = await cache.match(rec.cacheUrl);
+    if (epoch !== cacheEpoch) return null;
     if (!resp) {
       diskHlsIndex.delete(pathname);
       const meta = diskLruOrder.get(rec.cacheUrl);
@@ -650,7 +905,7 @@ async function readDiskHlsEntry(pathname) {
       return null;
     }
     const buf = new Uint8Array(await resp.arrayBuffer());
-    if (buf.byteLength === 0) return null;
+    if (epoch !== cacheEpoch || buf.byteLength === 0) return null;
     touchDiskLru(rec.cacheUrl);
     const entry = {
       data: buf,
@@ -665,9 +920,11 @@ async function readDiskHlsEntry(pathname) {
 }
 
 async function readDiskMp4Chunk(canonicalKey, rec) {
+  const epoch = cacheEpoch;
   try {
     const cache = await caches.open(DISK_PREFETCH_CACHE_NAME);
     const resp = await cache.match(rec.cacheUrl);
+    if (epoch !== cacheEpoch) return null;
     if (!resp) {
       removeDiskMp4Record(canonicalKey, rec.cacheUrl);
       const meta = diskLruOrder.get(rec.cacheUrl);
@@ -678,7 +935,7 @@ async function readDiskMp4Chunk(canonicalKey, rec) {
       return null;
     }
     const buf = new Uint8Array(await resp.arrayBuffer());
-    if (buf.byteLength === 0) return null;
+    if (epoch !== cacheEpoch || buf.byteLength !== rec.end - rec.start + 1) return null;
     touchDiskLru(rec.cacheUrl);
     const chunk = {
       canonicalKey,
@@ -696,43 +953,67 @@ async function readDiskMp4Chunk(canonicalKey, rec) {
   }
 }
 
-async function fetchHlsObjectToCache(urlStr, signal, persistDisk = true) {
-  const parsed = new URL(urlStr, self.location.origin);
-  const pathKey = parsed.pathname;
-  const ramHit = getRamHls(pathKey);
-  if (ramHit) return ramHit;
-
-  if (persistDisk) {
-    const diskHit = await readDiskHlsEntry(pathKey);
-    if (diskHit) return diskHit;
+// The player, startup warmup and swipe queue can request the same immutable
+// object in one frame. Give each player a streaming branch and cache only once.
+function joinHlsFetch(path, input, signal) {
+  let flight = pendingHls.get(path);
+  if (!flight || flight.controller.signal.aborted) {
+    const epoch = cacheEpoch;
+    const controller = new AbortController();
+    const response = fetch(input, { signal: controller.signal });
+    flight = { controller, response, users: 0, startedAt: Date.now() };
+    pendingHls.set(path, flight);
+    flight.done = response.then(async (resp) => {
+      if (epoch !== cacheEpoch || controller.signal.aborted) return null;
+      if (resp.status === 401) {
+        pendingHls.delete(path);
+        void clearAllCaches();
+        return null;
+      }
+      const size = Number(resp.headers.get("Content-Length") || 0);
+      if (resp.status !== 200 || resp.type === "opaque" || size > MAX_SINGLE_CHUNK_BYTES) return null;
+      const data = new Uint8Array(await resp.clone().arrayBuffer());
+      if (epoch !== cacheEpoch || controller.signal.aborted || !data.length ||
+          data.length > MAX_SINGLE_CHUNK_BYTES || (size > 0 && data.length !== size)) return null;
+      const entry = {
+        data,
+        contentType: resp.headers.get("Content-Type") || "application/octet-stream",
+        etag: resp.headers.get("ETag") || "",
+      };
+      putRamHls(path, entry);
+      await putDiskHls(path, entry, epoch);
+      return entry;
+    }).catch(() => null).finally(() => {
+      if (pendingHls.get(path) === flight) pendingHls.delete(path);
+      // Release the original branch after all streaming consumers took clones.
+      void response.then((resp) => resp.body?.cancel()).catch(() => {});
+    });
   }
-
-  const resp = await fetch(parsed.href, {
-    method: "GET",
-    credentials: "same-origin",
-    cache: "default",
-    signal,
-  });
-  if (resp.status === 401) {
-    void clearAllCaches();
-    return null;
-  }
-  if (resp.status !== 200) {
-    if (resp.body) void resp.body.cancel().catch(() => {});
-    return null;
-  }
-  const buf = new Uint8Array(await resp.arrayBuffer());
-  if (buf.byteLength === 0) return null;
-  const entry = {
-    data: buf,
-    contentType: resp.headers.get("Content-Type") || "application/octet-stream",
-    etag: resp.headers.get("ETag") || "",
+  flight.users++;
+  const leave = () => {
+    if (--flight.users !== 0 || pendingHls.get(path) !== flight) return;
+    // Keep the opening triplet during the +1 to active handoff. Further
+    // previews may be dropped when a new gesture changes the window.
+    if (diskBudgetBytes &&
+        (path.endsWith(".m3u8") || path.endsWith("_seg_0000.ts")) &&
+        (getEvictionTier("hls", path, getActiveHlsPrefix()) >= 2 ||
+          (pinnedNextHlsPrefix === getActiveHlsPrefix() &&
+            matchesAnyPrefix(path, pinnedUpcomingHlsPrefixes)))) return;
+    flight.controller.abort();
   };
-  putRamHls(pathKey, entry);
-  if (persistDisk) {
-    await putDiskHls(pathKey, entry);
-  }
-  return entry;
+  if (signal.aborted) leave();
+  else signal.addEventListener("abort", leave, { once: true });
+  void flight.done.then(() => signal.removeEventListener("abort", leave));
+  return flight;
+}
+
+async function fetchHlsObjectToCache(urlStr, signal) {
+  const parsed = new URL(urlStr, self.location.origin);
+  const path = parsed.pathname;
+  if (parsed.origin !== self.location.origin || !MEDIA_HLS_PATH_RE.test(path)) return null;
+  const hit = getRamHls(path) || await readDiskHlsEntry(path);
+  if (hit || signal.aborted) return hit;
+  return joinHlsFetch(path, parsed.href, signal).done;
 }
 
 function parseMasterVariants(m3u8Text) {
@@ -820,8 +1101,24 @@ function parseVariantSegments(m3u8Text) {
   return { segments, totalDurationSec: cursorSec };
 }
 
-async function warmHlsWindow(hlsMasterUrl, tier, fromSec, toSec, controller, isStillAllowed) {
-  const masterEntry = await fetchHlsObjectToCache(hlsMasterUrl, controller.signal, true);
+async function warmHlsWindow(hlsMasterUrl, tier, fromSec, toSec, controller, isStillAllowed, parallel = false) {
+  if (toSec <= fromSec) return { reachedEnd: false, totalDurationSec: 0 };
+  // server/abr.ts guarantees tier 540p and segment 0000 for every versioned
+  // warehouse rendition. Overlap the two tiny playlists with the first segment.
+  // Playback still parses both playlists and retries missing objects normally.
+  if (parallel && tier === "540p" && fromSec === 0 && toSec <= DEFAULT_HLS_SEG_SEC) {
+    const master = new URL(hlsMasterUrl, self.location.origin);
+    if (master.origin === self.location.origin && MEDIA_HLS_PATH_RE.test(master.pathname) &&
+        /\/hls\/[a-f0-9]{12}\/master\.m3u8$/.test(master.pathname)) {
+      await Promise.all([
+        fetchHlsObjectToCache(master.href, controller.signal),
+        fetchHlsObjectToCache(new URL("v540p.m3u8", master).href, controller.signal),
+        fetchHlsObjectToCache(new URL("v540p_seg_0000.ts", master).href, controller.signal),
+      ]);
+      return { reachedEnd: false, totalDurationSec: 0 };
+    }
+  }
+  const masterEntry = await fetchHlsObjectToCache(hlsMasterUrl, controller.signal);
   if (!masterEntry || !isStillAllowed()) return { reachedEnd: true, totalDurationSec: 0 };
 
   const decoder = new TextDecoder();
@@ -830,22 +1127,25 @@ async function warmHlsWindow(hlsMasterUrl, tier, fromSec, toSec, controller, isS
   if (!selected) return { reachedEnd: true, totalDurationSec: 0 };
 
   const variantUrl = new URL(selected.uri, new URL(hlsMasterUrl, self.location.origin)).href;
-  const variantEntry = await fetchHlsObjectToCache(variantUrl, controller.signal, true);
+  const variantEntry = await fetchHlsObjectToCache(variantUrl, controller.signal);
   if (!variantEntry || !isStillAllowed()) return { reachedEnd: true, totalDurationSec: 0 };
 
   const { segments, totalDurationSec } = parseVariantSegments(decoder.decode(variantEntry.data));
+  const previewOnly = fromSec === 0 && toSec <= DEFAULT_HLS_SEG_SEC;
   if (segments.length === 0) return { reachedEnd: true, totalDurationSec: 0 };
 
   for (const seg of segments) {
     if (!isStillAllowed()) return { reachedEnd: false, totalDurationSec };
     if (seg.startSec + seg.durationSec <= fromSec) continue;
-    if (seg.startSec >= toSec) break;
+    // Encoders can round the first segment to e.g. 1.96s. A preview
+    // should never fetch another whole segment to cover that small gap.
+    if (seg.startSec >= toSec || (previewOnly && seg !== segments[0])) break;
     const segUrl = new URL(seg.uri, variantUrl).href;
     const segPath = new URL(segUrl).pathname;
     if (ramHlsCache.has(segPath) || diskHlsIndex.has(segPath)) {
       continue;
     }
-    await fetchHlsObjectToCache(segUrl, controller.signal, true);
+    await fetchHlsObjectToCache(segUrl, controller.signal);
   }
 
   return {
@@ -855,6 +1155,7 @@ async function warmHlsWindow(hlsMasterUrl, tier, fromSec, toSec, controller, isS
 }
 
 async function warmMp4RangeChunk(canonicalKey, start, end, knownSizeBytes, controller, isStillAllowed) {
+  const myEpoch = cacheEpoch;
   await ensureDiskIndex();
   const clampedEnd = knownSizeBytes > 0 ? Math.min(knownSizeBytes - 1, end) : end;
   if (clampedEnd < start) return { totalSize: knownSizeBytes, reachedEnd: true };
@@ -862,23 +1163,25 @@ async function warmMp4RangeChunk(canonicalKey, start, end, knownSizeBytes, contr
     return { totalSize: knownSizeBytes, reachedEnd: false };
   }
 
-  const cachedCheck = hasMp4ByteRangeCached(canonicalKey, start, clampedEnd);
-  if (cachedCheck.covered) {
-    const total = cachedCheck.totalSize || knownSizeBytes;
-    return { totalSize: total, reachedEnd: total > 0 && clampedEnd >= total - 1 };
+  const prefix = advancePastCachedMp4Prefix(canonicalKey, start, clampedEnd);
+  const effectiveTotal = prefix.totalSize || knownSizeBytes;
+  const effectiveEnd = effectiveTotal > 0 ? Math.min(clampedEnd, effectiveTotal - 1) : clampedEnd;
+  if (prefix.nextStart > effectiveEnd || (effectiveTotal > 0 && prefix.nextStart >= effectiveTotal)) {
+    return { totalSize: effectiveTotal, reachedEnd: effectiveTotal > 0 && effectiveEnd >= effectiveTotal - 1 };
   }
+  const fetchStart = prefix.nextStart;
 
   try {
     const resp = await fetch(canonicalKey, {
       method: "GET",
       credentials: "same-origin",
       cache: "default",
-      headers: { Range: `bytes=${start}-${clampedEnd}` },
+      headers: { Range: `bytes=${fetchStart}-${effectiveEnd}` },
       signal: controller.signal,
     });
 
     if (resp.status === 401) {
-      void clearAllCaches();
+      if (myEpoch === cacheEpoch) void clearAllCaches();
       return { totalSize: 0, reachedEnd: true };
     }
     if (resp.status !== 206 && resp.status !== 200) {
@@ -895,15 +1198,15 @@ async function warmMp4RangeChunk(canonicalKey, start, end, knownSizeBytes, contr
 
     if (
       !(totalSize > 0) ||
-      (resp.status === 206 && (!cr || cr.start !== start)) ||
-      (resp.status === 200 && (start !== 0 || totalSize > MAX_SINGLE_CHUNK_BYTES))
+      (resp.status === 206 && (!cr || cr.start !== fetchStart)) ||
+      (resp.status === 200 && (fetchStart !== 0 || totalSize > MAX_SINGLE_CHUNK_BYTES))
     ) {
       if (resp.body) void resp.body.cancel().catch(() => {});
       return { totalSize, reachedEnd: true };
     }
 
     const buf = new Uint8Array(await resp.arrayBuffer());
-    if (!isStillAllowed()) return { totalSize, reachedEnd: false };
+    if (!isStillAllowed() || myEpoch !== cacheEpoch) return { totalSize, reachedEnd: false };
 
     const actualStart = resp.status === 206 && cr ? cr.start : 0;
     const actualEnd = resp.status === 206 && cr ? cr.end : totalSize - 1;
@@ -920,7 +1223,7 @@ async function warmMp4RangeChunk(canonicalKey, start, end, knownSizeBytes, contr
         etag,
       };
       putRamMp4Chunk(chunk);
-      await putDiskMp4Chunk(chunk);
+      await putDiskMp4Chunk(chunk, myEpoch);
     }
 
     return {
@@ -948,7 +1251,7 @@ async function runImmediateHeadWarm(item) {
       immediateWarmBasePath = canonical.split("?")[0].replace(/\/hls\/(?:[a-f0-9]{12}\/)?[^/]+$/, "");
       const tier = normalizeHlsTier(item.startupTier);
       const targetSec = Number(item.wave1Sec) > 0 ? Number(item.wave1Sec) : DEFAULT_HLS_SEG_SEC;
-      await warmHlsWindow(item.hlsUrl, tier, 0, targetSec, controller, isAllowed);
+      await warmHlsWindow(item.hlsUrl, tier, 0, targetSec, controller, isAllowed, item.parallel);
       return;
     }
 
@@ -1014,15 +1317,15 @@ async function runSequentialHeadWarmQueue(queue, serial) {
 }
 
 /**
- * Progressive multi-wave sequential warmup:
- *  - Wave 1: fast 5-6s coverage across all items in the 5-video window (+ active continuation).
- *  - Wave 2: deepen pinned items (active & active+1, immune to feed rerank).
+ * Progressive multi-wave warmup:
+ *  - Wave 1: short previews for upcoming videos (+ active continuation when hidden).
+ *  - Wave 2: deepen active playback if requested by the planner.
  *  - Wave 3..N: continuous round-robin deepening across the window until every video reaches
  *    EOF (100% cached for short clips) or its per-video cap.
  */
 async function runProgressiveWarmQueue(plan, serial) {
   await ensureDiskIndex();
-  if (!plan || !Array.isArray(plan.items) || plan.items.length === 0) return;
+  if (serial !== warmSerial || !plan || !Array.isArray(plan.items) || plan.items.length === 0) return;
 
   const controller = new AbortController();
   currentWarmAbort = controller;
@@ -1101,6 +1404,7 @@ async function runProgressiveWarmQueue(plan, serial) {
         targetSec,
         controller,
         isAllowed,
+        isWave1 && plan.mode === "foreground" && (st.rankOffset === 1 || (plan.rapid && st.rankOffset === 2)),
       );
       // In Wave 1, if ABR is expected to step up from 540p -> 1080p, also warm the 1080p handoff segment
       if (isWave1 && isAllowed() && st.deepTier !== st.startupTier && !res.reachedEnd) {
@@ -1159,9 +1463,20 @@ async function runProgressiveWarmQueue(plan, serial) {
   };
 
   try {
-    // WAVE 1: Quick ~5-6s coverage across the entire 5-video window (and active continuation)
+    // Overlap the two short openings while the active clip can play.
+    if (plan.rapid && plan.mode === "foreground" && states.length === 2 &&
+        states.every((st, i) => st.kind === "hls" && st.rankOffset === i + 1)) {
+      await Promise.allSettled(states.map((st) => advanceItemTo(st, DEFAULT_HLS_SEG_SEC, true)));
+      return;
+    }
+    // WAVE 1: Short previews across the entire 5-video window (and active when hidden)
     for (const st of states) {
       if (!isAllowed()) return;
+      if (plan.mode === "foreground" && st.rankOffset === 0) {
+        // Active is already streaming on DOM (+ write-through); warm +1..+5 heads first,
+        // then deepen active from startSec in Wave 2 (skipping already-cached segments).
+        continue;
+      }
       if (st.skipWave1) {
         if (st.kind === "hls") {
           st.cursorSec = Math.min(st.maxSec, st.startSec + st.wave1Sec);
@@ -1177,7 +1492,7 @@ async function runProgressiveWarmQueue(plan, serial) {
       }
     }
 
-    // WAVE 2: Pinned deepening on active (0) and active+1 (1), immune to feed reranking
+    // WAVE 2: Continue pinned items only when the plan allows more than the opening range.
     for (const st of states) {
       if (!isAllowed()) return;
       if (st.rankOffset > 1 || st.done) continue;
@@ -1253,30 +1568,371 @@ async function handleStaticMediaRequest(request, canonicalKey) {
   }
 }
 
-async function serveDiskOrNetworkHls(req, pathname) {
+function shouldWriteThroughMp4Range(parsedRange) {
+  if (diskBudgetBytes <= 0 || !parsedRange) return false;
+  if (parsedRange.kind === "explicit") {
+    const requestedLen = parsedRange.end - parsedRange.start + 1;
+    if (requestedLen < MIN_WRITE_THROUGH_MP4_BYTES) return false;
+    if (requestedLen > MAX_SINGLE_CHUNK_BYTES) return false;
+  }
+  return true;
+}
+
+function attachCloneAbortGuard(req, clone) {
+  const signal = req?.signal;
+  if (!signal) return () => {};
+  const onAbort = () => {
+    if (clone.body) void clone.body.cancel().catch(() => {});
+  };
+  if (signal.aborted) {
+    onAbort();
+    return () => {};
+  }
+  signal.addEventListener("abort", onAbort, { once: true });
+  return () => {
+    signal.removeEventListener("abort", onAbort);
+  };
+}
+
+function build206FromBytes(bytes, start, end, totalSize, contentType, etag, accelTag) {
+  const headers = new Headers({
+    "Accept-Ranges": "bytes",
+    "Content-Type": contentType || "video/mp4",
+    "Content-Range": `bytes ${start}-${end}/${totalSize}`,
+    "Content-Length": String(bytes.byteLength),
+    "X-Media-Size": String(totalSize),
+    "X-Rub-Accel": `${SW_VERSION}:${accelTag}`,
+  });
+  if (etag) headers.set("ETag", etag);
+  return new Response(bytes, { status: 206, headers });
+}
+
+function build206FromRamSpan(span) {
+  const out = new Uint8Array(span.end - span.start + 1);
+  let cursor = span.start;
+  let contentType = "video/mp4";
+  let etag = "";
+  for (const part of span.parts) {
+    if (part.source !== "ram" || !part.chunk) return null;
+    const chunk = part.chunk;
+    const copyStart = cursor;
+    const copyEnd = Math.min(span.end, chunk.end);
+    if (copyEnd < copyStart) continue;
+    const relStart = copyStart - chunk.start;
+    const relEnd = copyEnd - chunk.start + 1;
+    if (relStart < 0 || relEnd > chunk.data.byteLength) return null;
+    out.set(chunk.data.subarray(relStart, relEnd), copyStart - span.start);
+    if (chunk.contentType) contentType = chunk.contentType;
+    if (chunk.etag && !etag) etag = chunk.etag;
+    if (part.ramKey && ramMp4Chunks.has(part.ramKey)) {
+      ramMp4Chunks.delete(part.ramKey);
+      ramMp4Chunks.set(part.ramKey, chunk);
+    }
+    cursor = copyEnd + 1;
+  }
+  if (cursor <= span.end) return null;
+  return build206FromBytes(out, span.start, span.end, span.totalSize, contentType, etag, "span-hit");
+}
+
+async function readMp4SpanResponse(canonicalKey, span) {
+  const out = new Uint8Array(span.end - span.start + 1);
+  let cursor = span.start;
+  let contentType = "video/mp4";
+  let etag = "";
+  for (const part of span.parts) {
+    let chunk = part.source === "ram" ? part.chunk : null;
+    if (!chunk && part.rec) {
+      chunk = await readDiskMp4Chunk(canonicalKey, part.rec);
+    }
+    if (!chunk) return null;
+    const copyStart = cursor;
+    const copyEnd = Math.min(span.end, chunk.end);
+    if (copyEnd < copyStart) continue;
+    const relStart = copyStart - chunk.start;
+    const relEnd = copyEnd - chunk.start + 1;
+    if (relStart < 0 || relEnd > chunk.data.byteLength) return null;
+    out.set(chunk.data.subarray(relStart, relEnd), copyStart - span.start);
+    if (chunk.contentType) contentType = chunk.contentType;
+    if (chunk.etag && !etag) etag = chunk.etag;
+    cursor = copyEnd + 1;
+  }
+  if (cursor <= span.end) return null;
+  return build206FromBytes(out, span.start, span.end, span.totalSize, contentType, etag, "span-hit");
+}
+
+async function fetchAndCacheHls(req, pathname, event) {
+  const hit = getRamHls(pathname);
+  if (hit) return buildHlsResponse(hit, "hls-hit");
+  const flight = joinHlsFetch(pathname, req, req.signal);
+  extendMessageLifetime(event, flight.done);
+  const joinedMs = Date.now() - flight.startedAt;
+  const response = (await flight.response).clone();
+  // An XHR joining a prefetch only times the remaining bytes. Carry the
+  // missing elapsed time on this branch only, never on RAM or disk hits.
+  if (joinedMs > 0 && response.status === 200 && pathname.endsWith(".ts")) {
+    const headers = new Headers(response.headers);
+    headers.set("X-Rub-Join-Ms", String(joinedMs));
+    return new Response(response.body, { headers });
+  }
+  return response;
+}
+
+async function fetchAndCacheMp4(req, canonicalKey, parsedRange, event) {
+  const myEpoch = cacheEpoch;
+  const resp = await fetch(req);
+  if (resp.status === 401) {
+    if (myEpoch === cacheEpoch) void clearAllCaches();
+    return resp;
+  }
+  if (
+    !shouldWriteThroughMp4Range(parsedRange) ||
+    resp.type === "opaque" ||
+    myEpoch !== cacheEpoch ||
+    (resp.status !== 206 && resp.status !== 200)
+  ) {
+    return resp;
+  }
+  const cr = parseContentRangeHeader(resp.headers.get("Content-Range"));
+  if (resp.status === 206 && !cr) return resp;
+  const xSize = Number(resp.headers.get("X-Media-Size") || "0");
+  const cl = Number(resp.headers.get("Content-Length") || "0");
+  const totalSize = cr ? cr.total : xSize > 0 ? xSize : cl;
+  if (!(totalSize > 0)) return resp;
+  const actualStart = resp.status === 206 && cr ? cr.start : 0;
+  const actualEnd = resp.status === 206 && cr ? cr.end : totalSize - 1;
+  if (actualEnd < actualStart) return resp;
+  const expectedLen = actualEnd - actualStart + 1;
+  if (expectedLen > MAX_SINGLE_CHUNK_BYTES || expectedLen > diskBudgetBytes) return resp;
+  if (cl > 0 && cl !== expectedLen) return resp;
+  if (expectedLen < MIN_WRITE_THROUGH_MP4_BYTES && actualEnd < totalSize - 1) return resp;
+  if (hasMp4ByteRangeCached(canonicalKey, actualStart, actualEnd).covered) return resp;
+
+  try {
+    const clone = resp.clone();
+    const detachAbort = attachCloneAbortGuard(req, clone);
+    const contentType = resp.headers.get("Content-Type") || "video/mp4";
+    const etag = resp.headers.get("ETag") || "";
+    const writePromise = clone
+      .arrayBuffer()
+      .then(async (ab) => {
+        if (req?.signal?.aborted || myEpoch !== cacheEpoch || diskBudgetBytes <= 0) return;
+        const buf = new Uint8Array(ab);
+        if (buf.byteLength !== expectedLen) return;
+        if (hasMp4ByteRangeCached(canonicalKey, actualStart, actualEnd).covered) return;
+        const chunk = {
+          canonicalKey,
+          start: actualStart,
+          end: actualEnd,
+          totalSize,
+          data: buf,
+          contentType,
+          etag,
+        };
+        putRamMp4Chunk(chunk);
+        await putDiskMp4Chunk(chunk, myEpoch);
+      })
+      .catch(() => {})
+      .finally(detachAbort);
+    extendMessageLifetime(event, writePromise);
+  } catch {
+    // Ignore clone failures and still serve original network response
+  }
+  return resp;
+}
+
+async function serveNativeHlsRange(req, path) {
+  const epoch = cacheEpoch;
+  let entry = getRamHls(path) || await readDiskHlsEntry(path);
+  if (!entry) entry = getRamHls(path) || await pendingHls.get(path)?.done;
+  if (epoch !== cacheEpoch || req.signal.aborted) return Response.error();
+  if (!entry) return fetch(req);
+  const size = entry.data.byteLength;
+  return build206FromBytes(entry.data, 0, size - 1, size, entry.contentType, entry.etag, "hls-range-hit");
+}
+
+async function serveDiskOrNetworkHls(req, pathname, event) {
+  const epoch = cacheEpoch;
   const diskHit = await readDiskHlsEntry(pathname);
+  if (epoch !== cacheEpoch) return Response.error();
   if (diskHit) {
     return buildHlsResponse(diskHit, "disk-hls-hit");
   }
-  return fetch(req);
+  if (diskBudgetBytes <= 0) return fetch(req);
+  return fetchAndCacheHls(req, pathname, event);
 }
 
-async function serveDiskOrNetworkMp4(req, canonicalKey, parsedRange, knownRec = null) {
+// WebKit often asks for bytes=0-(fileSize-1) after probing 0-1. Returning
+// only the cached prefix would truncate an explicit range. Stream it first,
+// then fetch just the gaps, validating every piece against the media version.
+async function streamMp4Prefix(req, key, range) {
+  const version = key.match(/\/video\?v=([a-f0-9]{12})$/)?.[1];
+  if (!version || !diskBudgetBytes || range.kind !== "explicit" ||
+      typeof ReadableStream === "undefined") return null;
+  const epoch = cacheEpoch;
+  const findChunk = async (start) => {
+    const query = { kind: "open", start };
+    const chunk = findCoveringRamMp4Chunk(key, query);
+    if (chunk) return chunk;
+    const rec = findCoveringDiskMp4Record(key, query);
+    return rec ? readDiskMp4Chunk(key, rec) : null;
+  };
+  const first = await findChunk(range.start);
+  if (!first || epoch !== cacheEpoch) return null;
+  const total = first.totalSize;
+  const end = Math.min(range.end, total - 1);
+  const matchesVersion = (tag) => /^"[a-f0-9]{24}"$/.test(tag) && tag.slice(1, 13) === version;
+  // Native imports have no ETag and were checked against the version by Swift.
+  if ((first.etag && !matchesVersion(first.etag)) || first.end >= end) return null;
+  let cursor = range.start;
+  let validator = first.etag;
+  const controller = new AbortController();
+  mp4Streams.add(controller);
+  const cancel = () => {
+    mp4Streams.delete(controller);
+    req.signal.removeEventListener("abort", cancel);
+    controller.abort();
+  };
+  req.signal.addEventListener("abort", cancel, { once: true });
+  const check = () => {
+    if (epoch !== cacheEpoch || req.signal.aborted || controller.signal.aborted) {
+      throw new Error("Media request cancelled");
+    }
+  };
+  let reader;
+  let remaining = 0;
+  let block;
+  let filled = 0;
+  const stream = new ReadableStream({
+    async pull(sink) {
+      try {
+        check();
+        const chunk = reader ? null : cursor === range.start ? first : await findChunk(cursor);
+        check();
+        if (chunk) {
+          if (chunk.totalSize !== total || (chunk.etag && (!matchesVersion(chunk.etag) ||
+              (validator && chunk.etag !== validator)))) throw new Error("Stale cached media");
+          validator ||= chunk.etag;
+          const next = Math.min(end, chunk.end) + 1;
+          const bytes = chunk.data.slice(cursor - chunk.start, next - chunk.start);
+          if (bytes.length !== next - cursor) throw new Error("Invalid cached range");
+          sink.enqueue(bytes);
+          cursor = next;
+        } else {
+          if (!reader) {
+            // One request per gap. Forward bytes as they arrive and persist
+            // small blocks so slow links don't stall waiting for a full range.
+            let last = end;
+            for (const rec of diskMp4Index.get(key) ?? []) {
+              if (rec.start > cursor) last = Math.min(last, rec.start - 1);
+            }
+            for (const id of ramMp4ByCanonical.get(key) ?? []) {
+              const rec = ramMp4Chunks.get(id);
+              if (rec?.start > cursor) last = Math.min(last, rec.start - 1);
+            }
+            // WebKit strips Range when reconstructing a no-cors media Request.
+            const resp = await fetch(req.url, {
+              mode: "same-origin",
+              credentials: "same-origin",
+              headers: { Range: "bytes=" + cursor + "-" + last },
+              signal: controller.signal,
+            });
+            check();
+            if (resp.status === 401) void clearAllCaches();
+            const tag = resp.headers.get("ETag");
+            const cr = parseContentRangeHeader(resp.headers.get("Content-Range"));
+            remaining = last - cursor + 1;
+            if (resp.status !== 206 || !matchesVersion(tag) || (validator && tag !== validator) ||
+                !cr || cr.start !== cursor || cr.end !== last || cr.total !== total ||
+                Number(resp.headers.get("Content-Length")) !== remaining || !resp.body) {
+              throw new Error("Unexpected media range");
+            }
+            validator = tag;
+            reader = resp.body.getReader();
+          }
+          const { done, value } = await reader.read();
+          check();
+          if (done || !value || value.length > remaining) throw new Error("Incomplete media range");
+          sink.enqueue(value);
+          let offset = 0;
+          while (offset < value.length) {
+            block ??= new Uint8Array(Math.min(remaining, 1024 * 1024));
+            const length = Math.min(block.length - filled, value.length - offset);
+            block.set(value.subarray(offset, offset + length), filled);
+            offset += length;
+            cursor += length;
+            remaining -= length;
+            filled += length;
+            if (filled === block.length) {
+              const part = { canonicalKey: key, start: cursor - filled, end: cursor - 1, totalSize: total,
+                data: block, contentType: first.contentType, etag: validator };
+              putRamMp4Chunk(part);
+              await putDiskMp4Chunk(part, epoch);
+              check();
+              block = null;
+              filled = 0;
+            }
+          }
+          if (remaining === 0) {
+            reader.releaseLock();
+            reader = null;
+          }
+        }
+        if (cursor > end) {
+          mp4Streams.delete(controller);
+          req.signal.removeEventListener("abort", cancel);
+          sink.close();
+        }
+      } catch (err) {
+        cancel();
+        sink.error(err);
+      }
+    },
+    cancel,
+  });
+  const headers = new Headers({
+    "Content-Type": first.contentType || "video/mp4",
+    "Accept-Ranges": "bytes",
+    "Content-Length": String(end - range.start + 1),
+    "Content-Range": "bytes " + range.start + "-" + end + "/" + total,
+    "X-Media-Size": String(total),
+    "X-Rub-Accel": SW_VERSION + ":prefix-stream",
+    "Cache-Control": "private, no-store",
+  });
+  if (validator) headers.set("ETag", validator);
+  return new Response(stream, { status: 206, headers });
+}
+
+async function serveDiskOrNetworkMp4(req, canonicalKey, parsedRange, event, knownRec = null, knownSpan = null) {
+  const epoch = cacheEpoch;
   await ensureDiskIndex();
+  if (epoch !== cacheEpoch) return Response.error();
   const rec = knownRec ?? findCoveringDiskMp4Record(canonicalKey, parsedRange);
   if (rec) {
     const chunk = await readDiskMp4Chunk(canonicalKey, rec);
+    if (epoch !== cacheEpoch) return Response.error();
     if (chunk) {
       const resp = build206FromChunk(chunk, parsedRange, "disk-chunk-hit");
       if (resp) return resp;
     }
   }
-  return fetch(req);
+  if (parsedRange.kind === "explicit") {
+    const span = knownSpan ?? findCoveringMp4Span(canonicalKey, parsedRange, false);
+    if (span) {
+      const spanResp = await readMp4SpanResponse(canonicalKey, span);
+      if (epoch !== cacheEpoch) return Response.error();
+      if (spanResp) return spanResp;
+    }
+  }
+  const streamed = await streamMp4Prefix(req, canonicalKey, parsedRange);
+  if (epoch !== cacheEpoch) return Response.error();
+  if (streamed) return streamed;
+  return fetchAndCacheMp4(req, canonicalKey, parsedRange, event);
 }
 
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
+  if (req.cache === "only-if-cached" && req.mode !== "same-origin") return;
 
   let parsed;
   try {
@@ -1285,26 +1941,47 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   if (parsed.origin !== self.location.origin) return;
-  if (parsed.searchParams.get("sw") === "0") return;
+  if (parsed.searchParams.get("sw") === "0" || req.headers.has("Authorization") ||
+      req.headers.has("X-Rub-Token") || req.headers.has("If-Range") ||
+      req.headers.has("If-None-Match") || req.headers.has("If-Match") ||
+      req.headers.has("If-Modified-Since") || req.headers.has("If-Unmodified-Since") ||
+      req.credentials === "omit") return;
 
-  // HLS manifests & segments: RAM (<1ms) -> Disk Cache API (~2-5ms) -> Zero-overhead pass-through on miss
+  // HLS manifests & segments: RAM (<1ms) -> Disk Cache API (~2-5ms) -> write-through on miss
   if (MEDIA_HLS_PATH_RE.test(parsed.pathname)) {
+    const range = req.headers.get("Range");
+    if (range) {
+      // Native players often request the whole object with bytes=0-.
+      // Only synthesize 206 from a complete object, preserving true seeks.
+      if (
+        /^bytes=0-$/i.test(range) && /\/hls\/[a-f0-9]{12}\//.test(parsed.pathname) &&
+        (ramHlsCache.has(parsed.pathname) || diskHlsIndex.has(parsed.pathname) ||
+          !diskIndexLoaded || pendingHls.has(parsed.pathname))
+      ) {
+        event.respondWith(serveNativeHlsRange(req, parsed.pathname));
+      }
+      return;
+    }
     const hlsHit = getRamHls(parsed.pathname);
     if (hlsHit) {
       event.respondWith(buildHlsResponse(hlsHit, "hls-hit"));
       return;
     }
     if (diskIndexLoaded) {
-      if (!diskHlsIndex.has(parsed.pathname)) return;
-      event.respondWith(serveDiskOrNetworkHls(req, parsed.pathname));
+      if (diskHlsIndex.has(parsed.pathname)) {
+        event.respondWith(serveDiskOrNetworkHls(req, parsed.pathname, event));
+        return;
+      }
+      if (diskBudgetBytes <= 0) return;
+      event.respondWith(fetchAndCacheHls(req, parsed.pathname, event));
       return;
     }
     // Cold SW wake before disk index finished hydrating: check disk once so return-from-sleep hits SSD!
-    event.respondWith(serveDiskOrNetworkHls(req, parsed.pathname));
+    event.respondWith(serveDiskOrNetworkHls(req, parsed.pathname, event));
     return;
   }
 
-  // MP4 / audio range requests: RAM chunk (<1ms) -> Disk chunk (~2-5ms) -> Zero-overhead pass-through on miss
+  // MP4 / audio range requests: RAM (<1ms) -> Disk / stitched span (~2-5ms) -> bounded write-through on miss
   if (MEDIA_RANGE_PATH_RE.test(parsed.pathname)) {
     const canonicalKey = canonicalizeMediaUrl(req.url);
     if (!canonicalKey) return;
@@ -1323,14 +2000,43 @@ self.addEventListener("fetch", (event) => {
       }
     }
 
+    if (parsedRange.kind === "explicit") {
+      const ramSpan = findCoveringMp4Span(canonicalKey, parsedRange, true);
+      if (ramSpan) {
+        const resp = build206FromRamSpan(ramSpan);
+        if (resp) {
+          event.respondWith(resp);
+          return;
+        }
+      }
+    }
+
     if (diskIndexLoaded) {
       const diskRec = findCoveringDiskMp4Record(canonicalKey, parsedRange);
-      if (!diskRec) return;
-      event.respondWith(serveDiskOrNetworkMp4(req, canonicalKey, parsedRange, diskRec));
+      if (diskRec) {
+        event.respondWith(serveDiskOrNetworkMp4(req, canonicalKey, parsedRange, event, diskRec));
+        return;
+      }
+      if (parsedRange.kind === "explicit") {
+        const span = findCoveringMp4Span(canonicalKey, parsedRange, false);
+        if (span) {
+          event.respondWith(serveDiskOrNetworkMp4(req, canonicalKey, parsedRange, event, null, span));
+          return;
+        }
+      }
+      if (parsedRange.kind === "explicit" && /\/video\?v=[a-f0-9]{12}$/.test(canonicalKey)) {
+        const start = { kind: "open", start: parsedRange.start };
+        if (findCoveringRamMp4Chunk(canonicalKey, start) || findCoveringDiskMp4Record(canonicalKey, start)) {
+          event.respondWith(serveDiskOrNetworkMp4(req, canonicalKey, parsedRange, event));
+          return;
+        }
+      }
+      if (!shouldWriteThroughMp4Range(parsedRange)) return;
+      event.respondWith(fetchAndCacheMp4(req, canonicalKey, parsedRange, event));
       return;
     }
 
-    event.respondWith(serveDiskOrNetworkMp4(req, canonicalKey, parsedRange, null));
+    event.respondWith(serveDiskOrNetworkMp4(req, canonicalKey, parsedRange, event, null));
     return;
   }
 
@@ -1347,9 +2053,92 @@ function extendMessageLifetime(event, promise) {
   }
 }
 
+// iOS asks while the page is still visible. Resolve missing objects without
+// starting any network requests here. URLSession can then run while JS sleeps.
+async function nativeMediaJobs(plan) {
+  await ensureDiskIndex();
+  if (!diskBudgetBytes || !Array.isArray(plan?.items)) return [];
+  const jobs = [];
+  for (const item of plan.items.slice(0, 6)) {
+    const active = item.rankOffset === 0;
+    const limit = active ? 12 : 1;
+    if (item.kind === "hls") {
+      const master = canonicalizeMediaUrl(item.hlsUrl)?.split("?")[0];
+      if (!master || !MEDIA_HLS_PATH_RE.test(master) || !/\/hls\/[a-f0-9]{12}\/master\.m3u8$/.test(master)) continue;
+      const base = master.slice(0, -"master.m3u8".length);
+      const decoder = new TextDecoder();
+      const cached = getRamHls(master) || await readDiskHlsEntry(master);
+      const tier = normalizeHlsTier(active ? item.deepTier : item.startupTier);
+      const variant = cached ? selectVariantForTier(parseMasterVariants(decoder.decode(cached.data)), tier) : null;
+      const leaf = variant?.uri ?? `v${tier}.m3u8`;
+      if (!/^v(540|1080|1440)p\.m3u8$/.test(leaf)) continue;
+      const playlist = getRamHls(base + leaf) || await readDiskHlsEntry(base + leaf);
+      const segments = playlist ? parseVariantSegments(decoder.decode(playlist.data)).segments : null;
+      // The warehouse encoder uses two-second segments starting at 0000.
+      const first = Math.floor(item.startSec / DEFAULT_HLS_SEG_SEC);
+      const last = Math.min(10000, Math.ceil(item.maxSec / DEFAULT_HLS_SEG_SEC));
+      if (!Number.isFinite(first) || first < 0 || !Number.isFinite(last)) continue;
+      let count = 0;
+      for (let i = first; i < last && count < limit; i++) {
+        if (segments && i >= segments.length) break;
+        const segment = segments?.[i]?.uri ?? leaf.replace(".m3u8", `_seg_${String(i).padStart(4, "0")}.ts`);
+        if (!/^v(540|1080|1440)p_seg_\d{4}\.ts$/.test(segment)) break;
+        const path = base + segment;
+        if (!diskHlsIndex.has(path) && !ramHlsCache.has(path)) {
+          jobs.push({ path, start: 0, end: 0, total: 0 });
+          count++;
+        }
+        if (!active) break;
+      }
+    } else if (item.kind === "mp4") {
+      const path = canonicalizeMediaUrl(item.url);
+      if (!path || !/\/video\?v=[a-f0-9]{12}$/.test(path)) continue;
+      const total = item.sizeBytes;
+      const last = Math.min(total, item.maxBytes) - 1;
+      let cursor = item.startByte;
+      if (![total, last, cursor].every(Number.isSafeInteger) || cursor < 0) continue;
+      for (let n = 0; n < limit && cursor <= last; n++) {
+        const { nextStart: start } = advancePastCachedMp4Prefix(path, cursor, last);
+        if (start > last) break;
+        const end = Math.min(last, start + 1024 * 1024 - 1);
+        jobs.push({ path, start, end, total });
+        cursor = end + 1;
+      }
+    }
+  }
+  return jobs.slice(0, 18);
+}
+
+async function importNativeMedia(job) {
+  const epoch = cacheEpoch;
+  const { path, start, end, total, data } = job ?? {};
+  if (!diskBudgetBytes || typeof path !== "string" || canonicalizeMediaUrl(path) !== path ||
+      !(data instanceof Uint8Array) || !data.length || data.length > MAX_SINGLE_CHUNK_BYTES) return false;
+  await ensureDiskIndex();
+  if (epoch !== cacheEpoch) return false;
+  if (MEDIA_HLS_PATH_RE.test(path) && /\/hls\/[a-f0-9]{12}\/v\d+p_seg_\d{4}\.ts$/.test(path)) {
+    const entry = { data, contentType: "video/mp2t", etag: "" };
+    putRamHls(path, entry);
+    await putDiskHls(path, entry, epoch);
+  } else if (MEDIA_RANGE_PATH_RE.test(path.split("?")[0]) && /\/video\?v=[a-f0-9]{12}$/.test(path) &&
+      [start, end, total].every(Number.isSafeInteger) && start >= 0 && end < total &&
+      end - start + 1 === data.length && data.length <= 1024 * 1024) {
+    const chunk = { canonicalKey: path, start, end, totalSize: total, data, contentType: "video/mp4", etag: "" };
+    putRamMp4Chunk(chunk);
+    await putDiskMp4Chunk(chunk, epoch);
+  } else return false;
+  return epoch === cacheEpoch;
+}
+
 self.addEventListener("message", (event) => {
   const msg = event.data;
   if (!msg || typeof msg !== "object") return;
+
+  if ((msg.type === "PLAN_IOS_MEDIA" || msg.type === "IMPORT_IOS_MEDIA") && event.ports?.[0]) {
+    const work = msg.type === "PLAN_IOS_MEDIA" ? nativeMediaJobs(msg.plan) : importNativeMedia(msg.job);
+    extendMessageLifetime(event, work.catch(() => null).then((value) => event.ports[0].postMessage(value)));
+    return;
+  }
 
   if (msg.type === "CONFIGURE_BUDGET") {
     if (Number(msg.ramBudgetBytes) >= 4 * 1024 * 1024) {
@@ -1357,7 +2146,7 @@ self.addEventListener("message", (event) => {
       evictRamToBudget(0);
     }
     if (Number(msg.diskBudgetBytes) >= 0) {
-      diskBudgetBytes = Math.min(512 * 1024 * 1024, Number(msg.diskBudgetBytes));
+      diskBudgetBytes = Math.min(960 * 1024 * 1024, Number(msg.diskBudgetBytes));
       extendMessageLifetime(event, evictDiskToBudget(0));
     }
     return;
@@ -1374,6 +2163,11 @@ self.addEventListener("message", (event) => {
         cancelImmediateWarm();
       }
     }
+    return;
+  }
+
+  if (msg.type === "SET_CACHE_WINDOW") {
+    updatePinnedCacheWindow(msg.previousUrls, msg.upcomingUrls);
     return;
   }
 
@@ -1396,9 +2190,14 @@ self.addEventListener("message", (event) => {
       allowBackgroundWarm = true;
     }
     if (!allowBackgroundWarm) return;
+    const key = JSON.stringify(msg.plan);
+    if (currentPlanKey === key) return;
     cancelWarmQueue();
+    currentPlanKey = key;
     const mySerial = warmSerial;
-    extendMessageLifetime(event, runProgressiveWarmQueue(msg.plan, mySerial));
+    extendMessageLifetime(event, runProgressiveWarmQueue(msg.plan, mySerial).finally(() => {
+      if (mySerial === warmSerial) currentPlanKey = "";
+    }));
     return;
   }
 
@@ -1436,6 +2235,10 @@ self.addEventListener("message", (event) => {
       diskBudgetBytes,
       activeCanonicalKey,
       allowBackgroundWarm,
+      pinnedPrevCount: pinnedPrevKeys.size + Math.max(0, pinnedPrevHlsPrefixes.size - pinnedPrevKeys.size),
+      pinnedUpcomingCount:
+        (pinnedNextKey || pinnedNextHlsPrefix ? 1 : 0) +
+        Math.max(pinnedUpcomingKeys.size, pinnedUpcomingHlsPrefixes.size),
     });
     return;
   }

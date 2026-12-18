@@ -249,7 +249,10 @@ export function MobilePlaybackSheet({
             <div className="mobile-sheet-title-wrap">
               <h2 id="mobile-playback-sheet-title">Cài đặt phát</h2>
               <p className="mobile-sheet-hint">
-                {creatorName ? `@${creatorName} · ` : ""}Nhấn giữ video để mở nhanh
+                {creatorName ? `@${creatorName} · ` : ""}
+                {isCarousel
+                  ? "Nhấn giữ bài đăng để mở nhanh"
+                  : "Giữ giữa: cài đặt · Trái/phải: tua (trượt 1.5x–5x)"}
               </p>
             </div>
             <button

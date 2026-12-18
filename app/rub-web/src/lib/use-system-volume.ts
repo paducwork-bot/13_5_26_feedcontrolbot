@@ -8,6 +8,7 @@ import {
   type SystemVolumeUpdate,
 } from "../../shared/contracts";
 import { api } from "./api";
+import { peekBootstrapData } from "./video-accelerator";
 
 const POLL_INTERVAL_MS = 2500;
 const WRITE_THROTTLE_MS = 65;
@@ -171,19 +172,63 @@ export interface UseSystemVolumeResult {
   connectLocalBridge: () => Promise<ConnectLocalBridgeResult>;
 }
 
+export function resolveInitialSystemVolume(input: {
+  hardwareVolumeOnly: boolean;
+  preferBridge: boolean;
+  bootSystemVolume?: SystemVolumeState | null;
+}): {
+  synced: boolean;
+  source: SystemVolumeSource;
+  volume: number;
+  muted: boolean;
+} {
+  const boot = input.bootSystemVolume;
+  if (
+    !input.hardwareVolumeOnly &&
+    !input.preferBridge &&
+    boot &&
+    boot.supported &&
+    boot.source !== "browser"
+  ) {
+    return {
+      synced: true,
+      source: boot.source,
+      volume: clamp01(boot.volume),
+      muted: boot.muted,
+    };
+  }
+  return { synced: false, source: "browser", volume: 1, muted: false };
+}
+
 export function useSystemVolume(userId?: string | null): UseSystemVolumeResult {
   const hardwareVolumeOnly = isMobileOrTabletBrowser();
   const clientDesktopOs = detectBrowserDesktopOs();
-  const [synced, setSynced] = useState(false);
-  const [source, setSource] = useState<SystemVolumeSource>("browser");
-  const [volume, setVolume] = useState(1);
-  const [muted, setMuted] = useState(false);
+  const initialRef = useRef<ReturnType<typeof resolveInitialSystemVolume> | null>(null);
+  if (initialRef.current === null) {
+    const preferBridge = clientDesktopOs !== null && readPreferBridgeFlag();
+    const boot = peekBootstrapData();
+    const bootSystemVolume =
+      boot && (!userId || !boot.auth.user?.userId || boot.auth.user.userId === userId)
+        ? boot.systemVolume
+        : undefined;
+    initialRef.current = resolveInitialSystemVolume({
+      hardwareVolumeOnly,
+      preferBridge,
+      bootSystemVolume,
+    });
+  }
+  const initial = initialRef.current;
+  const [synced, setSynced] = useState(initial.synced);
+  const [source, setSource] = useState<SystemVolumeSource>(initial.source);
+  const [volume, setVolume] = useState(initial.volume);
+  const [muted, setMuted] = useState(initial.muted);
   const [externalChange, setExternalChange] = useState<HardwareVolumeChangeEvent | null>(null);
 
-  const syncedRef = useRef(false);
-  const transportRef = useRef<VolumeTransport>("none");
-  const volumeRef = useRef(1);
-  const mutedRef = useRef(false);
+  const syncedRef = useRef(initial.synced);
+  const transportRef = useRef<VolumeTransport>(initial.synced ? "server" : "none");
+  const volumeRef = useRef(initial.volume);
+  const mutedRef = useRef(initial.muted);
+  const bootSeededRef = useRef(initial.synced);
   const localLockUntilRef = useRef(0);
   const pendingWriteRef = useRef<SystemVolumeUpdate | null>(null);
   const writeTimerRef = useRef<number | null>(null);
@@ -487,7 +532,13 @@ export function useSystemVolume(userId?: string | null): UseSystemVolumeResult {
       }
     };
 
-    void pollOnce();
+    if (bootSeededRef.current && transportRef.current === "server") {
+      bootSeededRef.current = false;
+      initialized = true;
+      scheduleNext();
+    } else {
+      void pollOnce();
+    }
     document.addEventListener("visibilitychange", onVisibilityOrFocus);
     window.addEventListener("focus", onVisibilityOrFocus);
 

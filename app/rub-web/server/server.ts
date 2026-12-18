@@ -14,6 +14,8 @@ import Fastify, {
 } from "fastify";
 import {
   abrWarmRequestSchema,
+  commentIdSchema,
+  createVideoCommentRequestSchema,
   creatorQuerySchema,
   deleteAccountRequestSchema,
   type DesktopOs,
@@ -28,6 +30,8 @@ import {
   type FocusLanguage,
   getBaseLanguageCode,
   interactionToggleRequestSchema,
+  internalCommentPatchRequestSchema,
+  internalCommentsQuerySchema,
   type LearningBadge,
   platformSchema,
   playbackPreferencesPatchSchema,
@@ -43,9 +47,13 @@ import {
   subtitleTranslateRequestSchema,
   subtitleTranslateStreamRequestSchema,
   SYSTEM_VOLUME_BRIDGE_PORT,
+  type SystemVolumeState,
   systemVolumeUpdateSchema,
+  toggleCommentLikeRequestSchema,
+  updateVideoCommentRequestSchema,
   userIdSchema,
   userLearningLanguageProfileSchema,
+  videoCommentsQuerySchema,
   type WarehouseVideo,
   impressionRequestSchema,
   watchEventRequestSchema,
@@ -263,9 +271,14 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     }
   };
 
-  const resolveMediaCacheControl = (req: FastifyRequest, sha256: string): string => {
+  const resolveMediaCacheControl = (
+    req: FastifyRequest,
+    sha256: string,
+    pathVersion?: string,
+  ): string => {
     const q = req.query as { v?: unknown } | undefined;
-    const version = typeof q?.v === "string" ? q.v.trim() : "";
+    const queryVersion = typeof q?.v === "string" ? q.v.trim() : "";
+    const version = queryVersion || (typeof pathVersion === "string" ? pathVersion.trim() : "");
     if (version.length >= 8 && sha256.startsWith(version)) {
       return immutableMediaCacheControl;
     }
@@ -578,6 +591,22 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     return resolveViewerIdFromAuth(req, auth);
   };
 
+  // 2-way host OS system volume sync (macOS / Windows / Linux):
+  // - Direct loopback desktop always controls this host machine's own speakers.
+  // - Public tunnel allows authenticated `owner` when the client browser OS matches this server host OS.
+  // - Other desktop computers (e.g. Windows/Linux visiting a Mac-hosted server) stay isolated from host
+  //   speakers and can connect 2-way to their OWN speakers via the local loopback volume bridge (127.0.0.1:3221).
+  const canUseHostSystemVolume = async (req: FastifyRequest): Promise<boolean> => {
+    const ua = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "";
+    if (isMobileUserAgent(ua)) return false;
+    if (isDirectLoopbackRequest(req)) return true;
+    if (!hostDesktopOs || !authEnabled) return false;
+    const auth = await getRequestAuth(req);
+    if (!auth.authenticated || auth.method === "open") return false;
+    const viewerId = resolveViewerIdFromAuth(req, auth);
+    return viewerId === DEFAULT_USER_ID && detectDesktopClientOs(ua) === hostDesktopOs;
+  };
+
   const LOOPBACK_REMOTE = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
   await app.register(rateLimit, {
     max: 600,
@@ -717,6 +746,26 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       auth.account?.description,
     );
     void maybeAutoSyncOnlyDict(uid, auth, "background");
+    const systemVolumePromise: Promise<SystemVolumeState | undefined> = (async () => {
+      try {
+        if (!(await canUseHostSystemVolume(req))) return undefined;
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          const state = await Promise.race([
+            systemVolume.read(),
+            new Promise<undefined>((resolve) => {
+              timer = setTimeout(() => resolve(undefined), 250);
+              timer.unref?.();
+            }),
+          ]);
+          return state && state.supported && state.source !== "browser" ? state : undefined;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } catch {
+        return undefined;
+      }
+    })();
     const q = req.query as { sessionId?: string; limit?: string; includeExercises?: string };
     const limitRaw = Number(q.limit);
     const limit =
@@ -770,6 +819,8 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
           })
         : null;
 
+    const initialSystemVolume = await systemVolumePromise;
+
     return {
       auth: buildAuthStatusPayload(auth, {
         userId: profile.userId,
@@ -780,6 +831,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
       interactions: recoStore.getInteractionState(uid),
       subtitleSettings: recoStore.getSubtitleSettings(uid),
       playbackPreferences: recoStore.getPlaybackPreferences(uid),
+      ...(initialSystemVolume ? { systemVolume: initialSystemVolume } : {}),
       learningMode: rankedMeta.activeMode,
       learningModeSource: rankedMeta.activeModeSource,
       focusScore: rankedMeta.focusScore,
@@ -1918,22 +1970,6 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     return recoStore.upsertPlaybackPreferences(userId, parsed.data);
   });
 
-  // 2-way host OS system volume sync (macOS / Windows / Linux):
-  // - Direct loopback desktop always controls this host machine's own speakers.
-  // - Public tunnel allows authenticated `owner` when the client browser OS matches this server host OS.
-  // - Other desktop computers (e.g. Windows/Linux visiting a Mac-hosted server) stay isolated from host
-  //   speakers and can connect 2-way to their OWN speakers via the local loopback volume bridge (127.0.0.1:3221).
-  const canUseHostSystemVolume = async (req: FastifyRequest): Promise<boolean> => {
-    const ua = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "";
-    if (isMobileUserAgent(ua)) return false;
-    if (isDirectLoopbackRequest(req)) return true;
-    if (!hostDesktopOs || !authEnabled) return false;
-    const auth = await getRequestAuth(req);
-    if (!auth.authenticated || auth.method === "open") return false;
-    const viewerId = resolveViewerIdFromAuth(req, auth);
-    return viewerId === DEFAULT_USER_ID && detectDesktopClientOs(ua) === hostDesktopOs;
-  };
-
   app.get("/api/v1/system/volume", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
     if (!(await canUseHostSystemVolume(req))) {
@@ -2517,6 +2553,135 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     return { ok: true, userId, reward: result.reward };
   });
 
+  app.get("/api/v1/videos/:platform/:postId/comments", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const params = req.params as { platform?: string; postId?: string };
+    const platform = platformSchema.safeParse(params.platform);
+    const postId = postIdSchema.safeParse(params.postId);
+    if (!platform.success || !postId.success) {
+      return reply.code(400).send(fail("INVALID_ID", "Mã video không hợp lệ."));
+    }
+    const query = videoCommentsQuerySchema.safeParse(req.query ?? {});
+    if (!query.success) {
+      return reply.code(400).send(fail("INVALID_QUERY", "Tham số phân trang không hợp lệ."));
+    }
+    const videoKey = `${platform.data}:${postId.data}`;
+    if (!options.store.getIndexedByKey(videoKey)) {
+      return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy video trong kho."));
+    }
+    const userId = await resolveViewerId(req);
+    const result = recoStore.listVideoComments({
+      userId,
+      videoKey,
+      cursor: query.data.cursor,
+      limit: query.data.limit,
+    });
+    return { videoKey, ...result };
+  });
+
+  app.post("/api/v1/videos/:platform/:postId/comments", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const params = req.params as { platform?: string; postId?: string };
+    const platform = platformSchema.safeParse(params.platform);
+    const postId = postIdSchema.safeParse(params.postId);
+    if (!platform.success || !postId.success) {
+      return reply.code(400).send(fail("INVALID_ID", "Mã video không hợp lệ."));
+    }
+    const parsed = createVideoCommentRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send(fail("INVALID_COMMENT", "Nội dung bình luận phải từ 1 đến 2000 ký tự."));
+    }
+    const videoKey = `${platform.data}:${postId.data}`;
+    if (!options.store.getIndexedByKey(videoKey)) {
+      return reply.code(404).send(fail("NOT_FOUND", "Không tìm thấy video trong kho."));
+    }
+    const userId = await resolveViewerId(req);
+    const result = recoStore.createVideoComment({
+      userId,
+      videoKey,
+      body: parsed.data.body,
+      parentId: parsed.data.parentId ?? null,
+      videoTimeSec: parsed.data.videoTimeSec ?? null,
+      source: parsed.data.source,
+    });
+    if (!result.ok) {
+      return reply.code(404).send(fail(result.code, result.message));
+    }
+    return reply.code(201).send({
+      comment: result.comment,
+      totalCount: result.totalCount,
+      rootCount: result.rootCount,
+    });
+  });
+
+  app.patch("/api/v1/comments/:commentId", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const params = req.params as { commentId?: string };
+    const commentId = commentIdSchema.safeParse(params.commentId);
+    if (!commentId.success) {
+      return reply.code(400).send(fail("INVALID_ID", "Mã bình luận không hợp lệ."));
+    }
+    const parsed = updateVideoCommentRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send(fail("INVALID_COMMENT", "Nội dung bình luận phải từ 1 đến 2000 ký tự."));
+    }
+    const userId = await resolveViewerId(req);
+    const result = recoStore.updateVideoComment({
+      userId,
+      commentId: commentId.data,
+      body: parsed.data.body,
+    });
+    if (!result.ok) {
+      return reply.code(result.statusCode).send(fail(result.code, result.message));
+    }
+    return { comment: result.comment };
+  });
+
+  app.delete("/api/v1/comments/:commentId", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const params = req.params as { commentId?: string };
+    const commentId = commentIdSchema.safeParse(params.commentId);
+    if (!commentId.success) {
+      return reply.code(400).send(fail("INVALID_ID", "Mã bình luận không hợp lệ."));
+    }
+    const userId = await resolveViewerId(req);
+    const result = recoStore.deleteVideoComment({
+      userId,
+      commentId: commentId.data,
+    });
+    if (!result.ok) {
+      return reply.code(result.statusCode).send(fail(result.code, result.message));
+    }
+    return result;
+  });
+
+  app.post("/api/v1/comments/:commentId/like", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const params = req.params as { commentId?: string };
+    const commentId = commentIdSchema.safeParse(params.commentId);
+    if (!commentId.success) {
+      return reply.code(400).send(fail("INVALID_ID", "Mã bình luận không hợp lệ."));
+    }
+    const parsed = toggleCommentLikeRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send(fail("INVALID_INTERACTION", "Thao tác thích không hợp lệ."));
+    }
+    const userId = await resolveViewerId(req);
+    const result = recoStore.toggleVideoCommentLike({
+      userId,
+      commentId: commentId.data,
+      value: parsed.data.value,
+    });
+    if (!result.ok) {
+      return reply.code(404).send(fail(result.code, result.message));
+    }
+    return result;
+  });
+
   app.post("/api/v1/events/details", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
     const parsed = detailsEventRequestSchema.safeParse(req.body ?? {});
@@ -2842,6 +3007,72 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
     }
   });
 
+  app.get("/api/internal/reco/comments", async (req, reply) => {
+    if (!ensureLoopback(req, reply)) return;
+    const parsed = internalCommentsQuerySchema.safeParse(req.query ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send(fail("INVALID_QUERY", "Bộ lọc bình luận không hợp lệ."));
+    }
+    const result = recoStore.listInternalComments(parsed.data);
+    return {
+      totalCount: result.totalCount,
+      openCount: result.openCount,
+      resolvedCount: result.resolvedCount,
+      nextCursor: result.nextCursor,
+      items: result.items.map((comment) => {
+        const entry = options.store.getIndexedByKey(comment.videoKey);
+        const video = entry?.video;
+        return {
+          comment,
+          video: video
+            ? {
+                key: video.key,
+                platform: video.platform,
+                postId: video.postId,
+                title: video.title,
+                creator: video.creator,
+                accountHandle: video.accountHandle,
+                primaryTopic: video.primaryTopic,
+                primaryTopicLabel: video.primaryTopicLabel,
+                videoLanguage: video.videoLanguage,
+                durationSec: video.durationSec,
+                qualityGrade: video.qualityGrade,
+                postUrl: video.postUrl,
+                hasTranscript: video.hasTranscript,
+                hasSubtitlePack: Boolean(video.hasSubtitlePack),
+              }
+            : null,
+        };
+      }),
+    };
+  });
+
+  app.patch("/api/internal/reco/comments/:commentId", async (req, reply) => {
+    if (!ensureLoopback(req, reply)) return;
+    const params = req.params as { commentId?: string };
+    const commentId = commentIdSchema.safeParse(params.commentId);
+    if (!commentId.success) {
+      return reply.code(400).send(fail("INVALID_ID", "Mã bình luận không hợp lệ."));
+    }
+    const parsed = internalCommentPatchRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send(fail("INVALID_COMMENT", "Dữ liệu cập nhật bình luận không hợp lệ."));
+    }
+    const result = recoStore.patchInternalComment({
+      commentId: commentId.data,
+      aiStatus: parsed.data.aiStatus,
+      aiNote: parsed.data.aiNote,
+      pinned: parsed.data.pinned,
+      replyBody: parsed.data.replyBody,
+    });
+    if (!result.ok) {
+      return reply.code(404).send(fail(result.code, result.message));
+    }
+    return { ok: true, comment: result.comment, reply: result.reply };
+  });
+
   app.get("/api/v1/videos/by-keys", async (req, reply) => {
     reply.header("Cache-Control", "no-store");
     const raw = (req.query as { keys?: string }).keys ?? "";
@@ -3076,7 +3307,7 @@ export async function createServer(options: CreateServerOptions): Promise<Fastif
         reply
           .header("Content-Type", hlsContentType(file))
           .header("ETag", etag)
-          .header("Cache-Control", resolveMediaCacheControl(req, entry.videoAssetSha256))
+          .header("Cache-Control", resolveMediaCacheControl(req, entry.videoAssetSha256, version))
           .header("Content-Length", String(resolved.size));
 
         if (req.headers["if-none-match"] === etag) {
