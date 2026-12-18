@@ -1,7 +1,6 @@
 # Current State
 
-Updated: 2026-12-15. Scope: local source tree; deployment state is not inferred
-from code. Keep this file at or below 80 lines.
+Updated 2026-12-18. Local source only. Verify deployments separately. Limit 80 lines.
 
 ## Current runtime
 
@@ -26,16 +25,17 @@ from code. Keep this file at or below 80 lines.
 - Warehouse web feed (`app/rub-web`, React 19 + Fastify 5, no embeds): read-only
   `warehouse.sqlite3` (incremental non-blocking cache, 50ms warm busy timeout) +
   40 GiB LRU HLS ABR cache (`server/abr.ts`, M4 `h264_videotoolbox` 540p/1080p/1440p,
-  `v1` <=1080p & `v2` >=1280p, native HLS in Auto, `hls.js` + original MP4) + 64 MiB head-cache + 2–6 MiB
-  HTTP `206` (`If-Range`, `?v=` immutable), Brotli/Gzip APIs, early `/api/bootstrap`,
-  progressive 5-slide background buffering (`rub-media-sw.js` v10 2-tier RAM + Disk
-  `Cache API` LRU, adaptive desktop/mobile budgets, tab-hide auto-pause/resume), auto-recovery,
+  `v1` <=1080p & `v2` >=1280p, local `hls.js` Auto on compatible Chromium/WebKit, native HLS fallback + MP4) + 64 MiB head-cache + 2–6 MiB
+  HTTP `206` (`If-Range`, `?v=` & HLS `:version` immutable), Brotli/Gzip APIs, early `/api/bootstrap`,
+  [swipe handling](../app/rub-web/README.md) (scroll before decode, 500 ms pagination expiry, 20% muted preview, 50% activation, local Chrome/WebKit checks of latency-aware HLS preloading and range reuse),
+  RAM + disk LRU (`rub-media-sw.js` v11, 3 recent on web, 10 on iOS, active and 5 previews of ~2s),
+  [iOS background transfers and position recovery](../app/rub-mobile/README.md) (ADR-0015, 960 MiB disk cap plus 32 MiB staging),
   `rub-reco-v4.0` (ADR-0014: continuous 0–100 `focusScore`, ±3 hysteresis `27/33` & `67/73`, idempotent watch `eventId`,
   log-duration curve `15->38s..70+->10m+`, strict Focus single-language lock + micro-breaks, Mid-Video Quick Checkpoints,
   2-Slide Rapid Recall `cloze` + `pattern_cloze|listening_check|chunk_order`, feature-flag rollback to `v3.2`),
   multi-account `.env` passkey + Fail-Closed Dual-Auth OnlyDict SSO (`onlydict.com` `:3100`),
   Apple compliance (`DELETE /api/account`, AASA `4UPAH85MDG.com.onlydict.rub`, `/privacy`, `/terms`, `/support`),
-  Creator Account, Personal AI Insights + 4-Skill Profiles, 3-layer subtitles (`:3220` -> `https://rub.onlydict.com`).
+  Creator Account, Personal AI Insights + 4-Skill Profiles, TikTok-style AI feedback comments, 3-layer subtitles (`:3220` -> `https://rub.onlydict.com`).
 - Local Control Center (`tools/dashboard_server.py`, `127.0.0.1:8787`, 3 tabs,
   nonce CSP + Host check, observed feed KPIs, Shadow Inspector & Supply-vs-Demand Matrix).
 
@@ -61,10 +61,10 @@ from code. Keep this file at or below 80 lines.
 - Remote Telegram replica verification for 790 older warehouse videos remains
   open; Douyin per-video public `views` unavailable (handled by `likes_viewless`).
 - Dev D1 (`9cf0a106-9ccb-405e-8ac5-0787953690f8`) has `0004`–`0015` applied;
-  deployed dev Worker Version `59e2f96b-f667-41df-a94f-ad5684323b54` (2026-12-15).
+  deployed dev Worker Version `0233a5da-16d2-4d61-a621-3a49eff22a1b` (2026-12-17).
 
 ## Validation evidence
-
+- 2026-12-18 (release) Rub-Web (252/252 tests, typecheck + build) live on `:3220`/`rub.onlydict.com` (`rub-media-sw.js` v11, AASA OK); iOS `1.0.0 (8)` local `npm run eas:ios` + TestFlight upload (`debcd1c9`, 7/7 + Swift + export). Worker `0233a5da` (2026-12-17, 55/55). Physical iPhone unverified.
 - 2026-12-14 (`rub-reco-v4.0` Phase 0–3): Rub-Web (`161` tests, typecheck + build), Dashboard (`ruff` + `6` tests),
   read-only warehouse check (`100%` EN/ZH Focus purity, `3.6–10.1ms` mid-video checks, 2-slide Recall Pairs); Phase 4–5 Proposed.
 - 2026-12-15 (`weak_audit.v3` + flop prune): Cloud Worker (`55/55` tests, deployed `59e2f96b`), Runner (`404/404` tests + `ruff`),

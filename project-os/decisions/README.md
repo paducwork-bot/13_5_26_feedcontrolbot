@@ -2,6 +2,14 @@
 
 Architecture-affecting decisions are recorded here in ADR form. Read this file before changing project structure, cloud/runner responsibilities, database ownership, Telegram delivery flow, or Project OS layout.
 
+## ADR-0015 - Bounded iOS background video transfers
+
+Accepted for local source, 2026-12-17.
+
+WebKit can suspend the feed when the viewer switches apps. The service worker identifies missing versioned media while visible. The iOS shell hands that list to a background `URLSession` and imports completed objects into the existing playback cache on return. This preserves a single eviction policy for playback and limits temporary native storage to 32 MiB alongside a quota-aware 960 MiB disk cache.
+
+The bridge accepts only the Rub feed origin and bounded media paths. Native code keeps HttpOnly credentials out of JavaScript and scopes staged files to the session. Only the foreground can rotate OnlyDict refresh tokens. iOS controls transfer timing and cache eviction. No changes to warehouse retention, D1 or Worker media handling.
+
 ## ADR-0014 - Continuous 0–100 Focus State, Single-Language Immersion & Surface-Separated Exercises (`rub-reco-v4.0`)
 
 Accepted for local source (Phase 1–3 implementation; Phase 4–5 Proposed), 2026-12-14.
